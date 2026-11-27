@@ -57,6 +57,8 @@ mod store;
 #[cfg(test)]
 mod testing;
 mod theme;
+mod toast_tool;
+mod toasts;
 mod tools;
 mod tray;
 mod typesafe;
@@ -81,12 +83,30 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.inspector.toggle();
         return true;
     }
+    // Esc closes the newest toast. An open dialog holds the focus and takes Esc before this, and
+    // a focused text field uses it to let go of the focus.
+    if ev.key == rune::Key::Escape
+        && ev.mods == rune::Mods::default()
+        && s.toasts.close_newest(std::time::Instant::now())
+    {
+        return true;
+    }
     // Closing the window leaves the app in the tray; this quits it.
     if ev.is_command('q') {
         tx.quit();
         return true;
     }
     false
+}
+
+/// Every frame: closes the toasts whose time is up, and asks for the next frame while one's
+/// time runs, so its countdown moves.
+fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
+    let (changed, next) = s.toasts.tick(std::time::Instant::now());
+    if let Some(next) = next {
+        tx.wake_after(next);
+    }
+    changed
 }
 
 fn main() {
@@ -124,6 +144,7 @@ fn main() {
     };
     let mut app = rune::App::new(AppSpec {
         on_key: Some(on_key),
+        poll: Some(poll),
         // Named screens for headless renders; a release build has none.
         #[cfg(debug_assertions)]
         scenes: demo::SCENES,
@@ -131,7 +152,11 @@ fn main() {
     })
     .chrome(chrome)
     // Notifications about finished replies only come while the window is out of sight.
-    .on_focus(|s: &mut App, focused, _| s.focused = focused)
+    // Toasts' time only runs while the window is in focus.
+    .on_focus(|s: &mut App, focused, _| {
+        s.focused = focused;
+        s.toasts.watch(focused, std::time::Instant::now());
+    })
     // Nothing follows the commands, background processes and local MCP servers once the app is
     // gone, so they end with it.
     .on_quit(|s: &mut App, _| {

@@ -48,6 +48,7 @@ pub fn registered() -> Vec<ToolSpec> {
         crate::schedule::tool::spec(),
         crate::mcp::tool::spec(),
         crate::agent_tool::spec(),
+        crate::toast_tool::spec(),
         crate::web::spec(),
         file_tool(
             crate::files::READ,
@@ -285,6 +286,7 @@ pub fn summary(name: &str, args: &str) -> String {
         crate::schedule::tool::NAME => crate::schedule::tool::summary(args),
         crate::mcp::tool::NAME => crate::mcp::tool::summary(args),
         crate::agent_tool::NAME => crate::agent_tool::summary(args),
+        crate::toast_tool::NAME => crate::toast_tool::summary(args),
         crate::onboarding::TIGHTEN => "Turn on every guardrail".to_owned(),
         crate::web::NAME => crate::web::summary(args),
         crate::connector::jev::NAME => crate::connector::jev::summary(args),
@@ -402,6 +404,10 @@ fn own(name: &str) -> Option<(&'static str, &'static str)> {
         crate::agent_tool::NAME => (
             "Manage agents",
             "Lists agents, and drafts creating, changing or deleting them for your approval.",
+        ),
+        crate::toast_tool::NAME => (
+            "Show you a notice",
+            "Pops up a short notice in the corner of the window; clicking it opens the chat.",
         ),
         SKILL => (
             "Read its skills",

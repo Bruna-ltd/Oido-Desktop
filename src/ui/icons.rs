@@ -311,3 +311,25 @@ mod tests {
         }
     }
 }
+
+// Toasts' kinds (docs/toasts.md). Lucide `info`, `circle-check`, `triangle-alert`, `circle-x`.
+lucide!(
+    TOAST_INFO,
+    "oido-toast-info",
+    r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>"#
+);
+lucide!(
+    TOAST_SUCCESS,
+    "oido-toast-success",
+    r#"<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>"#
+);
+lucide!(
+    TOAST_WARNING,
+    "oido-toast-warning",
+    r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>"#
+);
+lucide!(
+    TOAST_ERROR,
+    "oido-toast-error",
+    r#"<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>"#
+);

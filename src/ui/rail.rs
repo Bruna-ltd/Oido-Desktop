@@ -78,6 +78,11 @@ static SETTINGS: Item = Item {
 pub const COLLAPSED: f32 = 56.0;
 pub const EXPANDED: f32 = 184.0;
 
+/// How wide the rail is now, open or not.
+pub fn width(s: &App) -> f32 {
+    if s.rail_open { EXPANDED } else { COLLAPSED }
+}
+
 pub fn build(s: &App, k: &Kit) -> El {
     let open = s.rail_open;
     let group = |items: &'static [Item]| {
@@ -109,7 +114,7 @@ pub fn build(s: &App, k: &Kit) -> El {
     .key("rail-toggle");
     col()
         .key("rail")
-        .w(if open { EXPANDED } else { COLLAPSED })
+        .w(width(s))
         .h_full()
         .min_h(0.0)
         .px(8.0)

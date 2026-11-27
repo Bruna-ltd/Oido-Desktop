@@ -280,6 +280,8 @@ pub struct App {
     pub store: Option<Store>,
     /// The window has the keyboard focus, so the person is looking at it: no notifications then.
     pub focused: bool,
+    /// The notices popping up at the bottom right (docs/toasts.md).
+    pub toasts: crate::toasts::Toasts,
     /// The side panes as last seen, to save them when they change.
     /// Where the chat tabs have scrolled to, and the furthest they can: read by the arrows.
     pub tabs_scroll: std::rc::Rc<std::cell::Cell<[f32; 2]>>,
@@ -331,6 +333,24 @@ pub fn init() -> App {
 }
 
 impl App {
+    /// Shows `toast` at the bottom right (docs/toasts.md).
+    #[allow(
+        dead_code,
+        reason = "the first callers come with phase 2 (docs/toasts.md)"
+    )]
+    pub fn toast(&mut self, toast: crate::toasts::Toast) {
+        self.toasts.show(toast, std::time::Instant::now());
+    }
+
+    /// Closes the toast shown with `key`, if one is.
+    #[allow(
+        dead_code,
+        reason = "the first callers come with phase 2 (docs/toasts.md)"
+    )]
+    pub fn close_toast(&mut self, key: &str) {
+        self.toasts.close_key(key, std::time::Instant::now());
+    }
+
     /// Runs `job` off the UI thread and then `done` with its result on it, so a slow network call
     /// never freezes the window. With no running app (tests, headless) both run at once.
     pub fn spawn<R: Send + 'static>(
@@ -473,6 +493,7 @@ impl App {
 
             store,
             focused: false,
+            toasts: Default::default(),
             tabs_scroll: Default::default(),
             panes_seen: Default::default(),
         };
