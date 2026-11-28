@@ -783,6 +783,19 @@ impl Crew {
         crew
     }
 
+    /// The member's tools, one line each: name and the first sentence of what it does. For a
+    /// planner that must plan with what the member can really do.
+    pub(crate) fn tool_list(&self) -> String {
+        self.job
+            .tools
+            .iter()
+            .map(|t| {
+                let first = t.description.split(". ").next().unwrap_or_default();
+                format!("- {}: {}\n", t.name, first.trim().trim_end_matches('.'))
+            })
+            .collect()
+    }
+
     /// Does `task`, with `outside` the outside text it came from, if any. Blocks; `cancel` stops
     /// it.
     pub(crate) fn take(

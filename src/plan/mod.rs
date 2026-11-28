@@ -189,6 +189,8 @@ pub enum PlanError {
     RepeatsDone(usize),
     /// The planner could not produce a plan.
     Planner(String),
+    /// The planner says the tools at hand cannot do the request, and why.
+    Cannot(String),
 }
 
 impl fmt::Display for PlanError {
@@ -201,6 +203,7 @@ impl fmt::Display for PlanError {
                 write!(f, "step {i} would repeat a step that is already done")
             }
             Self::Planner(why) => write!(f, "planning failed: {why}"),
+            Self::Cannot(why) => write!(f, "the tools at hand cannot do it: {why}"),
         }
     }
 }
