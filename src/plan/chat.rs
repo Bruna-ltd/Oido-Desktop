@@ -42,7 +42,7 @@ const MULTI_STEP_QUESTION: &str = "Does this ask for work that takes several sep
 const HANDED_ON: usize = 600;
 
 /// The shape a plan is asked for in, shared by the first plan and a re-plan.
-const STEP_FORMAT: &str = "Reply with only a JSON array and nothing else: no prose, no code fence. Each item is {\"action\": \"what to do, in one or two sentences\", \"side_effect\": true or false}. Set side_effect to true only when the step sends, posts, pays, deletes or deploys something outside this folder; writing or editing files in the folder is false. If the tools listed cannot do the request, reply instead with only {\"cannot\": \"what is missing, in one line\"}.";
+const STEP_FORMAT: &str = "Reply with only a JSON array and nothing else: no prose, no code fence. Each item is {\"action\": \"what to do, in one or two sentences\", \"side_effect\": true or false}. Set side_effect to true only when the step sends, posts, pays, deletes or deploys something outside this folder; writing or editing files in the folder is false. Add \"who\": \"member name\" to a step that a team member below must do with their tools; leave it out for a step the assistant does itself. If neither the assistant's tools nor the team's can do the request, reply instead with only {\"cannot\": \"what is missing, in one line\"}.";
 
 /// How a step's reply says it could not be done; see [`blocked`].
 const BLOCKED: &str = "BLOCKED:";
@@ -85,6 +85,7 @@ impl App {
         let (Some(key), Ok(crew)) = (key, self.crew_of(sid)) else {
             return false;
         };
+        let team = self.team_of(sid);
         let folder = self.workdir_of(sid);
         let cancel = Arc::new(AtomicBool::new(false));
         self.planning.insert(sid.to_owned(), Arc::clone(&cancel));
@@ -107,6 +108,7 @@ impl App {
                         message: &message,
                         turn,
                         crew: &crew,
+                        team: &team,
                         cancel: &cancel,
                         taken: &taken,
                     },
@@ -210,6 +212,8 @@ struct Setup<'a> {
     message: &'a str,
     turn: u32,
     crew: &'a Crew,
+    /// The agent's team, who may each be handed a step.
+    team: &'a [Crew],
     cancel: &'a Arc<AtomicBool>,
     /// Every task done for the plan, to be filed as runs on the UI thread.
     taken: &'a RefCell<Vec<Taken>>,
@@ -316,11 +320,11 @@ fn decide(s: &Setup, store: &Store) -> bool {
         }
     }
     let asker = s.crew.without_tools();
-    let tools = s.crew.tool_list();
+    let kit = kit_of(s.crew, s.team);
     let planner = ModelPlanner {
         sid: s.sid,
         crew: &asker,
-        tools: &tools,
+        kit: &kit,
         cancel: s.cancel,
         taken: s.taken,
     };
@@ -352,11 +356,11 @@ fn decide(s: &Setup, store: &Store) -> bool {
 /// so what runs next is always what they last approved.
 fn revise(s: &Setup, store: &Store, plan: &mut Plan) {
     let asker = s.crew.without_tools();
-    let tools = s.crew.tool_list();
+    let kit = kit_of(s.crew, s.team);
     let planner = ModelPlanner {
         sid: s.sid,
         crew: &asker,
-        tools: &tools,
+        kit: &kit,
         cancel: s.cancel,
         taken: s.taken,
     };
@@ -396,17 +400,18 @@ fn proposal(plan: &Plan) -> String {
 /// Runs what is pending of `plan`, saving it and telling the chat as each step ends.
 fn go(s: &Setup, store: &Store, state: &mut State, plan: &mut Plan) {
     let asker = s.crew.without_tools();
-    let tools = s.crew.tool_list();
+    let kit = kit_of(s.crew, s.team);
     let planner = ModelPlanner {
         sid: s.sid,
         crew: &asker,
-        tools: &tools,
+        kit: &kit,
         cancel: s.cancel,
         taken: s.taken,
     };
     let runner = ModelRunner {
         sid: s.sid,
         crew: s.crew,
+        team: s.team,
         cancel: s.cancel,
         taken: s.taken,
         goal: plan.goal.clone(),
@@ -471,7 +476,7 @@ fn progress(sid: &str, plan: &Plan, told: &mut HashSet<u32>, replans: &Cell<u32>
         } else {
             "✗"
         };
-        say(sid, format!("{mark} Step {}: {}", st.id, st.action));
+        say(sid, format!("{mark} Step {}: {}", st.id, named(st)));
     }
     if plan.replans != replans.replace(plan.replans) && plan.status == super::PlanStatus::Active {
         say(
@@ -499,15 +504,23 @@ fn listing(plan: &Plan) -> String {
                 ""
             };
             let outside = if s.side_effect { "⚠ " } else { "" };
-            format!("{}. {outside}{}{done}", s.id, s.action)
+            format!("{}. {outside}{}{done}", s.id, named(s))
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
+/// A step's action, with who does it when that is a team member.
+fn named(step: &Step) -> String {
+    match &step.who {
+        Some(who) => format!("{} ({who})", step.action),
+        None => step.action.clone(),
+    }
+}
+
 fn cannot(why: &str) -> String {
     format!(
-        "**No plan.** This agent's tools cannot do it: {why}\n\nGive the agent the tools it needs in its settings, then ask again."
+        "**No plan.** Neither this agent nor its team has the tools for it: {why}\n\nGive the agent or a team member the tools it needs in their settings, then ask again."
     )
 }
 
@@ -554,23 +567,40 @@ struct Refusal {
     cannot: String,
 }
 
-/// The tools the steps will be done with, so a plan uses them by name and asks for nothing else.
-fn kit(tools: &str) -> String {
-    if tools.is_empty() {
+/// What the steps will be done with: the agent's tools and each team member's, so a plan uses
+/// them by name, hands a step to whoever has the tools for it, and asks for nothing else.
+fn kit_of(crew: &Crew, team: &[Crew]) -> String {
+    let team: Vec<(&str, String)> = team.iter().map(|m| (m.name(), m.tool_list())).collect();
+    kit(&crew.tool_list(), &team)
+}
+
+fn kit(tools: &str, team: &[(&str, String)]) -> String {
+    let mut out = if tools.is_empty() {
         "The assistant has no tools.\n".to_owned()
     } else {
         format!("The assistant has only these tools:\n{tools}")
+    };
+    if !team.is_empty() {
+        out.push_str("\nIts team, who can each be handed a step, with only these tools:\n");
+        for (name, tools) in team {
+            let tools = if tools.is_empty() {
+                "(no tools)\n"
+            } else {
+                tools
+            };
+            out.push_str(&format!("{name}:\n{tools}"));
+        }
     }
+    out
 }
 
-fn plan_prompt(request: &str, tools: &str) -> String {
+fn plan_prompt(request: &str, kit: &str) -> String {
     format!(
-        "You are planning, not doing. Break this request into 2 to 8 concrete steps, to be done in order by an assistant with no one to ask. Each step should say which tool it uses and what counts as done.\n\n{}\n{STEP_FORMAT}\n\nRequest: {request}",
-        kit(tools)
+        "You are planning, not doing. Break this request into 2 to 8 concrete steps, to be done in order by an assistant with no one to ask. Each step should say which tool it uses and what counts as done.\n\n{kit}\n{STEP_FORMAT}\n\nRequest: {request}"
     )
 }
 
-fn replan_prompt(plan: &Plan, failed: &Step, tools: &str) -> String {
+fn replan_prompt(plan: &Plan, failed: &Step, kit: &str) -> String {
     let done: String = plan
         .steps
         .iter()
@@ -585,7 +615,7 @@ fn replan_prompt(plan: &Plan, failed: &Step, tools: &str) -> String {
         .collect();
     format!(
         "A plan is part way through and a step failed. You are planning, not doing.\n\n{}\nRequest: {}\n\nDone so far:\n{}\nFailed step: {}\nWhy it failed: {}\n\nGive the steps still needed to finish the request, replacing every step not yet done. Do not repeat what is done.\n{STEP_FORMAT}",
-        kit(tools),
+        kit,
         plan.goal,
         if done.is_empty() {
             "nothing yet\n"
@@ -597,7 +627,7 @@ fn replan_prompt(plan: &Plan, failed: &Step, tools: &str) -> String {
     )
 }
 
-fn revise_prompt(plan: &Plan, change: &str, tools: &str) -> String {
+fn revise_prompt(plan: &Plan, change: &str, kit: &str) -> String {
     let current: String = plan
         .steps
         .iter()
@@ -612,8 +642,7 @@ fn revise_prompt(plan: &Plan, change: &str, tools: &str) -> String {
         .collect();
     format!(
         "You are revising a plan, not doing it.\n\n{}\nRequest: {}\n\nCurrent plan:\n{current}\nThe person asks for this change: {change}\n\nGive the steps still to do, replacing every step not yet done: keep what should stay, and change, add or drop the rest as asked. Do not repeat steps already done.\n{STEP_FORMAT}",
-        kit(tools),
-        plan.goal,
+        kit, plan.goal,
     )
 }
 
@@ -636,8 +665,8 @@ fn step_prompt(goal: &str, done: &[(String, String)], action: &str) -> String {
 struct ModelPlanner<'a> {
     sid: &'a str,
     crew: &'a Crew,
-    /// The tools the steps run with, from [`Crew::tool_list`].
-    tools: &'a str,
+    /// What the steps run with, from [`kit_of`].
+    kit: &'a str,
     cancel: &'a Arc<AtomicBool>,
     taken: &'a RefCell<Vec<Taken>>,
 }
@@ -656,21 +685,18 @@ impl ModelPlanner<'_> {
 
 impl Planner for ModelPlanner<'_> {
     fn plan(&self, request: &str) -> Result<Vec<StepSpec>, PlanError> {
-        self.ask(&plan_prompt(request, self.tools), "Making a plan")
+        self.ask(&plan_prompt(request, self.kit), "Making a plan")
     }
 
     fn replan(&self, plan: &Plan, failed: &Step) -> Result<Vec<StepSpec>, PlanError> {
         self.ask(
-            &replan_prompt(plan, failed, self.tools),
+            &replan_prompt(plan, failed, self.kit),
             "A step failed: changing the plan",
         )
     }
 
     fn revise(&self, plan: &Plan, change: &str) -> Result<Vec<StepSpec>, PlanError> {
-        self.ask(
-            &revise_prompt(plan, change, self.tools),
-            "Changing the plan",
-        )
+        self.ask(&revise_prompt(plan, change, self.kit), "Changing the plan")
     }
 }
 
@@ -691,6 +717,7 @@ fn blocked(reply: &str) -> Option<String> {
 struct ModelRunner<'a> {
     sid: &'a str,
     crew: &'a Crew,
+    team: &'a [Crew],
     cancel: &'a Arc<AtomicBool>,
     taken: &'a RefCell<Vec<Taken>>,
     goal: String,
@@ -700,15 +727,21 @@ struct ModelRunner<'a> {
 
 impl StepRunner for ModelRunner<'_> {
     fn run(&self, step: &Step) -> Result<String, String> {
+        let crew = match &step.who {
+            None => self.crew,
+            Some(who) => self
+                .team
+                .iter()
+                .find(|m| m.is(who))
+                .ok_or_else(|| format!("no one on the team is called {who:?}"))?,
+        };
         let task = step_prompt(&self.goal, &self.done.borrow(), &step.action);
         doing(
             self.sid,
             Some(step.id),
-            format!("Step {}: {}", step.id, step.action),
+            format!("Step {}: {}", step.id, named(step)),
         );
-        let taken = self
-            .crew
-            .take_telling(&task, None, self.cancel, &teller(self.sid));
+        let taken = crew.take_telling(&task, None, self.cancel, &teller(self.sid));
         let answer = taken.answer().and_then(|text| match blocked(&text) {
             Some(why) => Err(why),
             None => Ok(text),
@@ -761,7 +794,11 @@ mod tests {
         plan.steps[0].result = Some("did a".into());
         plan.steps[1].status = StepStatus::Failed;
         plan.steps[1].result = Some("b broke".into());
-        let p = replan_prompt(&plan, &plan.steps[1].clone(), "- shell: run a command\n");
+        let p = replan_prompt(
+            &plan,
+            &plan.steps[1].clone(),
+            &kit("- shell: run a command\n", &[]),
+        );
         assert!(p.contains("a: did a") && p.contains("Failed step: b"));
         assert!(p.contains("b broke") && p.contains("Do not repeat"));
         assert!(p.contains("only these tools:\n- shell: run a command"));
@@ -769,9 +806,14 @@ mod tests {
 
     #[test]
     fn a_plan_is_made_with_the_tools_at_hand_or_refused() {
-        let p = plan_prompt("book a slot", "- gmail_search: find mail\n");
-        assert!(p.contains("- gmail_search: find mail") && p.contains("\"cannot\""));
-        assert!(plan_prompt("x", "").contains("has no tools"));
+        let team = [("Mail", "- gmail_search: find mail\n".to_owned())];
+        let p = plan_prompt("book a slot", &kit("- shell: run a command\n", &team));
+        assert!(p.contains("only these tools:\n- shell: run a command"));
+        assert!(p.contains("Its team") && p.contains("Mail:\n- gmail_search: find mail"));
+        assert!(p.contains("\"cannot\"") && p.contains("\"who\""));
+        assert!(kit("", &[]).contains("has no tools") && !kit("", &[]).contains("team"));
+        let list = "[{\"action\": \"find it\", \"side_effect\": false, \"who\": \"Mail\"}]";
+        assert_eq!(parse_steps(list).unwrap()[0].who.as_deref(), Some("Mail"));
         let refusal = "Sorry.\n{\"cannot\": \"no mail or calendar tool\"}";
         assert_eq!(
             parse_steps(refusal),
@@ -813,7 +855,7 @@ mod tests {
     fn a_revision_names_the_change_and_marks_done_steps() {
         let mut plan = Plan::new("g", vec![spec("a", false), spec("deploy", true)], 0).unwrap();
         plan.steps[0].status = StepStatus::Done;
-        let p = revise_prompt(&plan, "drop the deploy", "");
+        let p = revise_prompt(&plan, "drop the deploy", &kit("", &[]));
         assert!(p.contains("1. a (done)") && p.contains("2. deploy\n"));
         assert!(p.contains("drop the deploy") && p.contains("Do not repeat"));
     }

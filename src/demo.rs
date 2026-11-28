@@ -1341,6 +1341,7 @@ pub static SCENES: &[Scene] = &[
             action: action.into(),
             args: serde_json::Value::Null,
             side_effect,
+            who: None,
         };
         let Ok(mut plan) = Plan::new(
             "Rebook the meeting Frederico cancelled",

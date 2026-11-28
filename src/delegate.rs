@@ -804,6 +804,10 @@ impl Delegated {
 }
 
 impl Crew {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn is(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name.trim())
     }
@@ -1218,6 +1222,40 @@ impl App {
                     name: member.name.clone(),
                     job,
                 })
+            })
+            .collect()
+    }
+
+    /// The team of chat `sid`'s agent, each ready to take a plan step as the agent would, its runs
+    /// filed under the chat and its questions raised there. A member that cannot work (no model,
+    /// say) is left out, and the planner never hears of it.
+    pub(crate) fn team_of(&self, sid: &str) -> Vec<Crew> {
+        let Some(agent) = self.roster.owner_of(sid) else {
+            return Vec::new();
+        };
+        agent
+            .subagents
+            .iter()
+            .filter_map(|member| {
+                let made = self.member_job(
+                    member,
+                    member,
+                    sid,
+                    Where::Chat(sid.to_owned()),
+                    String::new(),
+                    None,
+                    None,
+                );
+                match made {
+                    Ok((_, job)) => Some(Crew {
+                        name: member.name.clone(),
+                        job,
+                    }),
+                    Err(why) => {
+                        eprintln!("oido: plans: {} is left out: {why}", member.name);
+                        None
+                    }
+                }
             })
             .collect()
     }
