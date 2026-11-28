@@ -36,9 +36,10 @@ use crate::providers::ModelStatus;
 use crate::runs::Status as RunStatus;
 
 /// The commands every channel takes, and what each does.
-pub const COMMANDS: [(&str, &str); 4] = [
+pub const COMMANDS: [(&str, &str); 5] = [
     ("agent", "Choose the agent you talk to"),
     ("new", "Start a fresh chat with it"),
+    ("clear", "Same as new: forget this chat and start fresh"),
     ("stop", "Stop what it is doing"),
     ("help", "What this bot does"),
 ];
@@ -1126,11 +1127,18 @@ impl App {
                     }
                 }
             }
-            "new" => {
+            "new" | "clear" => {
                 let Some((agent, name)) = self.agent_for(kind, user) else {
                     self.offer_agents(kind, user);
                     return;
                 };
+                // Work left running in the old chat could never reach them once it is unbound.
+                if let Some(old) = self.bound_session(kind, user, &agent) {
+                    self.queued.remove(&old);
+                    if self.busy_in(&old) {
+                        self.cancel_session(&old);
+                    }
+                }
                 if let Some(sid) = self.open_channel_chat(kind, user, &agent) {
                     self.channels
                         .get_mut(kind)
@@ -1142,14 +1150,9 @@ impl App {
                     .say(user, &format!("A fresh chat with **{name}**."));
             }
             "stop" => {
-                let sid = self.agent_for(kind, user).and_then(|(agent, _)| {
-                    self.channels
-                        .get(kind)
-                        .chats
-                        .iter()
-                        .find(|b| b.user == user && b.agent == agent)
-                        .map(|b| b.session.clone())
-                });
+                let sid = self
+                    .agent_for(kind, user)
+                    .and_then(|(agent, _)| self.bound_session(kind, user, &agent));
                 let Some(sid) =
                     sid.filter(|sid| self.busy_in(sid) || self.queued.contains_key(sid))
                 else {
@@ -1258,6 +1261,16 @@ impl App {
 
     /// The agent `user` talks to, by id and name: the one they picked if it is still available,
     /// else the only one there is.
+    /// The chat `user` is bound to with `agent`, if any.
+    fn bound_session(&self, kind: Kind, user: &str, agent: &str) -> Option<String> {
+        self.channels
+            .get(kind)
+            .chats
+            .iter()
+            .find(|b| b.user == user && b.agent == agent)
+            .map(|b| b.session.clone())
+    }
+
     fn agent_for(&self, kind: Kind, user: &str) -> Option<(String, String)> {
         let agents = self.channel_agents(kind);
         let picked = self.channels.get(kind).user(user)?.agent.as_ref();
@@ -1964,6 +1977,23 @@ mod tests {
         app.commands.clear();
         write(&mut app, "/stop");
         assert_eq!(said(&mut app), vec!["Nothing is running.".to_owned()]);
+    }
+
+    #[test]
+    fn clear_while_the_agent_works_stops_it_and_drops_what_waits() {
+        let db = TempDb::new();
+        let (mut app, _) = paired(&db, vec![text_stream("ok")]);
+        write(&mut app, "first");
+        let old = bound(&app);
+        said(&mut app);
+        app.track(&old, "running");
+        write(&mut app, "second");
+        said(&mut app);
+        write(&mut app, "/clear");
+        assert!(app.queued.is_empty(), "the waiting message is dropped");
+        assert!(!app.busy_in(&old), "the old chat's work is stopped");
+        assert_ne!(bound(&app), old, "a fresh chat replaces the old one");
+        assert!(said(&mut app).iter().any(|m| m.contains("A fresh chat")));
     }
 
     #[test]

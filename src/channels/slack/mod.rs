@@ -4,7 +4,7 @@
 //!
 //! The bot answers direct messages, and @mentions in channels it was invited to, in the mention's
 //! thread. From a mention the agent gets only what the person wrote, never the rest of the
-//! thread, so others in the channel cannot steer it. Commands come as `/oido agent|new|stop|help`,
+//! thread, so others in the channel cannot steer it. Commands come as `/oido agent|new|clear|stop|help`,
 //! or as those words alone. A message being worked on wears a 👀 reaction.
 
 mod api;
@@ -55,7 +55,7 @@ pub const MANIFEST: &str = r#"{
       {
         "command": "/oido",
         "description": "Choose your agent, start fresh, or stop it",
-        "usage_hint": "agent [name] | new | stop | help",
+        "usage_hint": "agent [name] | new | clear | stop | help",
         "should_escape": false
       }
     ]
@@ -347,7 +347,8 @@ fn bare_command(text: &str) -> Option<(String, String)> {
         .split_once(char::is_whitespace)
         .unwrap_or((text.trim(), ""));
     let name = first.to_lowercase();
-    let known = matches!(name.as_str(), "new" | "stop" | "help") && rest.trim().is_empty()
+    let known = matches!(name.as_str(), "new" | "clear" | "stop" | "help")
+        && rest.trim().is_empty()
         || name == "agent";
     known.then(|| (name, rest.trim().to_owned()))
 }
