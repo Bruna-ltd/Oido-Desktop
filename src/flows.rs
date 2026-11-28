@@ -1544,6 +1544,58 @@ impl App {
         });
     }
 
+    /// A team member working on its own wrote a script: runs it as `agent_id`, with its tools,
+    /// questions raised in chat `chat`, and sends back what it gave. `outside` is the outside text
+    /// the member had in view, which the run carries.
+    pub(crate) fn start_worker_script(
+        &mut self,
+        agent_id: &str,
+        chat: &str,
+        args: &str,
+        outside: Option<String>,
+        cancel: Arc<AtomicBool>,
+        reply: std::sync::mpsc::Sender<String>,
+    ) {
+        let prepared = parse_script(args).and_then(|def| {
+            let mut prep = self.prep_run(
+                &def,
+                None,
+                agent_id,
+                crate::guard::ask::Where::Chat(chat.to_owned()),
+                "script",
+            )?;
+            prep.outside = outside;
+            let inputs = engine::bind_inputs(&def, &Map::new())?;
+            Ok((def, prep, inputs))
+        });
+        let (def, prep, inputs) = match prepared {
+            Ok(p) => p,
+            Err(why) => {
+                let _ = reply.send(format!("Error: {why}"));
+                return;
+            }
+        };
+        let model = ModelRef::new(&prep.provider, &prep.model);
+        let (agent_id, agent_name) = (
+            agent_id.to_owned(),
+            self.roster
+                .agent_ref(agent_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_default(),
+        );
+        self.spawn_flow(prep, def, Go::Fresh(inputs), cancel, None, move |app, o| {
+            let who = Counted {
+                model: &model,
+                agent_id: &agent_id,
+                agent_name: &agent_name,
+                source: Source::Workflow,
+            };
+            app.count_flow_usage(now(), o.usage, &who);
+            let (Finish::Done(text) | Finish::Stopped(text)) = script_finish(&o);
+            let _ = reply.send(text);
+        });
+    }
+
     /// The workflows `agent_id` may run: its own, then those of other agents its settings add.
     /// One of its own wins a name clash, so a name always finds one workflow.
     pub(crate) fn workflows_for(&self, agent_id: &str) -> Vec<&Saved> {

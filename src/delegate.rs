@@ -212,6 +212,7 @@ fn helper(lead: &Agent) -> Agent {
 /// agents, schedules and workflows, background processes and further delegation stay with the lead.
 fn helps(name: &str) -> bool {
     name == tools::SHELL
+        || name == tools::SCRIPT
         || name == crate::web::NAME
         || name == crate::connector::NAME
         || crate::files::is_file_tool(name)
@@ -395,8 +396,8 @@ struct Job {
     limit: Option<u32>,
     /// How it reaches the tools it has that are not run by the worker itself, by tool name.
     routes: std::collections::HashMap<String, Route>,
-    /// Whether it has saved workflows to run (`run_workflow`).
-    flows: bool,
+    /// Its saved workflows, as its brief lists them, when it has any to run (`run_workflow`).
+    flows: Option<String>,
     /// Why each of its workflows whose steps use a tool it chose to approve waits once before it
     /// starts, by the workflow's name in lower case.
     flow_asks: std::collections::HashMap<String, crate::guard::actions::Finding>,
@@ -420,7 +421,8 @@ struct Outcome {
     ms: u32,
 }
 
-fn run_tool(job: &Job, call: &Call) -> String {
+/// Runs one call. `outside` is the outside text in view, which a script it starts carries.
+fn run_tool(job: &Job, call: &Call, outside: Option<&str>) -> String {
     if call.name == tools::SHELL {
         let Some(spec) = command::parse(&call.args) else {
             return "No command was given, so nothing ran.".to_owned();
@@ -451,8 +453,11 @@ fn run_tool(job: &Job, call: &Call) -> String {
     if let Some(route) = job.routes.get(&call.name) {
         return run_route(job, route, call);
     }
-    if call.name == tools::RUN_WORKFLOW && job.flows {
+    if call.name == tools::RUN_WORKFLOW && job.flows.is_some() {
         return run_workflow(job, call);
+    }
+    if call.name == tools::SCRIPT {
+        return run_script(job, call, outside);
     }
     format!("Error: there is no tool called {} for you.", call.name)
 }
@@ -484,6 +489,24 @@ fn run_workflow(job: &Job, call: &Call) -> String {
     // The sender goes with the run, so no answer means the app went before it ended.
     rx.recv()
         .unwrap_or_else(|_| "Error: the workflow could not be run: the app is closing.".to_owned())
+}
+
+/// Runs a script the member wrote, with its tools: started on the UI thread, where the workflow
+/// engine and the connections are, and this waits for its result. Stopping the task stops it.
+fn run_script(job: &Job, call: &Call, outside: Option<&str>) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (agent, chat, args, outside) = (
+        job.run.agent_id.clone(),
+        job.run.session_id.clone(),
+        call.args.clone(),
+        outside.map(str::to_owned),
+    );
+    let cancel = Arc::clone(&job.cancel);
+    crate::app::on_ui_thread(move |app| {
+        app.start_worker_script(&agent, &chat, &args, outside, cancel, tx);
+    });
+    rx.recv()
+        .unwrap_or_else(|_| "Error: the script could not be run: the app is closing.".to_owned())
 }
 
 /// Works on the task until the model answers without asking for a tool. Blocks.
@@ -692,7 +715,7 @@ fn work(job: &Job, tell: &dyn Fn(Note)) -> Outcome {
                 let result = match refused {
                     Some(told) => told,
                     None => {
-                        let result = run_tool(job, call);
+                        let result = run_tool(job, call, in_view.as_deref());
                         let result = job
                             .prep
                             .hooks
@@ -824,17 +847,23 @@ impl Crew {
         crew
     }
 
-    /// The member's tools, one line each: name and the first sentence of what it does. For a
-    /// planner that must plan with what the member can really do.
+    /// The member's tools, one line each: name and the first sentence of what it does, then its
+    /// saved workflows. For a planner that must plan with what the member can really do.
     pub(crate) fn tool_list(&self) -> String {
-        self.job
+        let mut out: String = self
+            .job
             .tools
             .iter()
             .map(|t| {
                 let first = t.description.split(". ").next().unwrap_or_default();
                 format!("- {}: {}\n", t.name, first.trim().trim_end_matches('.'))
             })
-            .collect()
+            .collect();
+        if let Some(flows) = &self.job.flows {
+            out.push_str(flows);
+            out.push('\n');
+        }
+        out
     }
 
     /// Does `task`, with `outside` the outside text it came from, if any. Blocks; `cancel` stops
@@ -1171,7 +1200,7 @@ impl App {
             outside,
             trust_folder: member.trust_workdir,
             routes,
-            flows: flows.is_some(),
+            flows,
             flow_asks: self.workflows_asking(&member.id, &member.approvals.asking()),
             cancel: Arc::new(AtomicBool::new(false)),
         };
@@ -1688,8 +1717,12 @@ mod tests {
         };
         app.workflows.clear();
         let bare = job(&app);
-        assert!(!bare.flows);
+        assert!(bare.flows.is_none());
         assert!(bare.tools.iter().all(|t| t.name != tools::RUN_WORKFLOW));
+        assert!(
+            bare.tools.iter().any(|t| t.name == tools::SCRIPT),
+            "a member can always write a script"
+        );
 
         app.workflows.push(crate::workflow::Saved {
             id: "w1".into(),
@@ -1701,7 +1734,10 @@ mod tests {
             published: None,
         });
         let unadded = job(&app);
-        assert!(!unadded.flows, "another agent's workflow is not its own");
+        assert!(
+            unadded.flows.is_none(),
+            "another agent's workflow is not its own"
+        );
         app.roster.current_mut().unwrap().workflows = vec!["w1".into()];
         let member = app.current().unwrap().clone();
         let given = app
@@ -1716,8 +1752,15 @@ mod tests {
             )
             .unwrap()
             .1;
-        assert!(given.flows);
+        assert!(given.flows.is_some());
         assert!(given.tools.iter().any(|t| t.name == tools::RUN_WORKFLOW));
+        let listed = Crew {
+            name: member.name.clone(),
+            job: given.clone(),
+        }
+        .tool_list();
+        assert!(listed.contains("- run_workflow: ") && listed.contains("- script: "));
+        assert!(listed.contains("\"Email Summery\": Sum up the latest emails"));
         assert!(
             given
                 .brief
