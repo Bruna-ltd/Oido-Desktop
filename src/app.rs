@@ -125,6 +125,8 @@ pub struct App {
     /// the flag that stops each (see `plan::chat`).
     pub plan_on: bool,
     pub planning: std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// What each of those chats shows while its plan is made or run.
+    pub plan_live: std::collections::HashMap<String, crate::plan::chat::Live>,
     /// Summaries opened in a chat, by chat and position.
     pub summaries_open: std::collections::HashSet<(String, usize)>,
     /// Replies whose thinking you opened or closed yourself, by chat and position: open or not.
@@ -387,6 +389,7 @@ impl App {
             bulk: std::collections::HashSet::new(),
             plan_on: persist::plan_on(store.as_ref()),
             planning: std::collections::HashMap::new(),
+            plan_live: std::collections::HashMap::new(),
             summaries_open: std::collections::HashSet::new(),
             thinking_open: std::collections::HashMap::new(),
             viewing: None,

@@ -111,6 +111,7 @@ fn rows(s: &App, agent: &Agent, k: &Kit) -> El {
     // Cards for what the agent is asking, drafting or holding. A few at most, usually none.
     let tail: Vec<El> = draft(s, &chat.id, k)
         .into_iter()
+        .chain(super::flow::plan(s, &chat.id, k))
         .chain(schedule_drafts(s, &chat.id, k))
         .chain(mcp_drafts(s, &chat.id, k))
         .chain(agent_drafts(s, &chat.id, k))

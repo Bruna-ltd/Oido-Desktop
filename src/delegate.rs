@@ -63,7 +63,7 @@ pub struct Stage {
 }
 
 /// What a worker tells the screen as it goes.
-enum Note {
+pub(crate) enum Note {
     /// A model call starts.
     Model,
     Text(String),
@@ -766,6 +766,43 @@ impl Taken {
     }
 }
 
+impl Delegated {
+    /// Takes in what the worker just told the screen.
+    pub(crate) fn hear(&mut self, note: Note) {
+        let d = self;
+        let end_last = |d: &mut Delegated, ok: bool| {
+            if let Some(stage) = d.stages.last_mut().filter(|s| s.ended.is_none()) {
+                (stage.ended, stage.ok) = (Some(Instant::now()), ok);
+            }
+        };
+        match note {
+            Note::Model => {
+                d.text.clear();
+                d.stages.push(Stage {
+                    label: "Thinking".to_owned(),
+                    detail: String::new(),
+                    began: Instant::now(),
+                    ended: None,
+                    ok: true,
+                });
+            }
+            Note::Text(t) => d.text.push_str(&t),
+            Note::ModelDone { input, output } => {
+                (d.input, d.output) = (d.input + input, d.output + output);
+                end_last(d, true);
+            }
+            Note::Tool { name, detail } => d.stages.push(Stage {
+                label: name,
+                detail,
+                began: Instant::now(),
+                ended: None,
+                ok: true,
+            }),
+            Note::ToolDone { ok } => end_last(d, ok),
+        }
+    }
+}
+
 impl Crew {
     pub(crate) fn is(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name.trim())
@@ -804,13 +841,24 @@ impl Crew {
         outside: Option<&str>,
         cancel: &Arc<AtomicBool>,
     ) -> Taken {
+        self.take_telling(task, outside, cancel, &|_| {})
+    }
+
+    /// [`Crew::take`], telling `tell` what the member does as it goes.
+    pub(crate) fn take_telling(
+        &self,
+        task: &str,
+        outside: Option<&str>,
+        cancel: &Arc<AtomicBool>,
+        tell: &dyn Fn(Note),
+    ) -> Taken {
         let mut job = self.job.clone();
         job.run.id = new_id();
         job.run.title = crate::runs::title_of(task);
         job.task = task.to_owned();
         job.outside = outside.map(str::to_owned);
         job.cancel = Arc::clone(cancel);
-        let out = work(&job, &|_| {});
+        let out = work(&job, tell);
         Taken { run: job.run, out }
     }
 }
@@ -1213,36 +1261,7 @@ impl App {
         else {
             return;
         };
-        let end_last = |d: &mut Delegated, ok: bool| {
-            if let Some(stage) = d.stages.last_mut().filter(|s| s.ended.is_none()) {
-                (stage.ended, stage.ok) = (Some(Instant::now()), ok);
-            }
-        };
-        match note {
-            Note::Model => {
-                d.text.clear();
-                d.stages.push(Stage {
-                    label: "Thinking".to_owned(),
-                    detail: String::new(),
-                    began: Instant::now(),
-                    ended: None,
-                    ok: true,
-                });
-            }
-            Note::Text(t) => d.text.push_str(&t),
-            Note::ModelDone { input, output } => {
-                (d.input, d.output) = (d.input + input, d.output + output);
-                end_last(d, true);
-            }
-            Note::Tool { name, detail } => d.stages.push(Stage {
-                label: name,
-                detail,
-                began: Instant::now(),
-                ended: None,
-                ok: true,
-            }),
-            Note::ToolDone { ok } => end_last(d, ok),
-        }
+        d.hear(note);
     }
 
     /// A team member finished: its run is recorded, and its answer goes back to the agent.
@@ -1388,8 +1407,9 @@ impl App {
                 std::thread::sleep(Duration::from_secs(1));
                 handle.update(|app, _| {
                     app.tick = app.tick.wrapping_add(1);
-                    let working =
-                        !app.live.is_empty() || app.delegated.values().any(|d| d.ended.is_none());
+                    let working = !app.live.is_empty()
+                        || !app.plan_live.is_empty()
+                        || app.delegated.values().any(|d| d.ended.is_none());
                     if !working {
                         BEATING.store(false, Ordering::Relaxed);
                     }

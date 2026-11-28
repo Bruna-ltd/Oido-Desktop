@@ -167,6 +167,91 @@ pub fn delegation(s: &App, t: &ToolCall, writing: bool, j: usize, k: &Kit) -> El
     card
 }
 
+/// The card for a plan being made or run in chat `sid`: what is being done, the steps with where
+/// each stands, and what the current model call is doing.
+pub fn plan(s: &App, sid: &str, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let live = s.plan_live.get(sid)?;
+    let d = &live.work;
+    let mut facts = clock(since(d.began, None));
+    if d.input + d.output > 0 {
+        facts = format!("{facts} · {}", tokens(d.input + d.output));
+    }
+    let sid = sid.to_owned();
+    let head = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(mark(State::Running, k))
+        .child(
+            text(live.doing.clone())
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .child(text(facts).font(k.ty.small).color(c.text_faint))
+        .child(
+            Button::new("Stop")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut App| s.cancel_session(&sid))
+                .build(k)
+                .key("stop-plan"),
+        );
+    let mut card = col()
+        .key("plan-live")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_muted)
+        .child(head);
+    if let Some(p) = &live.plan {
+        card = card.child(col().w_full().gap(3.0).children(p.steps.iter().map(|st| {
+            let state = plan_step_state(st.status, live.step == Some(st.id));
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(mark(state, k))
+                .child(
+                    text(format!("{}. {}", st.id, st.action))
+                        .font(k.ty.small)
+                        .color(if state == State::Running {
+                            c.text_base
+                        } else {
+                            c.text_muted
+                        })
+                        .truncate(),
+                )
+        })));
+    }
+    card = card.child(steps(d, k));
+    if !d.text.is_empty() {
+        card = card.child(
+            text(tail(&d.text))
+                .font(k.ty.caption())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    Some(card)
+}
+
+/// Where a plan step stands on the card: the one being run spins, pending ones wait.
+fn plan_step_state(status: crate::plan::StepStatus, running: bool) -> State {
+    use crate::plan::StepStatus;
+    match status {
+        StepStatus::Done => State::Done,
+        StepStatus::Failed => State::Failed,
+        StepStatus::Pending if running => State::Running,
+        StepStatus::Pending => State::Pending,
+    }
+}
+
 /// The end of what is being written, from a word boundary where there is one.
 fn tail(written: &str) -> String {
     let count = written.chars().count();
@@ -227,6 +312,15 @@ mod tests {
             output: output.map(str::to_owned),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_plan_step_spins_only_while_it_runs() {
+        use crate::plan::StepStatus;
+        assert_eq!(plan_step_state(StepStatus::Pending, true), State::Running);
+        assert_eq!(plan_step_state(StepStatus::Pending, false), State::Pending);
+        assert_eq!(plan_step_state(StepStatus::Done, true), State::Done);
+        assert_eq!(plan_step_state(StepStatus::Failed, false), State::Failed);
     }
 
     #[test]

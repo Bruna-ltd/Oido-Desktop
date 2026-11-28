@@ -29,7 +29,7 @@ use super::router::{self, Handler, Turn};
 use super::store::Store;
 use super::{Gate, Plan, PlanError, PlanStatus, State, Step, StepSpec, StepStatus};
 use crate::app::App;
-use crate::delegate::{Crew, Taken};
+use crate::delegate::{Crew, Delegated, Note, Taken};
 use crate::model::{Message, Outcome as Finish};
 use crate::typesafe;
 
@@ -88,6 +88,11 @@ impl App {
         let folder = self.workdir_of(sid);
         let cancel = Arc::new(AtomicBool::new(false));
         self.planning.insert(sid.to_owned(), Arc::clone(&cancel));
+        self.plan_live.insert(
+            sid.to_owned(),
+            Live::new(sid, "Reading your request", &cancel),
+        );
+        self.beat();
         self.refresh_status_of(sid);
         let (sid, message) = (sid.to_owned(), message.to_owned());
         let stopped = Arc::clone(&cancel);
@@ -114,6 +119,7 @@ impl App {
                     app.record_taken(t);
                 }
                 app.planning.remove(&sid);
+                app.plan_live.remove(&sid);
                 app.refresh_status_of(&sid);
                 // Stopped meanwhile: no reply is started either.
                 if ordinary && !stopped.load(Ordering::Relaxed) {
@@ -141,6 +147,63 @@ impl App {
 }
 
 /// What a worker needs to look at one message.
+/// What a chat shows while its plan is made or run: the plan as it stands once there is one, what
+/// is being done now, and that model call's stages.
+pub struct Live {
+    pub plan: Option<Plan>,
+    /// The step being run, if a step is.
+    pub step: Option<u32>,
+    pub doing: String,
+    pub work: Delegated,
+}
+
+impl Live {
+    pub(crate) fn new(sid: &str, doing: &str, cancel: &Arc<AtomicBool>) -> Live {
+        Live {
+            plan: None,
+            step: None,
+            doing: doing.to_owned(),
+            work: Delegated {
+                sid: sid.to_owned(),
+                member_id: String::new(),
+                began: std::time::Instant::now(),
+                ended: None,
+                text: String::new(),
+                stages: Vec::new(),
+                input: 0,
+                output: 0,
+                cancel: Arc::clone(cancel),
+            },
+        }
+    }
+}
+
+/// Changes chat `sid`'s [`Live`], on the UI thread, if the plan is still on.
+fn live(sid: &str, f: impl FnOnce(&mut Live) + Send + 'static) {
+    let sid = sid.to_owned();
+    crate::app::on_ui_thread(move |app| {
+        if let Some(l) = app.plan_live.get_mut(&sid) {
+            f(l);
+        }
+    });
+}
+
+/// A new piece of work starts in chat `sid`: `step` (none while planning), described as `doing`.
+fn doing(sid: &str, step: Option<u32>, doing: String) {
+    live(sid, move |l| {
+        let cancel = Arc::clone(&l.work.cancel);
+        let plan = l.plan.take();
+        *l = Live::new(&l.work.sid, &doing, &cancel);
+        (l.plan, l.step) = (plan, step);
+    });
+}
+
+/// Passes what a worker says on to chat `sid`'s live stages.
+fn teller(sid: &str) -> impl Fn(Note) + use<> {
+    let sid = sid.to_owned();
+    move |note| live(&sid, move |l| l.work.hear(note))
+}
+
 struct Setup<'a> {
     sid: &'a str,
     key: &'a str,
@@ -255,6 +318,7 @@ fn decide(s: &Setup, store: &Store) -> bool {
     let asker = s.crew.without_tools();
     let tools = s.crew.tool_list();
     let planner = ModelPlanner {
+        sid: s.sid,
         crew: &asker,
         tools: &tools,
         cancel: s.cancel,
@@ -290,6 +354,7 @@ fn revise(s: &Setup, store: &Store, plan: &mut Plan) {
     let asker = s.crew.without_tools();
     let tools = s.crew.tool_list();
     let planner = ModelPlanner {
+        sid: s.sid,
         crew: &asker,
         tools: &tools,
         cancel: s.cancel,
@@ -333,12 +398,14 @@ fn go(s: &Setup, store: &Store, state: &mut State, plan: &mut Plan) {
     let asker = s.crew.without_tools();
     let tools = s.crew.tool_list();
     let planner = ModelPlanner {
+        sid: s.sid,
         crew: &asker,
         tools: &tools,
         cancel: s.cancel,
         taken: s.taken,
     };
     let runner = ModelRunner {
+        sid: s.sid,
         crew: s.crew,
         cancel: s.cancel,
         taken: s.taken,
@@ -359,7 +426,11 @@ fn go(s: &Setup, store: &Store, state: &mut State, plan: &mut Plan) {
             .collect(),
     );
     let replans = Cell::new(plan.replans);
+    let shown = plan.clone();
+    live(s.sid, move |l| l.plan = Some(shown));
     let outcome = run(plan, &runner, &planner, s.cancel, &mut |p| {
+        let shown = p.clone();
+        live(s.sid, move |l| l.plan = Some(shown));
         if let Err(e) = store.save_plan(p) {
             warn("could not save the plan", e);
         }
@@ -563,6 +634,7 @@ fn step_prompt(goal: &str, done: &[(String, String)], action: &str) -> String {
 
 /// The agent's model, asked for steps with no tools in hand.
 struct ModelPlanner<'a> {
+    sid: &'a str,
     crew: &'a Crew,
     /// The tools the steps run with, from [`Crew::tool_list`].
     tools: &'a str,
@@ -571,8 +643,11 @@ struct ModelPlanner<'a> {
 }
 
 impl ModelPlanner<'_> {
-    fn ask(&self, task: &str) -> Result<Vec<StepSpec>, PlanError> {
-        let taken = self.crew.take(task, None, self.cancel);
+    fn ask(&self, task: &str, what: &str) -> Result<Vec<StepSpec>, PlanError> {
+        doing(self.sid, None, what.to_owned());
+        let taken = self
+            .crew
+            .take_telling(task, None, self.cancel, &teller(self.sid));
         let reply = taken.answer();
         self.taken.borrow_mut().push(taken);
         parse_steps(&reply.map_err(PlanError::Planner)?)
@@ -581,15 +656,21 @@ impl ModelPlanner<'_> {
 
 impl Planner for ModelPlanner<'_> {
     fn plan(&self, request: &str) -> Result<Vec<StepSpec>, PlanError> {
-        self.ask(&plan_prompt(request, self.tools))
+        self.ask(&plan_prompt(request, self.tools), "Making a plan")
     }
 
     fn replan(&self, plan: &Plan, failed: &Step) -> Result<Vec<StepSpec>, PlanError> {
-        self.ask(&replan_prompt(plan, failed, self.tools))
+        self.ask(
+            &replan_prompt(plan, failed, self.tools),
+            "A step failed: changing the plan",
+        )
     }
 
     fn revise(&self, plan: &Plan, change: &str) -> Result<Vec<StepSpec>, PlanError> {
-        self.ask(&revise_prompt(plan, change, self.tools))
+        self.ask(
+            &revise_prompt(plan, change, self.tools),
+            "Changing the plan",
+        )
     }
 }
 
@@ -608,6 +689,7 @@ fn blocked(reply: &str) -> Option<String> {
 }
 
 struct ModelRunner<'a> {
+    sid: &'a str,
     crew: &'a Crew,
     cancel: &'a Arc<AtomicBool>,
     taken: &'a RefCell<Vec<Taken>>,
@@ -619,7 +701,14 @@ struct ModelRunner<'a> {
 impl StepRunner for ModelRunner<'_> {
     fn run(&self, step: &Step) -> Result<String, String> {
         let task = step_prompt(&self.goal, &self.done.borrow(), &step.action);
-        let taken = self.crew.take(&task, None, self.cancel);
+        doing(
+            self.sid,
+            Some(step.id),
+            format!("Step {}: {}", step.id, step.action),
+        );
+        let taken = self
+            .crew
+            .take_telling(&task, None, self.cancel, &teller(self.sid));
         let answer = taken.answer().and_then(|text| match blocked(&text) {
             Some(why) => Err(why),
             None => Ok(text),
