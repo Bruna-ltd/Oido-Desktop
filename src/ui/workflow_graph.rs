@@ -155,24 +155,30 @@ pub fn view(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_press(|s: &mut App| s.select_step(None))
         .child(dots(s, k))
         .child(world)
-        .child(execute(s, k))
+        .child(execute(s, ed, k, layer))
         .child(controls(ed, k))
         .child(menu(s, k, layer))
 }
 
 /// Runs the workflow as it stands, for real, big and in the middle of the bottom edge of the
-/// drawing.
-fn execute(s: &App, k: &Kit) -> El {
+/// drawing, as the agent picked beside it. With no agent it cannot run.
+fn execute(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
     let running = s.wf_test.running.is_some();
+    let none = ed.agents.is_empty() && !running;
     let button = Button::new(if running { "Stop" } else { "Execute workflow" })
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::ExtraLarge)
+        .disabled(none)
         .icon(if running {
             &super::icons::STOP
         } else {
             &icons::NODE_FLASK
         })
-        .help("Runs the draft with its steps for real. Nothing is published or saved.");
+        .help(if none {
+            "Choose an agent to run it first, under Agents in the workflow's details."
+        } else {
+            "Runs the draft with its steps for real. Nothing is published or saved."
+        });
     let button = if running {
         button.on_press(|s: &mut App| s.stop_test())
     } else {
@@ -182,7 +188,10 @@ fn execute(s: &App, k: &Kit) -> El {
         .key("wfg-execute")
         .pin(Some(0.0), None, Some(0.0), Some(24.0))
         .justify_center()
+        .center_y()
+        .gap(12.0)
         .child(button.build(k))
+        .children(super::workflow_editor::runner_pick(s, ed, k, layer))
 }
 
 /// Undo, redo, fit and zoom, in the corner of the canvas.
@@ -933,7 +942,6 @@ mod tests {
         let mut app = crate::testing::samples();
         let w = Saved {
             id: "w1".into(),
-            agent_id: "a1".into(),
             name: "Flow".into(),
             goal: String::new(),
             definition: serde_json::from_value(json!({"steps": [

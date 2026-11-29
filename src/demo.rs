@@ -1372,7 +1372,6 @@ pub static SCENES: &[Scene] = &[
         };
         let w = Saved {
             id: "w1".into(),
-            agent_id: "atlas".into(),
             name: "Weekly changelog".into(),
             goal: "Turns the week's commits into a changelog.".into(),
             definition: def,
@@ -1386,6 +1385,9 @@ pub static SCENES: &[Scene] = &[
             ..w.clone()
         };
         s.workflows = vec![w, other];
+        if let Some(a) = s.roster.agent_mut("atlas") {
+            a.workflows = vec!["w1".into(), "w2".into()];
+        }
         s.wf_open = Some("w1".into());
         s.wf_inputs = vec![("since".into(), TextEdit::new("1 week ago"))];
         let log = |what: &str, out: &str, err: Option<&str>| StepLog {
@@ -1403,6 +1405,7 @@ pub static SCENES: &[Scene] = &[
             RunRecord {
                 id: "r1".into(),
                 workflow_id: "w1".into(),
+                agent_id: Some("atlas".into()),
                 started_by: "you".into(),
                 status: RunStatus::Succeeded,
                 inputs: "{}".into(),
@@ -1430,6 +1433,7 @@ pub static SCENES: &[Scene] = &[
             RunRecord {
                 id: "r2".into(),
                 workflow_id: "w1".into(),
+                agent_id: Some("atlas".into()),
                 started_by: "agent".into(),
                 status: RunStatus::Failed,
                 inputs: "{}".into(),
@@ -1458,7 +1462,7 @@ pub static SCENES: &[Scene] = &[
         use crate::workflow::editor::Editor;
         nested_workflow(s);
         if let Some(w) = s.workflows.first() {
-            s.wf_editor = Some(Editor::from_saved(w));
+            s.wf_editor = Some(with_atlas(Editor::from_saved(w)));
         }
     }),
     ("workflow-graph", |s| graph_scene(s)),
@@ -1725,7 +1729,7 @@ pub static SCENES: &[Scene] = &[
         .unwrap_or_default();
         if let Some(w) = s.workflows.first_mut() {
             w.definition.steps = vec![step];
-            s.wf_editor = Some(Editor::from_saved(w));
+            s.wf_editor = Some(with_atlas(Editor::from_saved(w)));
         }
     }),
     ("workflow-waiting", |s| {
@@ -1746,7 +1750,7 @@ pub static SCENES: &[Scene] = &[
         use crate::workflow::engine::{Ending, Outcome, Usage};
         nested_workflow(s);
         if let Some(w) = s.workflows.first() {
-            s.wf_editor = Some(Editor::from_saved(w));
+            s.wf_editor = Some(with_atlas(Editor::from_saved(w)));
         }
         let steps = s
             .wf_runs
@@ -2159,7 +2163,7 @@ fn graph_scene(s: &mut App) {
         .unwrap_or_default();
     if let Some(w) = s.workflows.first_mut() {
         w.definition = def;
-        s.wf_editor = Some(Editor::from_saved(w));
+        s.wf_editor = Some(with_atlas(Editor::from_saved(w)));
     }
     // A snapshot draws one frame, so the view cannot report its size first: give it what the
     // window leaves beside the form.
@@ -2171,13 +2175,19 @@ fn graph_scene(s: &mut App) {
     });
 }
 
+/// The sample workflow's editor, run by the sample agent that lists it.
+fn with_atlas(mut ed: crate::workflow::editor::Editor) -> crate::workflow::editor::Editor {
+    ed.agents = vec!["atlas".into()];
+    ed.runner = "atlas".into();
+    ed
+}
+
 fn nested_workflow(s: &mut App) {
     use crate::workflow::engine::StepLog;
     use crate::workflow::{RunRecord, RunStatus, Saved};
     load_samples(s);
     let w = Saved {
             id: "w1".into(),
-            agent_id: "atlas".into(),
             name: "Tidy downloads".into(),
             goal: "Sorts what is in the folder, one kind at a time.".into(),
             definition: serde_json::from_value(serde_json::json!({
@@ -2203,6 +2213,7 @@ fn nested_workflow(s: &mut App) {
     s.wf_runs = vec![RunRecord {
         id: "r1".into(),
         workflow_id: "w1".into(),
+        agent_id: Some("atlas".into()),
         started_by: "you".into(),
         status: RunStatus::Succeeded,
         inputs: "{}".into(),
@@ -2251,6 +2262,9 @@ fn nested_workflow(s: &mut App) {
         pause: None,
     }];
     s.workflows = vec![w.clone()];
+    if let Some(a) = s.roster.agent_mut("atlas") {
+        a.workflows = vec!["w1".into()];
+    }
     s.wf_open = Some("w1".into());
     s.route = Route::Workflows;
 }
@@ -2277,7 +2291,7 @@ fn simple_workflow(s: &mut App, mode: &str) {
     // The first step has no name for its result yet: the check reads it, so it has one.
     if let Some(w) = s.workflows.first_mut() {
         w.definition = def;
-        let mut ed = Editor::from_saved(w);
+        let mut ed = with_atlas(Editor::from_saved(w));
         ed.steps[0].bind = rune::TextEdit::new("command");
         s.wf_editor = Some(ed);
     }

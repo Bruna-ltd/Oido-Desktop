@@ -1,6 +1,5 @@
-//! Workflows to try the builder on. Each is small, and between them they use every kind of step.
-//! They only run harmless commands (`echo`, `ls`, `sleep`, `date`) and change nothing on the
-//! computer, so they are safe to run, edit and break.
+//! Small workflows the tests run through the app. Between them they use every kind of step. They
+//! only run harmless commands (`echo`, `ls`, `sleep`, `date`) and change nothing on the computer.
 
 use serde_json::{Value, json};
 

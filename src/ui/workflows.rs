@@ -28,15 +28,6 @@ fn new_button(k: &Kit) -> El {
         .key("wf-new")
 }
 
-fn examples_button(k: &Kit) -> El {
-    Button::new("Add examples")
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(|s: &mut App| s.add_examples())
-        .build(k)
-        .key("wf-examples")
-}
-
 /// What the last press said, if anything.
 fn notice(s: &App, k: &Kit) -> Option<El> {
     s.wf_notice.as_ref().map(|why| {
@@ -57,18 +48,13 @@ fn empty(s: &App, k: &Kit) -> El {
         .gap(6.0)
         .child(text("No workflows yet").font(k.ty.body_medium).color(k.c.text_base))
         .child(
-            text("Have an agent do something with its tools, then type /save-workflow in the chat. It becomes steps you can run again. Or add a few examples to try the builder on.")
+            text("Have an agent do something with its tools, then type /save-workflow in the chat. It becomes steps you can run again. Or make one in the builder.")
                 .font(k.ty.caption())
                 .color(k.c.text_muted)
                 .max_w(460.0)
                 .wrap(),
         )
-        .child(
-            row()
-                .gap(8.0)
-                .child(new_button(k))
-                .child(examples_button(k)),
-        )
+        .child(new_button(k))
         .children(notice(s, k))
 }
 
@@ -160,7 +146,6 @@ fn index(s: &App, k: &Kit) -> El {
                                 ),
                         )
                         .child(el().grow(1.0))
-                        .child(examples_button(k))
                         .child(
                             Button::new("New workflow")
                                 .variant(ButtonVariant::Submit)
@@ -190,23 +175,33 @@ fn index(s: &App, k: &Kit) -> El {
         )
 }
 
+/// Who may run a workflow, short: "No agent", "Ana", "Ana, Bo", "Ana, Bo +2".
+fn agents_label(names: &[&str]) -> String {
+    match names {
+        [] => "No agent".to_owned(),
+        [one] => (*one).to_owned(),
+        [a, b] => format!("{a}, {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} +{}", rest.len()),
+    }
+}
+
 /// One workflow as a card: its name, how long ago it was made and published, who runs it and how
 /// many steps it has, and whether it is live.
 fn item(s: &App, w: &Saved, k: &Kit) -> El {
     let c = &k.c;
-    let agent = s
+    let names: Vec<&str> = s
         .roster
-        .agent_ref(&w.agent_id)
-        .map_or("", |a| a.name.as_str());
+        .runners_of(&w.id)
+        .into_iter()
+        .map(|a| a.name.as_str())
+        .collect();
     let id = w.id.clone();
     let mut meta = Vec::new();
     if let Some(p) = &w.published {
         meta.push(format!("Published {}", ago(now() - p.at)));
     }
     meta.push(format!("Created {}", ago(now() - w.created_at)));
-    if !agent.is_empty() {
-        meta.push(agent.to_owned());
-    }
+    meta.push(agents_label(&names));
     meta.push(format!(
         "{} steps",
         crate::workflow::editor::step_count(&w.definition)
@@ -281,10 +276,18 @@ fn actions(s: &App, w: &Saved, k: &Kit) -> El {
         })
     } else {
         let run_id = id.clone();
-        small("Run", ButtonVariant::Outline, "wf-run").on_press(move |s: &mut App| {
-            s.select_workflow(&run_id);
-            s.run_open_workflow();
-        })
+        let none = s.roster.runners_of(&w.id).is_empty();
+        small("Run", ButtonVariant::Outline, "wf-run")
+            .disabled(none)
+            .help(if none {
+                "No agent may run it yet. Choose one under Agents in its editor."
+            } else {
+                "Run it now"
+            })
+            .on_press(move |s: &mut App| {
+                s.select_workflow(&run_id);
+                s.run_open_workflow();
+            })
     });
     let edit_id = id.clone();
     out = out.child(

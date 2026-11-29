@@ -956,25 +956,17 @@ fn tools_field(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         ))
 }
 
-/// The workflows block: other agents' workflows this one may run too. Its own are always its,
-/// so they are not listed.
+/// The workflows block: the workflows this agent may run. It is the same list a workflow's
+/// editor changes from the other side.
 fn workflows_field(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
-    let own = match &s.roster.editing {
-        Some(crate::agents::FormKind::Edit(t)) => Some(t.id.as_str()),
-        _ => None,
-    };
     let items: Vec<Item> = s
         .workflows
         .iter()
-        .filter(|w| Some(w.agent_id.as_str()) != own)
         .map(|w| Item {
             name: w.id.clone(),
             label: w.name.clone(),
             description: w.goal.clone(),
-            group: s
-                .roster
-                .agent_ref(&w.agent_id)
-                .map_or_else(String::new, |a| a.name.clone()),
+            group: String::new(),
         })
         .collect();
     // A workflow deleted since it was added is no longer offered, nor shown as chosen.
@@ -988,7 +980,7 @@ fn workflows_field(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .collect();
     field(
         "Workflows",
-        "Its own workflows are always its. Add other agents' workflows here, so it knows them and can run them, with its own model, tools and folder.",
+        "The workflows it knows and may run, with its own model, tools and folder. A workflow's editor picks its agents too.",
         k,
     )
     .child(super::multi_picker::build(
@@ -1000,7 +992,7 @@ fn workflows_field(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             title: "Workflows",
             placeholder: "Add workflows",
             noun: ("workflow", "workflows"),
-            none: "No other agent has a workflow yet.",
+            none: "There is no workflow yet.",
             items,
             chosen,
             get: |s| &s.roster.form.workflow_picker,

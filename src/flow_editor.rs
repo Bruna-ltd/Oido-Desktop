@@ -155,66 +155,31 @@ impl App {
             .collect()
     }
 
-    /// Adds the example workflows to the open agent (or the first), except any it already has by
-    /// name, and says how many it added. They only run harmless commands, to try the builder on.
-    pub fn add_examples(&mut self) {
-        let Some((agent_id, agent_name)) = self
-            .roster
-            .current()
-            .or_else(|| self.roster.list.first())
-            .map(|a| (a.id.clone(), a.name.clone()))
-        else {
-            self.wf_notice = Some("Make an agent first: a workflow belongs to one.".to_owned());
-            return;
-        };
-        let have: Vec<String> = self
-            .workflows
-            .iter()
-            .filter(|w| w.agent_id == agent_id)
-            .map(|w| w.name.to_lowercase())
-            .collect();
-        let mut added = 0;
-        for e in crate::workflow::examples::all() {
-            if have.contains(&e.name.to_lowercase()) {
-                continue;
-            }
-            let w = crate::workflow::Saved {
-                id: new_id(),
-                agent_id: agent_id.clone(),
-                name: e.name.to_owned(),
-                goal: e.goal.to_owned(),
-                // The examples are safe to run, and meant to be tried, so they start live.
-                published: Some(crate::workflow::Published {
-                    definition: e.definition.clone(),
-                    at: now(),
-                }),
-                definition: e.definition,
-                created_at: now(),
-            };
-            self.save("the workflow", |db| db.insert_workflow(&w));
-            added += 1;
-        }
-        self.reload_workflows();
-        self.wf_notice = Some(match added {
-            0 => format!("{agent_name} already has the examples."),
-            n => format!("Added {n} example workflows to {agent_name}."),
-        });
-    }
-
-    /// Opens the editor on a new workflow, for the first agent until another is chosen.
+    /// Opens the editor on a new workflow, with no agent until one is chosen.
     pub fn new_workflow(&mut self) {
-        let agent = self
-            .roster
-            .list
-            .first()
-            .map(|a| a.id.clone())
-            .unwrap_or_default();
         self.wf_menu = None;
         self.reset_test();
         self.wf_editor = Some(Editor::blank_named(
-            &agent,
             self.workflows.iter().map(|w| w.name.as_str()),
         ));
+    }
+
+    /// The editor on saved workflow `w`, with the agents that list it, and the one last run
+    /// with picked to run it if it is one of them.
+    pub(crate) fn editor_for(&self, w: &crate::workflow::Saved) -> Editor {
+        let mut ed = Editor::from_saved(w);
+        ed.agents = self
+            .roster
+            .runners_of(&w.id)
+            .into_iter()
+            .map(|a| a.id.clone())
+            .collect();
+        ed.runner = if ed.agents.contains(&self.wf_last_runner) {
+            self.wf_last_runner.clone()
+        } else {
+            ed.agents.first().cloned().unwrap_or_default()
+        };
+        ed
     }
 
     /// A card was pressed: open that workflow in the builder.
@@ -235,7 +200,7 @@ impl App {
         if self.wf_jobs.contains_key(&wf.id) {
             return;
         }
-        let ed = Editor::from_saved(wf);
+        let ed = self.editor_for(wf);
         self.wf_menu = None;
         self.reset_test();
         self.wf_editor = Some(ed);
@@ -305,6 +270,7 @@ impl App {
             ed.name_required_results();
         }
         self.autosave();
+        let runner = self.editor_runner();
         let Some(ed) = &mut self.wf_editor else {
             return;
         };
@@ -334,12 +300,7 @@ impl App {
             // Only the steps that run are checked, and what is wrong there is said here, on the
             // run, so the way out is clear.
             Some(at) => match ed.definition_through(at) {
-                Ok(def) if !ed.agent_id.is_empty() => def,
-                Ok(_) => {
-                    self.wf_test.notice =
-                        Some("Choose the agent this workflow belongs to first.".to_owned());
-                    return;
-                }
+                Ok(def) => def,
                 Err(why) => {
                     self.wf_test.notice = Some(problems_notice(
                         "This step cannot run yet, because of what is before it or in it:",
@@ -349,7 +310,14 @@ impl App {
                 }
             },
         };
-        let (agent_id, own) = (ed.agent_id.clone(), ed.workflow.clone());
+        let own = ed.workflow.clone();
+        let agent_id = match runner {
+            Ok(id) => id,
+            Err(why) => {
+                self.wf_test.notice = Some(why);
+                return;
+            }
+        };
         let name = match ed.name.text.trim() {
             "" => "this workflow".to_owned(),
             n => n.to_owned(),
@@ -477,9 +445,6 @@ impl App {
     /// same as what is kept. A new workflow is first kept when it has a step. Returns its id.
     fn persist_draft(&mut self) -> Option<String> {
         let ed = self.wf_editor.as_ref()?;
-        if ed.agent_id.is_empty() {
-            return None;
-        }
         let existing = ed
             .workflow
             .as_ref()
@@ -491,6 +456,11 @@ impl App {
         let id = ed.workflow.clone().unwrap_or_else(new_id);
         let draft = ed.draft(&id, created);
         let is_new = existing.is_none();
+        // Names are unique: one that clashes waits, unkept, until it is changed.
+        if self.workflow_name_taken(&draft.name, Some(&id)) {
+            return None;
+        }
+        let agents = ed.agents.clone();
         let same = existing.is_some_and(|w| {
             w.name == draft.name && w.goal == draft.goal && w.definition == draft.definition
         });
@@ -503,6 +473,11 @@ impl App {
                 }
             });
             self.load_workflows();
+        }
+        if is_new {
+            for a in &agents {
+                self.list_workflow(a, &id, true);
+            }
         }
         if let Some(ed) = &mut self.wf_editor {
             ed.workflow = Some(id.clone());
@@ -542,8 +517,15 @@ impl App {
         let id = ed.workflow.clone().unwrap_or_else(new_id);
         let saved = ed.saved(&id, created).ok()?;
         let is_new = existing.is_none();
-        // What the draft calls must at least exist; whether it is live is for publishing.
-        if let Err(why) = self.flow_closure(&saved.agent_id, Some(&id), &saved.definition) {
+        let (agents, runner) = (ed.agents.clone(), ed.runner.clone());
+        if self.workflow_name_taken(&saved.name, Some(&id)) {
+            self.editor_says(format!("Another workflow is called {:?}.", saved.name));
+            return None;
+        }
+        // What the draft calls must at least exist, among what the agent that runs it may run if
+        // one is picked; whether it is live is for publishing.
+        let runner = (!runner.is_empty()).then_some(runner.as_str());
+        if let Err(why) = self.flow_closure(runner, Some(&id), &saved.definition) {
             if let Some(ed) = &mut self.wf_editor {
                 ed.problems = vec![why];
             }
@@ -556,6 +538,11 @@ impl App {
                 db.update_workflow(&saved)
             }
         });
+        if is_new {
+            for a in &agents {
+                self.list_workflow(a, &id, true);
+            }
+        }
         if let Some(ed) = &mut self.wf_editor {
             ed.workflow = Some(id.clone());
         }
@@ -600,7 +587,7 @@ impl App {
         match self.revert_workflow(&id) {
             Ok(()) => {
                 if let Some(w) = self.workflows.iter().find(|w| w.id == id) {
-                    self.wf_editor = Some(Editor::from_saved(w));
+                    self.wf_editor = Some(self.editor_for(w));
                 }
                 self.wf_graph.selected = None;
                 self.wf_notice = Some("Back to the published version.".to_owned());
@@ -693,16 +680,77 @@ impl App {
         }
     }
 
-    pub fn choose_agent(&mut self, name: &str) {
+    /// Adds agent `id` to the agents that may run the open workflow, or takes it off. A saved
+    /// workflow's agents are the ones that list it, so that list changes, and is kept, at once.
+    pub fn toggle_editor_agent(&mut self, id: &str) {
+        let Some(ed) = &mut self.wf_editor else {
+            return;
+        };
+        let on = !ed.agents.iter().any(|a| a == id);
+        if on {
+            ed.agents.push(id.to_owned());
+        } else {
+            ed.agents.retain(|a| a != id);
+        }
+        if !ed.agents.contains(&ed.runner) {
+            ed.runner = ed.agents.first().cloned().unwrap_or_default();
+        }
+        if let Some(wf) = ed.workflow.clone() {
+            self.list_workflow(id, &wf, on);
+        }
+    }
+
+    /// Puts workflow `wf` on agent `agent`'s list, or takes it off, and keeps that.
+    pub(crate) fn list_workflow(&mut self, agent: &str, wf: &str, on: bool) {
+        let Some(a) = self.roster.agent_mut(agent) else {
+            return;
+        };
+        if a.workflows.iter().any(|w| w == wf) == on {
+            return;
+        }
+        if on {
+            a.workflows.push(wf.to_owned());
+        } else {
+            a.workflows.retain(|w| w != wf);
+        }
+        if let Some(t) = self.roster.target_of_agent(agent) {
+            self.save_agent_row(&t);
+        }
+    }
+
+    /// Picks which of the open workflow's agents a run or test from the editor uses.
+    pub fn choose_runner(&mut self, name: &str) {
         let id = self
             .agent_choices()
             .into_iter()
-            .find(|(n, _)| n == name)
+            .find(|(n, id)| {
+                n == name
+                    && self
+                        .wf_editor
+                        .as_ref()
+                        .is_some_and(|e| e.agents.contains(id))
+            })
             .map(|(_, id)| id);
         if let (Some(ed), Some(id)) = (&mut self.wf_editor, id) {
-            ed.agent_id = id;
+            ed.runner = id.clone();
+            self.wf_last_runner = id;
         }
         self.wf_menu = None;
+    }
+
+    /// The agent a run or test from the editor uses, or why there is none.
+    fn editor_runner(&self) -> Result<String, String> {
+        match self.wf_editor.as_ref().map(|e| e.runner.as_str()) {
+            Some("") | None => Err("Choose an agent to run this workflow first.".to_owned()),
+            Some(id) => Ok(id.to_owned()),
+        }
+    }
+
+    /// Whether a workflow other than `except` is called `name`, in any case.
+    pub(crate) fn workflow_name_taken(&self, name: &str, except: Option<&str>) -> bool {
+        self.workflows
+            .iter()
+            .any(|w| Some(w.id.as_str()) != except && w.name.eq_ignore_ascii_case(name.trim()))
     }
 
     /// Adds the kind of step the menu entry `label` names to the end of a list.
@@ -937,7 +985,9 @@ impl App {
         if self.wf_test.running.is_some() || self.wf_mapper.running {
             return;
         }
-        let Some(ed) = &self.wf_editor else { return };
+        if self.wf_editor.is_none() {
+            return;
+        }
         let say = |app: &mut App, why: &str| app.wf_mapper.notice = Some(why.to_owned());
         self.wf_mapper.notice = None;
         let Some(result) = self.result_of(at) else {
@@ -949,7 +999,10 @@ impl App {
             Ok(m) => m,
             Err(why) => return say(self, &why),
         };
-        let agent_id = ed.agent_id.clone();
+        let agent_id = match self.editor_runner() {
+            Ok(id) => id,
+            Err(why) => return say(self, &why),
+        };
         let prep = match self.prepare_model_with(&agent_id, self.wf_mapper.model.as_ref()) {
             Ok(p) => p,
             Err(why) => return say(self, &why),
@@ -1227,6 +1280,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         let label = crate::workflow::editor::KINDS
             .iter()
             .find(|k| k.kind == crate::workflow::definition::TOOL)
@@ -1264,6 +1318,77 @@ mod tests {
         assert!(!app.wf_complete_key(&c, &press(Key::Text("x".into()))));
     }
 
+    /// The open agent may run the workflow in the editor, and runs it from there.
+    fn pick_me(app: &mut App) {
+        let me = app.current().unwrap().id.clone();
+        app.toggle_editor_agent(&me);
+    }
+
+    #[test]
+    fn a_new_workflow_has_no_agent_until_one_is_picked_and_then_that_agent_lists_it() {
+        let db = TempDb::new();
+        let mut app = on_the_page(&db);
+        let me = app.current().unwrap().id.clone();
+        app.new_workflow();
+        let ed = app.wf_editor.as_ref().unwrap();
+        assert!(ed.agents.is_empty() && ed.runner.is_empty());
+        app.editor_add(&Vec::new(), "Tool");
+        set(
+            &mut app,
+            &Target::Param(top(0), "command".into(), ArgKind::Text),
+            "echo hi",
+        );
+        app.test_editor();
+        assert!(
+            app.wf_test
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Choose an agent"),
+            "{:?}",
+            app.wf_test.notice
+        );
+        // Kept with no agent: no agent lists it.
+        let id = app.wf_editor.as_ref().unwrap().workflow.clone().unwrap();
+        assert!(app.roster.runners_of(&id).is_empty());
+
+        app.toggle_editor_agent(&me);
+        assert_eq!(app.wf_editor.as_ref().unwrap().runner, me);
+        assert_eq!(app.roster.runners_of(&id).len(), 1, "listed at once");
+        let later = db.open();
+        assert!(
+            later.roster.agent_ref(&me).unwrap().workflows.contains(&id),
+            "and kept"
+        );
+
+        // A second agent: the first still runs it until the other is picked.
+        let (other, other_name) = app
+            .roster
+            .all()
+            .find(|a| a.id != me)
+            .map(|a| (a.id.clone(), a.name.clone()))
+            .unwrap();
+        app.toggle_editor_agent(&other);
+        assert_eq!(app.wf_editor.as_ref().unwrap().runner, me);
+        app.choose_runner(&other_name);
+        assert_eq!(app.wf_editor.as_ref().unwrap().runner, other);
+        assert_eq!(
+            app.runner_for(&id).as_deref(),
+            Some(other.as_str()),
+            "remembered"
+        );
+        app.toggle_editor_agent(&other);
+        assert_eq!(
+            app.wf_editor.as_ref().unwrap().runner,
+            me,
+            "back to the one left"
+        );
+
+        app.toggle_editor_agent(&me);
+        assert!(app.roster.runners_of(&id).is_empty());
+        assert!(app.wf_editor.as_ref().unwrap().runner.is_empty());
+    }
+
     /// An app on the Workflows page whose agent has the shell.
     fn on_the_page(db: &TempDb) -> App {
         let (mut app, _) = app_with_server(db, vec![]);
@@ -1278,6 +1403,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         set(&mut app, &Target::Name, "Greet");
         app.editor_add_input();
         set(&mut app, &Target::InputName(0), "loud");
@@ -1366,6 +1492,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         assert_eq!(app.wf_editor.as_ref().unwrap().name.text, "My workflow");
         set(&mut app, &Target::Name, "");
         app.save_editor();
@@ -1410,6 +1537,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         set(&mut app, &Target::Name, "Old name");
         app.editor_add(&Vec::new(), "Edit Fields (Set)");
         set(&mut app, &Target::Field(top(0), 0), "a = 1");
@@ -1457,6 +1585,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         set(&mut app, &Target::Name, "Echo");
         app.editor_add_input();
         set(&mut app, &Target::InputName(0), "word");
@@ -1549,6 +1678,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         set(&mut app, &Target::Name, "Ping");
         app.editor_add(&Vec::new(), "Tool");
         set(
@@ -1603,6 +1733,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         set(&mut app, &Target::Name, "Chain");
         let command = |at: usize| Target::Param(top(at), "command".into(), ArgKind::Text);
         for _ in 0..3 {
@@ -1679,6 +1810,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         let command = |at: Loc| Target::Param(at, "command".into(), ArgKind::Text);
         let inside = |index: usize| Loc {
             place: vec![(1, 0)],
@@ -1741,6 +1873,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         assert!(app.workflows.is_empty(), "nothing to keep before a step");
         // The first step is made: the workflow is kept at once, with the name it started with.
         app.editor_add(&Vec::new(), "Tool");
@@ -1785,6 +1918,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         app.editor_add(&Vec::new(), "Tool");
         set(
             &mut app,
@@ -1842,6 +1976,7 @@ mod tests {
         let db = TempDb::new();
         let mut app = on_the_page(&db);
         app.new_workflow();
+        pick_me(&mut app);
         app.editor_add(&Vec::new(), "Tool");
         app.editor_add(&Vec::new(), "Loop Over Items");
         set(

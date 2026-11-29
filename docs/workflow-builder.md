@@ -196,10 +196,10 @@ continues after the `wait`, so the waiting step is the only checkpoint.
 
 ### ADR-7: Sub-flows and delegation stay inside the agent
 
-Status: accepted. Decision: `flow` runs only a workflow of the same agent; `delegate` uses the
-existing delegation. Recursion is rejected at save (static call chain) and capped at run time.
-Consequences: a flow is a single-owner unit that goes and dies with its agent, as today. `delegate`
-is the one non-deterministic tool step and is marked as such.
+Status: accepted, amended by ADR-12. Decision: `flow` runs only a workflow the running agent may
+run; `delegate` uses the existing delegation. Recursion is rejected at save (static call chain) and
+capped at run time. Consequences: `delegate` is the one non-deterministic tool step and is marked as
+such.
 
 ## Risks
 
@@ -518,11 +518,9 @@ Left out on purpose: a minimap, colour per kind of step, a permanent palette col
 
 ## Examples and a trap in the expression language
 
-- **Add examples.** On the Workflows page, Add examples puts seven small workflows (`workflow/examples.rs`)
-  on the open agent, skipping any it already has by name: sort files (dry run), retry and recover, three
-  things at once, ask before it goes, model steps, greet, and greet three (which runs greet). Between
-  them they use every kind of step but `while` and `delegate`. They run only `echo`, `ls`, `sleep` and
-  `date` and change nothing; a test holds them to that, and runs six of them through the app.
+- **Examples.** Seven small workflows (`workflow/examples.rs`, tests only now; the Add examples
+  button is gone) between them use every kind of step but `while` and `delegate`. They run only
+  `echo`, `ls`, `sleep` and `date` and change nothing; the tests run them through the app.
 - **`trimmed()`.** Rhai's own `trim()` cuts the string it is called on and gives back nothing, so
   `out.stdout.trim()` is empty and `out.stdout.trim().split("\n")` fails. Expressions, `{{= … }}` and
   scripts have `trimmed()` instead, which gives the trimmed text and leaves the value alone
@@ -612,20 +610,32 @@ Add step list.
 - **Stored as** the existing `delegate` tool step, so the engine, the guard and saved workflows are
   unchanged; "AI Agent" is how the editor names it.
 
-## Workflows on more than one agent (ADR-11)
+## Workflows on more than one agent (ADR-11, superseded by ADR-12)
 
-A workflow still belongs to one agent, but an agent's settings (More options → **Workflows**) can
-add workflows of other agents, so several agents know and run the same flow.
+An agent's settings (More options → **Workflows**) list the workflows it may run, so several agents
+know and run the same flow. A team member its lead hands a task to is told its workflows and given
+`run_workflow`; the run starts on the UI thread, asks in the lead's chat, and the member waits for
+its result. Stopping the task stops the run.
 
-- **Stored as** a list of workflow ids on the agent (`agents.workflows`, migration 030). Its own
-  workflows are never listed there; a deleted workflow drops out of the list where it is read.
-- **Seen as its own**: an added workflow is in the agent's workflow brief, `run_workflow`, `/run`,
-  the schedule tool and the schedule form. One of its own wins a name clash.
-- **Team members too**: a member its lead hands a task to is told its workflows and given
-  `run_workflow`; the run starts on the UI thread, asks in the lead's chat, and the member waits
-  for its result. Stopping the task stops the run.
-- **Runs as the caller**: with the calling agent's model, tools, folder and guard, and is filed
-  under the workflow as usual. The `flow` steps inside it are looked up among its owner's
-  workflows, since that is where it was built.
-- **Left out**: the editor's `flow` step still offers only the owner's workflows; moving a
-  workflow to another owner.
+## A workflow belongs to no agent (ADR-12)
+
+Status: accepted. Decision: a workflow has no owner. The agents that may run it are the ones whose
+`agents.workflows` lists it, and that one list is what both the agent's Workflows field and the
+editor's **Agents** picker change. A new workflow starts with none.
+
+- **Migration 036** lists each workflow on its old owner, gives a clashing name a number
+  ("Daily 2"), copies `workflows` without `agent_id` (foreign keys off for that step, or the drop
+  would delete runs and schedules), and records on each run the agent that ran it
+  (`workflow_runs.agent_id`, `NULL` once that agent is deleted).
+- **Names are unique** across the app, any case; the editor says so and a draft with a clashing
+  name is not kept until it changes.
+- **Running**: with no agent, Execute is off and a run says to choose one. With two or more, the
+  editor shows **Runs as**, remembered for the next workflow opened. The Workflows page runs as
+  that agent, or the first that may. `launch_flow` refuses an agent that no longer lists it, so a
+  schedule whose agent was taken off fails with that said.
+- **Schedules** keep their own agent. A trigger's schedule keeps the agent it had while that agent
+  still may run it, else takes the one picked to run it.
+- **`flow` steps** look among the running agent's workflows; saving checks among all of them, or the
+  picked agent's.
+- **`/save-workflow`** lists the saved workflow on the agent whose chat it came from.
+- **Deleting an agent** only takes it off; its workflows stay.

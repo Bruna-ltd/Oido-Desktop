@@ -171,7 +171,6 @@ mod tests {
             |id: &str| json!({"id": id, "kind": "tool", "tool": "shell", "args": {"command": "x"}});
         let w = Saved {
             id: "w".into(),
-            agent_id: "a".into(),
             name: "F".into(),
             goal: String::new(),
             definition: serde_json::from_value(json!({"steps": [

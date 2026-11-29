@@ -294,7 +294,7 @@ impl App {
         // Its steps using a tool the agent chose to approve, it waits for your go-ahead once, before
         // it starts, on a card in the fire's chat and where the agent's approvals go.
         let Some((agent_name, to, found)) = self.roster.agent_ref(&s.agent_id).and_then(|a| {
-            let found = self.workflow_asks(&wf, &a.approvals.asking())?;
+            let found = self.workflow_asks(&a.id, &wf, &a.approvals.asking())?;
             Some((a.name.clone(), a.approvals.to, found))
         }) else {
             self.start_fired(&wf, &s.agent_id, fired);
@@ -520,7 +520,7 @@ impl App {
             .ok_or_else(|| format!("you have no schedule with id {id:?}; `list` shows yours"))
     }
 
-    /// What the schedule does, from a call's fields: a prompt, one of the agent's own workflows by
+    /// What the schedule does, from a call's fields: a prompt, one of the workflows the agent may run by
     /// name, or (for an update that names neither) `current`, with new inputs if given.
     fn target_of(
         &self,
@@ -1185,7 +1185,6 @@ mod tests {
         app.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
         let wf = Saved {
             id: new_id(),
-            agent_id: app.current().unwrap().id.clone(),
             name: "Echo".into(),
             goal: String::new(),
             definition: Definition {
@@ -1208,6 +1207,8 @@ mod tests {
         }
         .published_as_is();
         app.save("w", |db| db.insert_workflow(&wf));
+        let me = app.current().unwrap().id.clone();
+        app.list_workflow(&me, &wf.id, true);
         app.workflows.push(wf.clone());
         let inputs = json!({"word": "pong"}).as_object().unwrap().clone();
         let s = every_minute(
@@ -1374,7 +1375,6 @@ mod tests {
 
         let wf = crate::workflow::Saved {
             id: "w-other".into(),
-            agent_id: other.clone(),
             name: "Their flow".into(),
             goal: String::new(),
             definition: Default::default(),
@@ -1382,6 +1382,7 @@ mod tests {
             published: None,
         };
         app.workflows.push(wf);
+        app.list_workflow(&other, "w-other", true);
         let told = call(
             &mut app,
             &sid,

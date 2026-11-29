@@ -17,18 +17,27 @@ impl App {
         let wf = self.find_workflow(id)?;
         let draft = &wf.definition;
         validate(draft).map_err(|why| why.join(" "))?;
-        self.flow_closure(&wf.agent_id, Some(id), draft)?;
         let at = now();
         let schedule = match &draft.trigger {
-            Trigger::Manual => None,
+            Trigger::Manual => {
+                self.flow_closure(None, Some(id), draft)?;
+                None
+            }
             Trigger::Schedule { timing, inputs } => {
+                // The schedule runs it as one of its agents: the one it ran as before while that
+                // one still may, else the one picked to run it.
+                let old = self.trigger_schedule(id).map(|s| s.agent_id.clone());
+                let agent = old
+                    .filter(|a| self.roster.runners_of(id).iter().any(|r| &r.id == a))
+                    .or_else(|| self.runner_for(id))
+                    .ok_or("Choose an agent to run it on its schedule first.")?;
+                self.flow_closure(Some(&agent), Some(id), draft)?;
                 engine::bind_inputs(draft, inputs)?;
                 let target = Target::Workflow {
                     id: id.to_owned(),
                     inputs: inputs.clone(),
                 };
-                let mut s =
-                    Schedule::new(&wf.agent_id, &wf.name, target, timing.clone(), at, &Local)?;
+                let mut s = Schedule::new(&agent, &wf.name, target, timing.clone(), at, &Local)?;
                 s.from_trigger = true;
                 // The same row as before, so the fires it has made stay with it.
                 if let Some(old) = self.trigger_schedule(id) {
@@ -147,13 +156,14 @@ mod tests {
         app.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
         let wf = Saved {
             id: "w1".into(),
-            agent_id: app.current().unwrap().id.clone(),
             name: "Flow".into(),
             definition: def,
             created_at: now(),
             ..Saved::default()
         };
         app.save("w", |db| db.insert_workflow(&wf));
+        let agent = app.current().unwrap().id.clone();
+        app.list_workflow(&agent, &wf.id, true);
         app.workflows.push(wf);
         (app, "w1".into())
     }
@@ -309,7 +319,6 @@ mod tests {
         app.workflows[0].definition = calls;
         let other = Saved {
             id: "w2".into(),
-            agent_id: app.workflows[0].agent_id.clone(),
             name: "Other".into(),
             definition: definition("echo y"),
             ..Saved::default()

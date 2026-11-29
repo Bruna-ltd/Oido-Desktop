@@ -18,7 +18,6 @@ impl Store {
             .prepare_cached(self.sql("InsertWorkflow")?)?
             .execute((
                 &w.id,
-                &w.agent_id,
                 &w.name,
                 &w.goal,
                 serde_json::to_string(&w.definition)?,
@@ -53,15 +52,14 @@ impl Store {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, agent_id, name, goal, def, created_at, live, live_at) = row?;
+            let (id, name, goal, def, created_at, live, live_at) = row?;
             let published = match (live, live_at) {
                 (Some(text), Some(at)) => Some(Published {
                     definition: definition(&text)?,
@@ -71,7 +69,6 @@ impl Store {
             };
             out.push(Saved {
                 id,
-                agent_id,
                 name,
                 goal,
                 definition: definition(&def)?,
@@ -163,6 +160,7 @@ impl Store {
             .execute((
                 &r.id,
                 &r.workflow_id,
+                &r.agent_id,
                 &r.started_by,
                 &r.inputs,
                 r.started_at,
@@ -208,6 +206,7 @@ impl Store {
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, Option<String>>(14)?,
                 r.get::<_, Option<i64>>(15)?,
+                r.get::<_, Option<String>>(16)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -229,6 +228,7 @@ impl Store {
                 wait_step,
                 wait_prompt,
                 wait_until,
+                agent_id,
             ) = row?;
             let pause = wait_step.map(|step| Pause {
                 step,
@@ -238,6 +238,7 @@ impl Store {
             out.push(RunRecord {
                 id,
                 workflow_id,
+                agent_id,
                 started_by,
                 status: if pause.is_some() {
                     RunStatus::Waiting
@@ -384,10 +385,9 @@ mod tests {
         }
     }
 
-    fn saved(agent: &str) -> Saved {
+    fn saved() -> Saved {
         Saved {
             id: "w1".into(),
-            agent_id: agent.into(),
             name: "Daily".into(),
             goal: "Does it.".into(),
             definition: def(),
@@ -400,6 +400,7 @@ mod tests {
         RunRecord {
             id: format!("r{at}"),
             workflow_id: "w1".into(),
+            agent_id: None,
             started_by: "you".into(),
             status,
             inputs: "{}".into(),
@@ -416,10 +417,10 @@ mod tests {
     }
 
     #[test]
-    fn a_workflow_its_draft_and_its_runs_round_trip_and_go_with_their_owners() {
+    fn a_workflow_its_draft_and_its_runs_round_trip_and_outlive_the_agent_that_ran_them() {
         let (db, agent, session) = store_with_agent();
-        db.insert_workflow(&saved(&agent)).unwrap();
-        assert_eq!(db.list_workflows().unwrap(), vec![saved(&agent)]);
+        db.insert_workflow(&saved()).unwrap();
+        assert_eq!(db.list_workflows().unwrap(), vec![saved()]);
 
         let draft = Draft {
             session_id: session.clone(),
@@ -440,8 +441,10 @@ mod tests {
         db.delete_draft(&session).unwrap();
         assert!(db.list_drafts().unwrap().is_empty());
 
-        db.start_workflow_run(&run(RunStatus::Running, 10)).unwrap();
-        let mut done = run(RunStatus::Running, 10);
+        let mut started = run(RunStatus::Running, 10);
+        started.agent_id = Some(agent.clone());
+        db.start_workflow_run(&started).unwrap();
+        let mut done = started.clone();
         done.status = RunStatus::Failed;
         done.failed_step = "s".into();
         done.error = "boom".into();
@@ -462,20 +465,20 @@ mod tests {
         assert_eq!(db.list_workflow_runs("w1", 10).unwrap(), vec![done]);
 
         db.delete_agent(&agent).unwrap();
-        assert!(
-            db.list_workflows().unwrap().is_empty(),
-            "the workflow went with its agent"
+        assert_eq!(
+            db.list_workflows().unwrap(),
+            vec![saved()],
+            "a workflow belongs to no agent"
         );
-        assert!(
-            db.list_workflow_runs("w1", 10).unwrap().is_empty(),
-            "and its runs"
-        );
+        let runs = db.list_workflow_runs("w1", 10).unwrap();
+        assert_eq!(runs.len(), 1, "its runs stay");
+        assert_eq!(runs[0].agent_id, None, "without the agent that is gone");
     }
 
     #[test]
     fn starting_the_app_ends_runs_that_were_cut_off_and_removes_old_finished_ones() {
-        let (db, agent, _) = store_with_agent();
-        db.insert_workflow(&saved(&agent)).unwrap();
+        let (db, _, _) = store_with_agent();
+        db.insert_workflow(&saved()).unwrap();
         let day = 24 * 60 * 60;
         let now = 100 * day;
         for (status, at) in [
@@ -497,11 +500,11 @@ mod tests {
     }
 
     #[test]
-    fn editing_a_workflow_keeps_its_agent_its_runs_and_when_it_was_made() {
-        let (db, agent, _) = store_with_agent();
-        db.insert_workflow(&saved(&agent)).unwrap();
+    fn editing_a_workflow_keeps_its_runs_and_when_it_was_made() {
+        let (db, _, _) = store_with_agent();
+        db.insert_workflow(&saved()).unwrap();
         db.start_workflow_run(&run(RunStatus::Running, 7)).unwrap();
-        let mut w = saved(&agent);
+        let mut w = saved();
         w.name = "Weekly".into();
         w.goal = "Better.".into();
         w.created_at = 99;
@@ -527,8 +530,8 @@ mod tests {
     #[test]
     fn a_waiting_run_is_kept_through_a_restart_and_found_when_its_delay_is_over() {
         use crate::workflow::pause::{Frame, Snapshot};
-        let (db, agent, _) = store_with_agent();
-        db.insert_workflow(&saved(&agent)).unwrap();
+        let (db, _, _) = store_with_agent();
+        db.insert_workflow(&saved()).unwrap();
         let waiting = |id: &str, at: i64, until: Option<i64>| {
             let mut r = run(RunStatus::Running, at);
             r.id = id.to_owned();

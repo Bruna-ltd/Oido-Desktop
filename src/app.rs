@@ -157,6 +157,10 @@ pub struct App {
     pub wf_confirm: bool,
     /// The workflow being made or changed, and which of its pop-up lists is open.
     pub wf_editor: Option<crate::workflow::editor::Editor>,
+    /// The agent last picked to run a workflow from the editor, picked again where it may.
+    pub wf_last_runner: String,
+    /// The editor's list of agents that may run the workflow.
+    pub wf_agent_picker: crate::picker::MultiPicker,
     /// The editor's test run: what is given, and how the last one went.
     pub wf_test: crate::flow_editor::TestRun,
     /// The editor's graph view: which view shows, what is selected, the camera.
@@ -416,6 +420,8 @@ impl App {
             wf_sort: crate::workflow::Sort::default(),
             wf_confirm: false,
             wf_editor: None,
+            wf_last_runner: String::new(),
+            wf_agent_picker: crate::picker::MultiPicker::default(),
             wf_test: crate::flow_editor::TestRun::default(),
             wf_graph: crate::flow_graph::GraphView::default(),
             wf_menu: None,

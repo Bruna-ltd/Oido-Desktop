@@ -777,12 +777,8 @@ impl App {
             .agent_ref(agent_id)
             .ok_or("That agent is gone.")?;
         let mut prep = self.prepare_model(agent_id)?;
-        // A workflow may be run by an agent it was added to; the flows it calls are still looked
-        // up among its owner's.
-        let home = own
-            .and_then(|id| self.workflows.iter().find(|w| w.id == id))
-            .map_or(agent_id, |w| w.agent_id.as_str());
-        prep.flows = self.flow_closure(home, own, def)?;
+        // The flows it calls are looked up among the workflows the agent running it may run.
+        prep.flows = self.flow_closure(Some(agent_id), own, def)?;
         let mut used = crate::workflow::definition::tools_used(def);
         for w in &prep.flows {
             for t in crate::workflow::definition::tools_used(&w.definition) {
@@ -879,28 +875,38 @@ impl App {
         names
     }
 
-    /// The workflows of `agent_id` that `def` runs, and those they run, each once. Errs, in
-    /// words, for one that is not there, or that would end up running itself, or that is nested
-    /// too deep. `own` is the workflow `def` belongs to, if it is saved.
+    /// The workflows that `def` runs, and those they run, each once: among those `agent_id` may
+    /// run, or any with `None`. Errs, in words, for one that is not there, or that would end up
+    /// running itself, or that is nested too deep. `own` is the workflow `def` belongs to, if it
+    /// is saved.
     pub(crate) fn flow_closure(
         &self,
-        agent_id: &str,
+        agent_id: Option<&str>,
         own: Option<&str>,
         def: &Definition,
     ) -> Result<Vec<Saved>, String> {
         fn visit(
             app: &App,
-            agent_id: &str,
+            agent_id: Option<&str>,
             def: &Definition,
             chain: &mut Vec<String>,
             out: &mut Vec<Saved>,
         ) -> Result<(), String> {
             for name in crate::workflow::definition::flows_used(def) {
-                let wf = app
-                    .workflows
-                    .iter()
-                    .find(|w| w.agent_id == agent_id && w.name.eq_ignore_ascii_case(&name))
-                    .ok_or_else(|| format!("There is no workflow called {name:?} to run."))?;
+                let wf = match agent_id {
+                    Some(a) => app.workflows_for(a).into_iter().find(|w| w.name.eq_ignore_ascii_case(&name)),
+                    None => app.workflows.iter().find(|w| w.name.eq_ignore_ascii_case(&name)),
+                }
+                .ok_or_else(|| {
+                    let anywhere = app.workflow_name_taken(&name, None);
+                    match agent_id.and_then(|a| app.roster.agent_ref(a)) {
+                        Some(a) if anywhere => format!(
+                            "{} may not run the workflow {name:?}. Add it to that agent's workflows first.",
+                            a.name
+                        ),
+                        _ => format!("There is no workflow called {name:?} to run."),
+                    }
+                })?;
                 if chain.contains(&wf.id) {
                     return Err(format!("The workflow {name:?} would run itself."));
                 }
@@ -1042,31 +1048,26 @@ impl App {
         }
     }
 
-    /// Saves the open chat's draft as a workflow of its agent.
+    /// Saves the open chat's draft as a workflow its agent may run.
     pub fn save_draft(&mut self) {
         if let Some(sid) = self.current().map(|a| a.chat().id.clone()) {
             self.save_draft_in(&sid);
         }
     }
 
-    /// Saves chat `sid`'s draft as a workflow of its agent, under its name or, if the agent has
-    /// one called that, a numbered one. Returns the name it was saved under.
+    /// Saves chat `sid`'s draft as a workflow its agent may run, under its name or, if a workflow
+    /// is called that, a numbered one. Returns the name it was saved under.
     pub(crate) fn save_draft_in(&mut self, sid: &str) -> Option<String> {
         let sid = sid.to_owned();
         let draft = self.drafts.remove(&sid)?;
         let mut name = draft.name.clone();
         let mut n = 1;
-        while self
-            .workflows
-            .iter()
-            .any(|w| w.agent_id == draft.agent_id && w.name.eq_ignore_ascii_case(&name))
-        {
+        while self.workflow_name_taken(&name, None) {
             n += 1;
             name = format!("{} {n}", draft.name);
         }
         let saved = Saved {
             id: new_id(),
-            agent_id: draft.agent_id.clone(),
             name,
             goal: draft.goal.clone(),
             // The user chose to save it from the chat it was taught in: it goes live as it is.
@@ -1083,6 +1084,7 @@ impl App {
         });
         self.teaching.remove(&sid);
         let name = saved.name.clone();
+        self.list_workflow(&draft.agent_id, &saved.id, true);
         self.workflows.push(saved);
         self.workflows
             .sort_by_key(|w| (w.name.to_lowercase(), w.id.clone()));
@@ -1155,6 +1157,17 @@ impl App {
                 wf.name
             )
         })?;
+        // Only an agent that lists the workflow runs it: one taken off since (a schedule's) stops.
+        if !self.workflows_for(agent_id).iter().any(|w| w.id == wf.id) {
+            let who = self
+                .roster
+                .agent_ref(agent_id)
+                .map_or("That agent", |a| a.name.as_str());
+            return Err(format!(
+                "{who} may not run the workflow {:?}. Add it to that agent's workflows first.",
+                wf.name
+            ));
+        }
         let inputs = engine::bind_inputs(def, given)?;
         let at = match chat {
             Some(sid) => crate::guard::ask::Where::Chat(sid.to_owned()),
@@ -1164,6 +1177,7 @@ impl App {
         let record = RunRecord {
             id: new_id(),
             workflow_id: wf.id.clone(),
+            agent_id: Some(agent_id.to_owned()),
             started_by: started_by.to_owned(),
             status: RunStatus::Running,
             inputs: inputs.to_string(),
@@ -1393,8 +1407,18 @@ impl App {
             }
             return;
         }
+        let Some(mut record) = self
+            .store
+            .as_ref()
+            .and_then(|db| db.list_workflow_runs(&wf.id, 200).ok())
+            .and_then(|runs| runs.into_iter().find(|r| r.id == run_id))
+        else {
+            return;
+        };
+        // It goes on as the agent that started it.
+        let agent_id = record.agent_id.clone().unwrap_or_default();
         let at = crate::guard::ask::Where::Workflow(wf.id.clone());
-        let prep = match self.prep_run(&def, Some(&wf.id), &wf.agent_id, at, &wf.name) {
+        let prep = match self.prep_run(&def, Some(&wf.id), &agent_id, at, &wf.name) {
             Ok(p) => p,
             Err(why) => {
                 if by_you {
@@ -1405,14 +1429,6 @@ impl App {
                 return;
             }
         };
-        let Some(mut record) = self
-            .store
-            .as_ref()
-            .and_then(|db| db.list_workflow_runs(&wf.id, 200).ok())
-            .and_then(|runs| runs.into_iter().find(|r| r.id == run_id))
-        else {
-            return;
-        };
         self.save("the workflow run", |db| db.clear_workflow_wait(run_id));
         record.status = RunStatus::Running;
         record.pause = None;
@@ -1422,7 +1438,7 @@ impl App {
         let model = ModelRef::new(&prep.provider, &prep.model);
         let agent_name = self
             .roster
-            .agent_ref(&wf.agent_id)
+            .agent_ref(&agent_id)
             .map(|a| a.name.clone())
             .unwrap_or_default();
         let earlier = snapshot.usage;
@@ -1437,7 +1453,7 @@ impl App {
                 app.wf_jobs.remove(&wf.id);
                 let who = Counted {
                     model: &model,
-                    agent_id: &wf.agent_id,
+                    agent_id: &agent_id,
                     agent_name: &agent_name,
                     source: Source::Workflow,
                 };
@@ -1544,28 +1560,27 @@ impl App {
         });
     }
 
-    /// The workflows `agent_id` may run: its own, then those of other agents its settings add.
-    /// One of its own wins a name clash, so a name always finds one workflow.
+    /// The workflows `agent_id` may run: the ones it lists, in the order of the workflow list.
     pub(crate) fn workflows_for(&self, agent_id: &str) -> Vec<&Saved> {
-        let added = self
+        let listed = self
             .roster
             .agent_ref(agent_id)
             .map_or(&[][..], |a| a.workflows.as_slice());
-        let mut out: Vec<&Saved> = self
-            .workflows
+        self.workflows
             .iter()
-            .filter(|w| w.agent_id == agent_id)
-            .collect();
-        for w in self
-            .workflows
+            .filter(|w| listed.contains(&w.id))
+            .collect()
+    }
+
+    /// The agent a run of workflow `id` from the Workflows page uses: the one last picked in the
+    /// editor if it may run it, else the first that may. `None` while no agent may.
+    pub(crate) fn runner_for(&self, id: &str) -> Option<String> {
+        let runners = self.roster.runners_of(id);
+        runners
             .iter()
-            .filter(|w| w.agent_id != agent_id && added.contains(&w.id))
-        {
-            if !out.iter().any(|o| o.name.eq_ignore_ascii_case(&w.name)) {
-                out.push(w);
-            }
-        }
-        out
+            .find(|a| a.id == self.wf_last_runner)
+            .or_else(|| runners.first())
+            .map(|a| a.id.clone())
     }
 
     /// What an agent is told about its saved workflows: each by name, what it is for and what it
@@ -1718,7 +1733,8 @@ impl App {
     }
 
     /// The tools in `asking` that `def`'s steps call, and the steps of the workflows it runs, by
-    /// the names people know them by. `home` is the agent whose workflows its `flow` steps name.
+    /// the names people know them by. `home` is the agent running it: its workflows are the ones
+    /// `flow` steps name.
     fn picked_in(
         &self,
         home: &str,
@@ -1730,7 +1746,7 @@ impl App {
             return Vec::new();
         }
         let mut used = crate::workflow::definition::tools_used(def);
-        for w in self.flow_closure(home, own, def).unwrap_or_default() {
+        for w in self.flow_closure(Some(home), own, def).unwrap_or_default() {
             used.extend(crate::workflow::definition::tools_used(&w.definition));
         }
         let mut picked: Vec<String> = Vec::new();
@@ -1743,14 +1759,16 @@ impl App {
         picked
     }
 
-    /// Why saved workflow `wf` waits once before it starts, for an agent asking about `asking`.
+    /// Why saved workflow `wf` waits once before it starts, when `agent_id`, asking about
+    /// `asking`, runs it.
     pub(crate) fn workflow_asks(
         &self,
+        agent_id: &str,
         wf: &Saved,
         asking: &[String],
     ) -> Option<crate::guard::actions::Finding> {
         crate::guard::approvals::steps_ask(&self.picked_in(
-            &wf.agent_id,
+            agent_id,
             Some(&wf.id),
             &wf.definition,
             asking,
@@ -1772,7 +1790,7 @@ impl App {
         match name {
             crate::tools::RUN_WORKFLOW => {
                 let (wf, _) = self.workflow_called(agent_id, args).ok()?;
-                self.workflow_asks(&wf, asking)
+                self.workflow_asks(agent_id, &wf, asking)
             }
             crate::tools::SCRIPT => {
                 let def = parse_script(args).ok()?;
@@ -1791,7 +1809,12 @@ impl App {
     ) -> std::collections::HashMap<String, crate::guard::actions::Finding> {
         self.workflows_for(agent_id)
             .into_iter()
-            .filter_map(|w| Some((w.name.to_lowercase(), self.workflow_asks(w, asking)?)))
+            .filter_map(|w| {
+                Some((
+                    w.name.to_lowercase(),
+                    self.workflow_asks(agent_id, w, asking)?,
+                ))
+            })
             .collect()
     }
 
@@ -1869,13 +1892,19 @@ impl App {
             .iter()
             .map(|(name, edit)| (name.clone(), Value::String(edit.text.clone())))
             .collect();
+        let Some(agent_id) = self.runner_for(&wf.id) else {
+            self.wf_notice = Some(
+                "No agent may run this workflow yet. Choose one in the editor first.".to_owned(),
+            );
+            return;
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         self.wf_jobs.insert(wf.id.clone(), Arc::clone(&cancel));
         self.wf_notice = None;
         let id = wf.id.clone();
         let started = self.launch_flow(
             &wf,
-            &wf.agent_id,
+            &agent_id,
             &given,
             "you",
             None,
@@ -1930,6 +1959,27 @@ mod tests {
     use crate::workflow::definition::Step;
     use crate::workflow::pause::Decision;
 
+    /// Saves the example workflows, live, for the open agent to run.
+    fn add_examples(app: &mut App) {
+        let agent = app.roster.current().unwrap().id.clone();
+        for e in crate::workflow::examples::all() {
+            let w = Saved {
+                id: new_id(),
+                name: e.name.to_owned(),
+                goal: e.goal.to_owned(),
+                published: Some(Published {
+                    definition: e.definition.clone(),
+                    at: now(),
+                }),
+                definition: e.definition,
+                created_at: now(),
+            };
+            app.save("the workflow", |db| db.insert_workflow(&w));
+            app.list_workflow(&agent, &w.id, true);
+        }
+        app.reload_workflows();
+    }
+
     #[test]
     fn an_agent_is_told_its_own_saved_workflows_and_to_run_the_one_that_fits_first() {
         let mut app = crate::testing::samples();
@@ -1939,9 +1989,8 @@ mod tests {
             app.workflows_brief(&me).is_none(),
             "nothing said with none saved"
         );
-        let saved = |agent: &str, name: &str, goal: &str, def: Value| Saved {
+        let saved = |name: &str, goal: &str, def: Value| Saved {
             id: name.into(),
-            agent_id: agent.into(),
             name: name.into(),
             goal: goal.into(),
             definition: serde_json::from_value(def).unwrap(),
@@ -1949,20 +1998,23 @@ mod tests {
             published: None,
         };
         app.workflows.push(saved(
-            &me,
             "Email Summery",
             "Sumurize important emails",
             json!({"inputs": {"n": {"type": "number", "default": 5}},
                    "steps": [{"id": "a", "kind": "tool", "tool": "shell", "args": {"command": "x"}}]}),
         ));
         app.workflows.push(saved(
-            &me,
             "Tidy",
             "",
             json!({"steps": [{"id": "a", "kind": "tool", "tool": "shell", "args": {"command": "ls docs"}}]}),
         ));
         app.workflows
-            .push(saved("someone-else", "Not mine", "x", json!({"steps": []})));
+            .push(saved("Not mine", "x", json!({"steps": []})));
+        assert!(
+            app.workflows_brief(&me).is_none(),
+            "nothing said while it lists none"
+        );
+        app.roster.agent_mut(&me).unwrap().workflows = vec!["Email Summery".into(), "Tidy".into()];
         let told = app.workflows_brief(&me).unwrap();
         assert!(
             told.contains(
@@ -1978,31 +2030,7 @@ mod tests {
             told.contains("run_workflow") && told.contains("without asking"),
             "{told}"
         );
-        assert!(!told.contains("Not mine"));
-
-        app.workflows.push(saved(
-            "someone-else",
-            "Shared",
-            "Shared work",
-            json!({"steps": []}),
-        ));
-        app.workflows.push(saved(
-            "someone-else",
-            "tidy",
-            "Their tidy",
-            json!({"steps": []}),
-        ));
-        app.roster.agent_mut(&me).unwrap().workflows = vec!["Shared".into(), "tidy".into()];
-        let told = app.workflows_brief(&me).unwrap();
-        assert!(
-            told.contains("\"Shared\": Shared work"),
-            "added in its settings\n{told}"
-        );
-        assert!(!told.contains("Not mine"), "only the added ones\n{told}");
-        assert!(
-            !told.contains("Their tidy"),
-            "its own Tidy wins the name\n{told}"
-        );
+        assert!(!told.contains("Not mine"), "only the ones it lists\n{told}");
     }
 
     fn tool_step(id: &str, command: &str, bind: &str) -> Step {
@@ -2031,7 +2059,6 @@ mod tests {
     fn save_workflow(app: &mut App, steps: Vec<Step>, inputs: Value) -> Saved {
         let w = Saved {
             id: new_id(),
-            agent_id: app.current().unwrap().id.clone(),
             name: "Say it".into(),
             goal: "Says it.".into(),
             definition: Definition {
@@ -2045,6 +2072,8 @@ mod tests {
         }
         .published_as_is();
         app.save("w", |db| db.insert_workflow(&w));
+        let me = app.current().unwrap().id.clone();
+        app.list_workflow(&me, &w.id, true);
         app.workflows.push(w.clone());
         w
     }
@@ -2320,13 +2349,21 @@ mod tests {
         // Turned off, or no longer offered, it is said before anything runs.
         app.mcp_toggle(&server.id);
         let why = app
-            .prepare_flow(&w.agent_id, Some(&w.id), &w.definition)
+            .prepare_flow(
+                &app.current().unwrap().id.clone(),
+                Some(&w.id),
+                &w.definition,
+            )
             .err()
             .unwrap();
         assert!(why.contains("turned off"), "{why}");
         app.mcp_remove(&server.id);
         let why = app
-            .prepare_flow(&w.agent_id, Some(&w.id), &w.definition)
+            .prepare_flow(
+                &app.current().unwrap().id.clone(),
+                Some(&w.id),
+                &w.definition,
+            )
             .err()
             .unwrap();
         assert!(why.contains("no MCP server offers"), "{why}");
@@ -2356,7 +2393,11 @@ mod tests {
         let w = save_workflow(&mut app, vec![call], json!({}));
         // No Google account: said before the run, in words about the account.
         let why = app
-            .prepare_flow(&w.agent_id, Some(&w.id), &w.definition)
+            .prepare_flow(
+                &app.current().unwrap().id.clone(),
+                Some(&w.id),
+                &w.definition,
+            )
             .err()
             .unwrap();
         assert!(why.contains("no Google account"), "{why}");
@@ -2368,7 +2409,11 @@ mod tests {
             .save_extension_account(crate::extensions::google::PROVIDER, &account)
             .unwrap();
         let prep = app
-            .prepare_flow(&w.agent_id, Some(&w.id), &w.definition)
+            .prepare_flow(
+                &app.current().unwrap().id.clone(),
+                Some(&w.id),
+                &w.definition,
+            )
             .unwrap();
         assert!(prep.mcp[0].account.is_some());
     }
@@ -2422,12 +2467,20 @@ mod tests {
             .steps
             .push(calls_outer);
         let why = app
-            .prepare_flow(&outer.agent_id, Some(&outer.id), &outer.definition)
+            .prepare_flow(
+                &app.current().unwrap().id.clone(),
+                Some(&outer.id),
+                &outer.definition,
+            )
             .err()
             .unwrap();
         assert!(why.contains("would run itself"), "{why}");
         let why = app
-            .flow_closure(&outer.agent_id, None, &outer.definition)
+            .flow_closure(
+                Some(&app.current().unwrap().id.clone()),
+                None,
+                &outer.definition,
+            )
             .err()
             .unwrap();
         assert!(
@@ -2446,7 +2499,7 @@ mod tests {
             ..Definition::default()
         };
         let why = app
-            .flow_closure(&outer.agent_id, None, &lost)
+            .flow_closure(Some(&app.current().unwrap().id.clone()), None, &lost)
             .err()
             .unwrap();
         assert!(why.contains("no workflow called \"Nothing\""), "{why}");
@@ -2505,7 +2558,11 @@ mod tests {
         };
         let w = save_workflow(&mut app, vec![stranger], json!({}));
         let why = app
-            .prepare_flow(&w.agent_id, Some(&w.id), &w.definition)
+            .prepare_flow(
+                &app.current().unwrap().id.clone(),
+                Some(&w.id),
+                &w.definition,
+            )
             .err()
             .unwrap();
         assert!(why.contains("no agent has that name"), "{why}");
@@ -2690,26 +2747,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_example_workflows_are_added_once_and_the_ones_that_need_no_model_run() {
+    fn the_example_workflows_that_need_no_model_run() {
         let db = TempDb::new();
         let (mut app, _seen) = app_with_server(&db, vec![]);
         app.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
         app.go(Route::Workflows);
-        app.add_examples();
+        add_examples(&mut app);
         let total = crate::workflow::examples::all().len();
         assert_eq!(app.workflows.len(), total);
-        assert!(
-            app.wf_notice.as_deref().unwrap().contains("Added"),
-            "{:?}",
-            app.wf_notice
-        );
-        app.add_examples();
-        assert_eq!(app.workflows.len(), total, "none twice");
-        assert!(app.wf_notice.as_deref().unwrap().contains("already"));
-        // They are still there after a restart, and belong to the agent.
+        // They are still there after a restart, and the agent still lists them.
         let mut later = db.open();
         later.load_workflows();
         assert_eq!(later.workflows.len(), total);
+        let agent = app.roster.current().unwrap().id.clone();
+        assert_eq!(later.workflows_for(&agent).len(), total);
 
         let run = |app: &mut App, name: &str| {
             let id = app
@@ -2921,7 +2972,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_agent_runs_another_agents_workflow_once_its_settings_add_it() {
+    fn an_agent_runs_a_workflow_once_its_settings_add_it_beside_another_agent() {
         let db = TempDb::new();
         let (mut app, seen) = app_with_server(
             &db,
@@ -2948,12 +2999,9 @@ mod tests {
             vec![tool_step("s", "echo ok-shared", "r")],
             json!({}),
         );
-        let w = Saved {
-            agent_id: other.clone(),
-            ..w
-        };
-        app.workflows.retain(|x| x.id != w.id);
-        app.workflows.push(w.clone());
+        // Another agent's at first; then this one lists it too.
+        app.list_workflow(&me, &w.id, false);
+        app.list_workflow(&other, &w.id, true);
         let agent = app.roster.current_mut().unwrap();
         agent.tools = vec![
             crate::tools::RUN_WORKFLOW.into(),
@@ -2968,14 +3016,16 @@ mod tests {
             second.contains("succeeded") && second.contains("ok-shared"),
             "{second}"
         );
+        let runners: Vec<&str> = app
+            .roster
+            .runners_of(&w.id)
+            .into_iter()
+            .map(|a| a.id.as_str())
+            .collect();
         assert_eq!(
-            app.workflows
-                .iter()
-                .find(|x| x.id == w.id)
-                .unwrap()
-                .agent_id,
-            other,
-            "it still belongs to its owner"
+            runners,
+            vec![me.as_str(), other.as_str()],
+            "both may run it"
         );
     }
 
@@ -3116,7 +3166,7 @@ mod tests {
             ],
         );
         app.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
-        app.add_examples();
+        add_examples(&mut app);
         let id = app
             .workflows
             .iter()

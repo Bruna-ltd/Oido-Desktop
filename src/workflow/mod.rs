@@ -9,6 +9,7 @@ pub mod definition;
 pub mod discover;
 pub mod editor;
 pub mod engine;
+#[cfg(test)]
 pub mod examples;
 pub mod expr;
 pub mod layout;
@@ -19,12 +20,12 @@ pub mod trace;
 use definition::Definition;
 use engine::StepLog;
 
-/// A saved workflow. It belongs to the agent that learned it. `definition` is the draft: what the
-/// editor changes and a test run uses. Only `published` runs for real (a schedule, an agent).
+/// A saved workflow. It belongs to no agent: the agents that list it (`Agent::workflows`) may run
+/// it. `definition` is the draft: what the editor changes and a test run uses. Only `published`
+/// runs for real (a schedule, an agent).
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Saved {
     pub id: String,
-    pub agent_id: String,
     pub name: String,
     pub goal: String,
     pub definition: Definition,
@@ -159,6 +160,8 @@ pub struct Pause {
 pub struct RunRecord {
     pub id: String,
     pub workflow_id: String,
+    /// The agent that ran it, whose model and tools it uses; `None` once that agent is deleted.
+    pub agent_id: Option<String>,
     /// What started it: "you" (the Workflows page) or "agent".
     pub started_by: String,
     pub status: RunStatus,

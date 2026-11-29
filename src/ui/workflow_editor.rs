@@ -11,6 +11,7 @@ use rune_kit::{
 use super::workflow_graph;
 use crate::app::App;
 use crate::flow_editor::Complete;
+use crate::picker::Item;
 use crate::workflow::cond;
 use crate::workflow::definition::{FOR_EACH, FieldKind, GENERATE, PARALLEL, SWITCH, TOOL, WHILE};
 use crate::workflow::editor::{
@@ -742,42 +743,89 @@ where
         .build(k, layer)
 }
 
+/// The agents that may run it, and with two or more, which one a run or test from here uses.
 fn agent_row(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
-    let c = &k.c;
-    let people = s.agent_choices();
-    let name = people
+    let items: Vec<Item> = s
+        .roster
+        .all()
+        .map(|a| Item {
+            name: a.id.clone(),
+            label: a.name.clone(),
+            description: a.description.clone(),
+            group: String::new(),
+        })
+        .collect();
+    let chosen: Vec<String> = ed
+        .agents
         .iter()
-        .find(|(_, id)| *id == ed.agent_id)
-        .map(|(n, _)| n.clone());
-    let control = if ed.workflow.is_some() {
-        // A workflow stays with the agent that has it.
-        text(name.unwrap_or_default())
-            .font(k.ty.body)
-            .color(c.text_base)
-    } else {
-        let names: Vec<&str> = people.iter().map(|(n, _)| n.as_str()).collect();
-        return col()
-            .w_full()
-            .gap(4.0)
-            .child(text("Agent").font(k.ty.small).color(c.text_muted))
-            .child(row().child(pick(
-                "wfe-agent".to_owned(),
-                Menu::Agent,
+        .filter(|id| items.iter().any(|i| &i.name == *id))
+        .cloned()
+        .collect();
+    let mut out = col()
+        .w_full()
+        .gap(4.0)
+        .child(text("Agents").font(k.ty.small).color(k.c.text_muted))
+        .child(
+            text("The agents that may run it, each with its own model, tools and folder. None until you choose.")
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap(),
+        )
+        .child(super::multi_picker::build(
+            s,
+            k,
+            layer,
+            super::multi_picker::Spec {
+                key: "wfe-agents",
+                title: "Agents",
+                placeholder: "Choose agents",
+                noun: ("agent", "agents"),
+                none: "There is no agent yet.",
+                items,
+                chosen,
+                get: |s| &s.wf_agent_picker,
+                edit: |s| &mut s.wf_agent_picker,
+                toggle: |s, id| s.toggle_editor_agent(id),
+                single: false,
+                on_open: None,
+            },
+        ));
+    if let Some(runner) = runner_pick(s, ed, k, layer) {
+        out = out.child(runner);
+    }
+    out
+}
+
+/// "Runs as" and a choice of the workflow's agents, when it has more than one.
+pub(super) fn runner_pick(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    if ed.agents.len() < 2 {
+        return None;
+    }
+    let names: Vec<&str> = ed
+        .agents
+        .iter()
+        .filter_map(|id| s.roster.agent_ref(id))
+        .map(|a| a.name.as_str())
+        .collect();
+    let current = s.roster.agent_ref(&ed.runner).map(|a| a.name.as_str());
+    Some(
+        row()
+            .center_y()
+            .gap(8.0)
+            .child(text("Runs as").font(k.ty.small).color(k.c.text_muted))
+            .child(pick(
+                "wfe-runner".to_owned(),
+                Menu::Runner,
                 &names,
-                name.as_deref(),
+                current,
                 "Choose an agent",
                 true,
                 s,
                 k,
                 layer,
-                |s, n| s.choose_agent(n),
-            )));
-    };
-    col()
-        .w_full()
-        .gap(4.0)
-        .child(text("Agent").font(k.ty.small).color(c.text_muted))
-        .child(control)
+                |s, n| s.choose_runner(n),
+            )),
+    )
 }
 
 fn inputs(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {

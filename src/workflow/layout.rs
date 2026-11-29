@@ -777,7 +777,6 @@ mod tests {
     fn editor(steps: Value) -> Editor {
         let w = Saved {
             id: "w1".into(),
-            agent_id: "a1".into(),
             name: "Flow".into(),
             goal: String::new(),
             definition: serde_json::from_value(json!({"steps": steps})).unwrap(),

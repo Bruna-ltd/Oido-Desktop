@@ -273,7 +273,6 @@ mod tests {
     fn workflow() -> Saved {
         Saved {
             id: "w1".into(),
-            agent_id: "a1".into(),
             name: "Digest".into(),
             goal: String::new(),
             definition: Definition {

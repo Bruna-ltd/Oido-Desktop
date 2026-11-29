@@ -9,7 +9,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::vault::{self, Vault};
 
@@ -50,6 +50,8 @@ pub enum Error {
         known: i64,
     },
     NoDataDir,
+    /// An update's schema step left rows in this table pointing at nothing.
+    BrokenReference(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -77,6 +79,9 @@ impl fmt::Display for Error {
                 )
             }
             Self::NoDataDir => write!(f, "no data folder on this system"),
+            Self::BrokenReference(t) => {
+                write!(f, "an update left rows in {t} pointing at nothing")
+            }
         }
     }
 }
@@ -108,7 +113,7 @@ impl From<std::io::Error> for Error {
 }
 
 /// Schema steps, in order. The file's `user_version` says how many have run.
-const MIGRATIONS: [&str; 35] = [
+const MIGRATIONS: [&str; 36] = [
     include_str!("../../db/migrations/001_init.sql"),
     include_str!("../../db/migrations/002_provider_keys.sql"),
     include_str!("../../db/migrations/003_models.sql"),
@@ -144,6 +149,7 @@ const MIGRATIONS: [&str; 35] = [
     include_str!("../../db/migrations/033_run_scores.sql"),
     include_str!("../../db/migrations/034_channel_log.sql"),
     include_str!("../../db/migrations/035_agent_approvals.sql"),
+    include_str!("../../db/migrations/036_shared_workflows.sql"),
 ];
 
 const QUERY_FILES: [&str; 11] = [
@@ -242,6 +248,9 @@ fn default_path() -> Result<PathBuf> {
         .join("oido.db"))
 }
 
+/// The first line of a migration that must run with foreign keys off.
+const FOREIGN_KEYS_OFF: &str = "-- foreign_keys: off";
+
 fn migrate(conn: &Connection) -> Result<()> {
     let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let known = MIGRATIONS.len() as i64;
@@ -252,11 +261,33 @@ fn migrate(conn: &Connection) -> Result<()> {
         back_up(conn, found)?;
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+        // A step that copies a table others point at runs with foreign keys off, or dropping the
+        // old table would delete what points at it. The switch is a no-op inside a transaction,
+        // so it goes around one, and the rows are checked before the step lands.
+        let rebuild = sql.starts_with(FOREIGN_KEYS_OFF);
+        if rebuild {
+            conn.pragma_update(None, "foreign_keys", false)?;
+        }
         // A step and its version bump land together or not at all.
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", i as i64 + 1)?;
-        tx.commit()?;
+        let step = (|| {
+            tx.execute_batch(sql)?;
+            if rebuild {
+                let broken: Option<String> = tx
+                    .query_row("PRAGMA foreign_key_check", [], |r| r.get(0))
+                    .optional()?;
+                if let Some(table) = broken {
+                    return Err(Error::BrokenReference(table));
+                }
+            }
+            tx.pragma_update(None, "user_version", i as i64 + 1)?;
+            Ok(())
+        })();
+        let done = step.and_then(|()| Ok(tx.commit()?));
+        if rebuild {
+            conn.pragma_update(None, "foreign_keys", true)?;
+        }
+        done?;
     }
     Ok(())
 }
@@ -1005,6 +1036,64 @@ mod tests {
             assert!(agents[0].tools.iter().any(|t| t == m), "{m}");
         }
         assert!(agents[0].subagents[0].tools.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migrating_lists_each_workflow_on_its_old_owner_and_keeps_its_runs_and_schedules() {
+        let (dir, s) = migrated_from(
+            35,
+            r#"INSERT INTO agents (id, name, workflows) VALUES
+                 ('a', 'Atlas', '["w3"]'), ('b', 'Bea', '[]'), ('c', 'Cy', '[]');
+               INSERT INTO workflows (id, agent_id, name, definition, created_at) VALUES
+                 ('w1', 'a', 'Daily', '{"steps":[]}', 1),
+                 ('w2', 'b', 'daily', '{"steps":[]}', 2),
+                 ('w3', 'b', 'Tidy', '{"steps":[]}', 3);
+               INSERT INTO workflow_runs (id, workflow_id, started_by, status, started_at)
+                 VALUES ('r1', 'w2', 'you', 'succeeded', 5);
+               INSERT INTO schedules (id, agent_id, workflow_id, name, timing)
+                 VALUES ('s1', 'b', 'w2', 'Every day', '{"once": 9}');"#,
+        );
+        let agents = s.load_agents().unwrap();
+        let listed = |id: &str| -> Vec<String> {
+            let mut w = agents
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap()
+                .workflows
+                .clone();
+            w.sort();
+            w
+        };
+        assert_eq!(
+            listed("a"),
+            ["w1", "w3"],
+            "its own beside the one it had added"
+        );
+        assert_eq!(listed("b"), ["w2", "w3"]);
+        assert!(listed("c").is_empty(), "an agent that had none lists none");
+        let names: Vec<(String, String)> = s
+            .list_workflows()
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.id, w.name))
+            .collect();
+        assert!(names.contains(&("w1".into(), "Daily".into())));
+        assert!(
+            names.contains(&("w2".into(), "daily 2".into())),
+            "{names:?}"
+        );
+        let runs = s.list_workflow_runs("w2", 10).unwrap();
+        assert_eq!(runs.len(), 1, "the copy keeps its runs");
+        assert_eq!(runs[0].agent_id.as_deref(), Some("b"), "with who ran it");
+        assert_eq!(s.list_schedules().unwrap().len(), 1, "and its schedule");
+
+        s.delete_agent("a").unwrap();
+        assert_eq!(
+            s.list_workflows().unwrap().len(),
+            3,
+            "an agent's going leaves them"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

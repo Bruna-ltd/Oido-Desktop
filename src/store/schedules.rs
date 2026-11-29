@@ -242,7 +242,6 @@ mod tests {
         db.save_roster(&[a]).unwrap();
         db.insert_workflow(&Saved {
             id: "w1".into(),
-            agent_id: "a1".into(),
             name: "Digest".into(),
             goal: String::new(),
             definition: Definition {

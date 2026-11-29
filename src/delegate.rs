@@ -1622,7 +1622,6 @@ mod tests {
 
         app.workflows.push(crate::workflow::Saved {
             id: "w1".into(),
-            agent_id: "someone-else".into(),
             name: "Email Summery".into(),
             goal: "Sum up the latest emails".into(),
             definition: Default::default(),
@@ -1630,7 +1629,7 @@ mod tests {
             published: None,
         });
         let unadded = job(&app);
-        assert!(!unadded.flows, "another agent's workflow is not its own");
+        assert!(!unadded.flows, "a workflow it does not list is not its");
         app.roster.current_mut().unwrap().workflows = vec!["w1".into()];
         let member = app.current().unwrap().clone();
         let given = app
@@ -1711,7 +1710,6 @@ mod tests {
         };
         app.workflows.push(crate::workflow::Saved {
             id: "w1".into(),
-            agent_id: member.id.clone(),
             name: "Tidy Up".into(),
             goal: "Tidies.".into(),
             definition: crate::workflow::definition::Definition {
@@ -1721,6 +1719,8 @@ mod tests {
             created_at: now(),
             published: None,
         });
+        app.roster.current_mut().unwrap().workflows = vec!["w1".into()];
+        member.workflows = vec!["w1".into()];
         member.approvals = Approvals {
             on: true,
             to: SendTo::Desktop,

@@ -1,13 +1,13 @@
 -- name: InsertWorkflow :exec
-INSERT INTO workflows (id, agent_id, name, goal, definition, created_at, published, published_at)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);
+INSERT INTO workflows (id, name, goal, definition, created_at, published, published_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
 
--- The editor saves a workflow's name, goal and steps; its agent and runs stay.
+-- The editor saves a workflow's name, goal and steps; its runs stay.
 -- name: UpdateWorkflow :exec
 UPDATE workflows SET name = ?2, goal = ?3, definition = ?4 WHERE id = ?1;
 
 -- name: ListWorkflows :many
-SELECT id, agent_id, name, goal, definition, created_at, published, published_at
+SELECT id, name, goal, definition, created_at, published, published_at
 FROM workflows ORDER BY name COLLATE NOCASE, rowid;
 
 -- Publishing copies the draft to the live copy; NULL unpublishes.
@@ -31,8 +31,8 @@ SELECT session_id, agent_id, name, goal, definition FROM workflow_drafts;
 DELETE FROM workflow_drafts WHERE session_id = ?1;
 
 -- name: StartWorkflowRun :exec
-INSERT INTO workflow_runs (id, workflow_id, started_by, status, inputs, started_at)
-VALUES (?1, ?2, ?3, 'running', ?4, ?5);
+INSERT INTO workflow_runs (id, workflow_id, agent_id, started_by, status, inputs, started_at)
+VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6);
 
 -- name: FinishWorkflowRun :exec
 UPDATE workflow_runs SET status = ?2, output = ?3, failed_step = ?4, error = ?5, steps = ?6,
@@ -43,7 +43,7 @@ WHERE id = ?1;
 -- name: ListWorkflowRuns :many
 SELECT r.id, r.workflow_id, r.started_by, r.status, r.inputs, r.output, r.failed_step, r.error,
        r.steps, r.input_tokens, r.output_tokens, r.started_at, r.finished_at,
-       w.step, w.prompt, w.until
+       w.step, w.prompt, w.until, r.agent_id
 FROM workflow_runs r LEFT JOIN workflow_waits w ON w.run_id = r.id
 WHERE r.workflow_id = ?1 ORDER BY r.started_at DESC, r.rowid DESC LIMIT ?2;
 

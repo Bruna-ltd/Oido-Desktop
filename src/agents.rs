@@ -42,7 +42,7 @@ pub struct Agent {
     /// Tools it may use only with your go-ahead, and where that is asked for. Only you can change
     /// it, never an agent.
     pub approvals: crate::guard::Approvals,
-    /// Other agents' workflows it may run too, by id, beside its own. Its own win a name clash.
+    /// The workflows it may run, by id. A workflow belongs to no agent; this is what lets one run it.
     pub workflows: Vec<String>,
     /// For a team member: when its lead should hand it a task. The lead reads this to choose.
     pub description: String,
@@ -290,7 +290,7 @@ pub struct Form {
     pub avatar_error: Option<String>,
     pub skills: Vec<String>,
     pub tools: Vec<String>,
-    /// Other agents' workflows it may run, by id.
+    /// The workflows it may run, by id.
     pub workflows: Vec<String>,
     pub workdir: Option<String>,
     pub trust_workdir: bool,
@@ -491,6 +491,34 @@ impl Roster {
     pub fn current_mut(&mut self) -> Option<&mut Agent> {
         let t = self.selected.clone()?;
         self.find_mut(&t)
+    }
+
+    /// Every agent and team member, each lead before its team.
+    pub fn all(&self) -> impl Iterator<Item = &Agent> {
+        self.list
+            .iter()
+            .flat_map(|a| std::iter::once(a).chain(a.subagents.iter()))
+    }
+
+    /// The agents and team members that may run workflow `id`: those that list it.
+    pub fn runners_of(&self, id: &str) -> Vec<&Agent> {
+        self.all()
+            .filter(|a| a.workflows.iter().any(|w| w == id))
+            .collect()
+    }
+
+    /// Where agent or team member `id` is, to save it.
+    pub fn target_of_agent(&self, id: &str) -> Option<Target> {
+        self.list.iter().find_map(|a| {
+            if a.id == id {
+                Some(Target::agent(&a.id))
+            } else {
+                a.subagents
+                    .iter()
+                    .any(|m| m.id == id)
+                    .then(|| Target::member(&a.id, id))
+            }
+        })
     }
 
     /// An agent or team member by id.

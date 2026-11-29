@@ -1057,7 +1057,8 @@ pub enum Target {
 /// Which pop-up list of the editor is open; one at a time.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Menu {
-    Agent,
+    /// Which of its agents a run or test from the editor uses.
+    Runner,
     InputKind(usize),
     /// The type of a field of an AI step's reply.
     ReplyKind(Loc, usize),
@@ -1080,7 +1081,12 @@ pub enum Menu {
 pub struct Editor {
     /// The workflow being changed; `None` for a new one.
     pub workflow: Option<String>,
-    pub agent_id: String,
+    /// The agents that may run it: what its agent picker shows. For a saved workflow they are the
+    /// agents that list it (`Agent::workflows`), and picking one changes that list at once; a new
+    /// one keeps them here until it is first kept.
+    pub agents: Vec<String>,
+    /// Which of `agents` a run or test from the editor uses; empty while there is none.
+    pub runner: String,
     pub name: TextEdit,
     pub goal: TextEdit,
     pub success: TextEdit,
@@ -1170,16 +1176,17 @@ const HISTORY: usize = 200;
 
 impl Editor {
     /// A new workflow with the name it starts with: [`new_workflow_name`] among the names taken.
-    pub fn blank_named<'a>(agent_id: &str, taken: impl IntoIterator<Item = &'a str>) -> Editor {
-        let mut ed = Editor::blank(agent_id);
+    pub fn blank_named<'a>(taken: impl IntoIterator<Item = &'a str>) -> Editor {
+        let mut ed = Editor::blank();
         ed.name = TextEdit::new(new_workflow_name(taken));
         ed
     }
 
-    pub fn blank(agent_id: &str) -> Editor {
+    pub fn blank() -> Editor {
         Editor {
             workflow: None,
-            agent_id: agent_id.to_owned(),
+            agents: Vec::new(),
+            runner: String::new(),
             name: TextEdit::new(""),
             goal: TextEdit::new(""),
             success: TextEdit::new(""),
@@ -1197,7 +1204,8 @@ impl Editor {
         let d = &w.definition;
         Editor {
             workflow: Some(w.id.clone()),
-            agent_id: w.agent_id.clone(),
+            agents: Vec::new(),
+            runner: String::new(),
             name: TextEdit::new(w.name.clone()),
             goal: TextEdit::new(w.goal.clone()),
             success: TextEdit::new(d.success.clone()),
@@ -1240,7 +1248,6 @@ impl Editor {
         let (definition, _) = self.build_lenient(&self.steps);
         Saved {
             id: id.to_owned(),
-            agent_id: self.agent_id.clone(),
             name: match self.name.text.trim() {
                 "" => "Untitled workflow".to_owned(),
                 name => name.to_owned(),
@@ -1358,15 +1365,13 @@ impl Editor {
         }
     }
 
-    /// What is missing before anything else: a name, and the agent it belongs to.
+    /// What is missing before anything else: a name.
     fn basics(&self) -> Option<String> {
-        if self.name.text.trim().is_empty() {
-            Some("The workflow needs a name.".to_owned())
-        } else if self.agent_id.is_empty() {
-            Some("Choose the agent this workflow belongs to.".to_owned())
-        } else {
-            None
-        }
+        self.name
+            .text
+            .trim()
+            .is_empty()
+            .then(|| "The workflow needs a name.".to_owned())
     }
 
     /// The workflow, if it is good to save. `created_at` is for a new one.
@@ -1377,7 +1382,6 @@ impl Editor {
         }
         Ok(Saved {
             id: id.to_owned(),
-            agent_id: self.agent_id.clone(),
             name: self.name.text.trim().to_owned(),
             goal: self.goal.text.trim().to_owned(),
             definition,
@@ -2338,7 +2342,6 @@ mod tests {
     fn saved(v: Value) -> Saved {
         Saved {
             id: "w1".into(),
-            agent_id: "a1".into(),
             name: "Daily".into(),
             goal: "Does it.".into(),
             definition: serde_json::from_value(v).unwrap(),
@@ -2445,7 +2448,7 @@ mod tests {
     fn no_kind_of_step_asks_for_a_name_for_its_result_when_it_is_added_or_run() {
         for kind in KINDS {
             // Anywhere: at the top, in a branch of an if, and twice, so names do not clash.
-            let mut e = Editor::blank("a1");
+            let mut e = Editor::blank();
             e.add_at(&Vec::new(), 0, kind.kind).unwrap();
             e.add_at(&Vec::new(), 0, kind.kind).unwrap();
             e.add_at(&Vec::new(), 0, IF).unwrap();
@@ -2462,7 +2465,7 @@ mod tests {
             assert_eq!(binds.len(), unique.len(), "{}: {binds:?}", kind.label);
         }
         // One cleared by hand is named again before a run.
-        let mut e = Editor::blank("a1");
+        let mut e = Editor::blank();
         e.add_at(&Vec::new(), 0, DECIDE).unwrap();
         e.steps[0].bind = TextEdit::new("");
         e.name_required_results();
@@ -2537,7 +2540,7 @@ mod tests {
 
     #[test]
     fn steps_are_added_to_any_list_moved_and_removed_with_ids_that_are_never_reused() {
-        let mut e = Editor::blank("a1");
+        let mut e = Editor::blank();
         e.add(&vec![], TOOL);
         e.add(&vec![], IF);
         e.add(&vec![(1, 0)], GENERATE);
@@ -2585,7 +2588,7 @@ mod tests {
     #[test]
     fn nothing_goes_after_an_if_or_switch_that_ends_its_list_but_before_and_inside_it_is_fine() {
         for kind in [IF, SWITCH] {
-            let mut e = Editor::blank("a1");
+            let mut e = Editor::blank();
             e.add(&vec![], TOOL);
             e.add(&vec![], kind);
             assert!(e.ends_in_branch(&vec![]));
@@ -2596,7 +2599,7 @@ mod tests {
             assert!(e.add_at(&vec![], 1, TOOL).is_some(), "{kind}: before it");
             assert!(e.add_at(&vec![(2, 0)], 0, TOOL).is_some(), "{kind}: inside");
             // A workflow made before keeps the steps it has after one, and may add to them.
-            let mut old = Editor::blank("a1");
+            let mut old = Editor::blank();
             old.add(&vec![], kind);
             old.steps.push(Node::new(TOOL, "x".into()));
             assert!(!old.ends_in_branch(&vec![]));
@@ -2669,7 +2672,7 @@ mod tests {
 
     #[test]
     fn branches_are_added_and_removed_and_each_is_a_list_of_steps() {
-        let mut e = Editor::blank("a1");
+        let mut e = Editor::blank();
         e.add(&vec![], PARALLEL);
         assert_eq!(
             e.steps[0].blocks.len(),
@@ -2983,7 +2986,7 @@ mod tests {
 
     #[test]
     fn the_fields_a_step_answers_with_or_was_found_to_hold_are_offered_by_name_after_it() {
-        let mut e = Editor::blank("a1");
+        let mut e = Editor::blank();
         e.add(&vec![], GENERATE);
         e.add(&vec![], TOOL);
         e.steps[0].reply = vec![ReplyRow {
@@ -3027,7 +3030,6 @@ mod tests {
     fn inside_a_loop_each_field_of_the_current_item_can_be_chosen_on_its_own() {
         let w = Saved {
             id: "w".into(),
-            agent_id: "a1".into(),
             name: "Email to Crm".into(),
             goal: String::new(),
             definition: serde_json::from_value(serde_json::json!({"steps": [
@@ -3059,7 +3061,7 @@ mod tests {
 
     #[test]
     fn an_ai_step_keeps_the_fields_it_answers_with_in_order() {
-        let mut e = Editor::blank("a1");
+        let mut e = Editor::blank();
         e.add(&vec![], GENERATE);
         e.steps[0].reply = vec![
             ReplyRow {
@@ -3086,7 +3088,7 @@ mod tests {
 
     #[test]
     fn a_switch_remembers_whether_it_runs_every_case_that_matches() {
-        let mut e = Editor::blank("a1");
+        let mut e = Editor::blank();
         e.add(&vec![], SWITCH);
         assert!(!e.steps[0].all);
         e.steps[0].all = true;
@@ -3099,7 +3101,7 @@ mod tests {
 
     #[test]
     fn a_condition_said_in_parts_is_the_expression_it_stands_for_and_reads_back_as_parts() {
-        let mut e = Editor::blank("a1");
+        let mut e = Editor::blank();
         e.add(&vec![], IF);
         let here = at(&[], 0);
         // Nothing chosen yet: no condition.
@@ -3193,7 +3195,7 @@ mod tests {
         assert_eq!(Node::new(TOOL, "t1".into()).label(), "Tool");
 
         // Saved and opened again it is still that: a tool step naming the delegate tool.
-        let mut e = Editor::blank("a1");
+        let mut e = Editor::blank();
         e.name = TextEdit::new("Hand over");
         e.steps.push(n);
         e.set_param(
@@ -3223,7 +3225,7 @@ mod tests {
             new_workflow_name(["My workflow", "My workflow 3"]),
             "My workflow 2"
         );
-        let mut e = Editor::blank_named("a1", ["My workflow"]);
+        let mut e = Editor::blank_named(["My workflow"]);
         assert_eq!(e.name.text, "My workflow 2");
         e.name = TextEdit::new("Weekly report");
         assert_eq!(e.name.text, "Weekly report");

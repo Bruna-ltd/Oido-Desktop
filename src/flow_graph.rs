@@ -565,7 +565,6 @@ mod tests {
         let mut app = crate::testing::samples();
         let w = Saved {
             id: "w1".into(),
-            agent_id: "a1".into(),
             name: "Flow".into(),
             goal: String::new(),
             definition: serde_json::from_value(json!({"steps": [
@@ -845,6 +844,7 @@ mod tests {
         app.wf_runs = vec![RunRecord {
             id: "r1".into(),
             workflow_id: "w1".into(),
+            agent_id: None,
             started_by: "you".into(),
             status: RunStatus::Waiting,
             inputs: "{}".into(),
