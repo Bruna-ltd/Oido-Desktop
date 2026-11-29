@@ -1458,6 +1458,22 @@ pub static SCENES: &[Scene] = &[
         s.wf_runs.clear();
     }),
     ("workflow-nested", |s| nested_workflow(s)),
+    // The widest the editor's top bar gets: published with changes, and a last run to show.
+    ("workflow-editor-busy", |s| {
+        use crate::workflow::Published;
+        use crate::workflow::editor::Editor;
+        nested_workflow(s);
+        if let Some(w) = s.workflows.first_mut() {
+            let mut live = w.definition.clone();
+            live.success = "An older promise.".into();
+            w.published = Some(Published {
+                definition: live,
+                at: 0,
+            });
+            s.wf_open = Some(w.id.clone());
+            s.wf_editor = Some(with_atlas(Editor::from_saved(w)));
+        }
+    }),
     ("workflow-editor", |s| {
         use crate::workflow::editor::Editor;
         nested_workflow(s);

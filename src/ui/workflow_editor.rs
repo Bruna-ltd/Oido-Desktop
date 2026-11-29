@@ -55,8 +55,11 @@ fn top_bar(s: &App, ed: &Editor, k: &Kit) -> El {
         line_height: 22.0,
         ..k.ty.body_medium
     };
+    // The name gives up width first, down to a short one, so the buttons are never cut off.
     let name = row()
         .w(280.0)
+        .shrink()
+        .min_w(140.0)
         .px(10.0)
         .py(5.0)
         .radius(k.radius.md)
@@ -78,70 +81,81 @@ fn top_bar(s: &App, ed: &Editor, k: &Kit) -> El {
                 .label("Workflow name".to_owned())
                 .on_edit(|s: &mut App| s.editor_text(&Target::Name)),
         );
-    let bar = row()
-        .key("wfe-bar")
-        .w_full()
-        .center_y()
-        .gap(10.0)
-        .px(16.0)
-        .py(10.0)
-        .child(
-            button("← Workflows", ButtonVariant::Ghost, "wfe-cancel")
-                .help("Back to the list. Your changes are already kept.")
-                .on_press(|s: &mut App| s.cancel_editor()),
-        )
-        .child(el().w(1.0).h(20.0).fill(c.border_muted))
-        .child(name)
-        .child(el().grow(1.0))
-        .children(s.has_last_run().then(|| {
-            let on = s.wf_graph.show_last;
-            button(
-                if on { "Hide last run" } else { "Show last run" },
-                ButtonVariant::Ghost,
-                "wfg-last-run",
+    let bar =
+        row()
+            .key("wfe-bar")
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .px(16.0)
+            .py(10.0)
+            .child(
+                button("← Workflows", ButtonVariant::Ghost, "wfe-cancel")
+                    .help("Back to the list. Your changes are already kept.")
+                    .on_press(|s: &mut App| s.cancel_editor()),
             )
-            .on_press(move |s: &mut App| {
-                s.hide_run();
-                s.wf_graph.show_last = !on;
-            })
-        }))
-        .child(
-            text(if s.editor_saved() {
-                "Saved"
-            } else {
-                "Unsaved changes"
-            })
-            .font(k.ty.small)
-            .color(c.text_faint),
-        )
-        .child(text(state).font(k.ty.small).color(if quiet {
-            c.text_muted
-        } else {
-            c.warning.icon
-        }))
-        .children((live && changed).then(|| {
-            button("Revert", ButtonVariant::Ghost, "wfe-revert")
-                .help("Drop the changes made since it was published")
-                .on_press(|s: &mut App| s.revert_editor())
-        }))
-        .children(live.then(|| {
-            button("Unpublish", ButtonVariant::Ghost, "wfe-unpublish")
-                .help("Nothing runs it, and its schedule stops, until it is published again")
-                .on_press(|s: &mut App| s.unpublish_editor())
-        }))
-        .child(
-            button("Check", ButtonVariant::Ghost, "wfe-check")
-                .on_press(|s: &mut App| s.check_editor()),
-        )
-        .child(
-            button("Save", ButtonVariant::Outline, "wfe-save")
-                .on_press(|s: &mut App| s.save_editor()),
-        )
-        .child(
-            button("Publish", ButtonVariant::Submit, "wfe-publish")
-                .help("Save, then make this the version that agents and schedules run")
-                .on_press(|s: &mut App| s.publish_editor()),
-        );
+            .child(el().w(1.0).h(20.0).fill(c.border_muted))
+            .child(name)
+            .child(el().grow(1.0))
+            // When the window is narrow, what is on the right goes onto a second line rather than off
+            // the edge.
+            .child(
+                row()
+                    .shrink()
+                    .flex_wrap()
+                    .justify_end()
+                    .center_y()
+                    .gap(10.0)
+                    .children(s.has_last_run().then(|| {
+                        let on = s.wf_graph.show_last;
+                        button(
+                            if on { "Hide last run" } else { "Show last run" },
+                            ButtonVariant::Ghost,
+                            "wfg-last-run",
+                        )
+                        .on_press(move |s: &mut App| {
+                            s.hide_run();
+                            s.wf_graph.show_last = !on;
+                        })
+                    }))
+                    .child(
+                        text(if s.editor_saved() {
+                            "Saved"
+                        } else {
+                            "Unsaved changes"
+                        })
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                    )
+                    .child(text(state).font(k.ty.small).color(if quiet {
+                        c.text_muted
+                    } else {
+                        c.warning.icon
+                    }))
+                    .children((live && changed).then(|| {
+                        button("Revert", ButtonVariant::Ghost, "wfe-revert")
+                            .help("Drop the changes made since it was published")
+                            .on_press(|s: &mut App| s.revert_editor())
+                    }))
+                    .children(live.then(|| {
+                        button("Unpublish", ButtonVariant::Ghost, "wfe-unpublish")
+                    .help("Nothing runs it, and its schedule stops, until it is published again")
+                    .on_press(|s: &mut App| s.unpublish_editor())
+                    }))
+                    .child(
+                        button("Check", ButtonVariant::Ghost, "wfe-check")
+                            .on_press(|s: &mut App| s.check_editor()),
+                    )
+                    .child(
+                        button("Save", ButtonVariant::Outline, "wfe-save")
+                            .on_press(|s: &mut App| s.save_editor()),
+                    )
+                    .child(
+                        button("Publish", ButtonVariant::Submit, "wfe-publish")
+                            .help("Save, then make this the version that agents and schedules run")
+                            .on_press(|s: &mut App| s.publish_editor()),
+                    ),
+            );
     col()
         .w_full()
         .child(bar)
