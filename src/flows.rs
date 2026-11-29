@@ -110,8 +110,9 @@ pub(crate) struct Prep {
     /// Outside text whoever wrote the steps had in view: a model wrote them, so what they do is
     /// held for it, as a call of that model's would be.
     pub outside: Option<String>,
-    /// TypeSafe's key, when a step asks it.
-    pub typesafe: Option<zeroize::Zeroizing<String>>,
+    /// Who answers System One steps (TypeSafe, your own server), with their keys, when a step
+    /// asks one.
+    pub typesafe: crate::typesafe::Backends,
     /// The hooks that look at its tool calls.
     pub hooks: crate::hooks::Worker,
 }
@@ -548,19 +549,13 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
                 };
             }
             if crate::typesafe::is_tool(name) {
-                let Some(key) = &p.typesafe else {
+                let Some(to) = p.typesafe.for_tool(name) else {
                     return ToolOutcome {
-                        error: Some("TypeSafe is not connected.".to_owned()),
+                        error: Some(format!("{}.", crate::typesafe::Answerers::why_not(name))),
                         ..ToolOutcome::default()
                     };
                 };
-                let text = crate::typesafe::run(
-                    crate::typesafe::BASE,
-                    key,
-                    p.workdir.as_deref(),
-                    name,
-                    &args.to_string(),
-                );
+                let text = crate::typesafe::run(to, p.workdir.as_deref(), name, &args.to_string());
                 if text.starts_with("Error:") {
                     return ToolOutcome {
                         error: Some(text),
@@ -760,7 +755,7 @@ impl App {
             flows: Vec::new(),
             crew: Vec::new(),
             outside: None,
-            typesafe: None,
+            typesafe: crate::typesafe::Backends::default(),
         })
     }
 
@@ -833,17 +828,18 @@ impl App {
                 account,
             });
         }
-        if let Some(name) = used.iter().find(|t| crate::typesafe::is_tool(t)) {
-            let key = match (&self.store, self.typesafe_connected()) {
-                (Some(db), true) => db
-                    .provider_key(crate::providers::TYPESAFE)
-                    .map_err(|e| e.to_string())?,
-                _ => None,
-            };
-            let key = key.ok_or_else(|| {
-                format!("This workflow uses {name}, but TypeSafe is not connected. Connect it on the Providers page.")
-            })?;
-            prep.typesafe = Some(key);
+        if used.iter().any(|t| crate::typesafe::is_tool(t)) {
+            let backends = self.backends()?;
+            if let Some(name) = used
+                .iter()
+                .find(|t| crate::typesafe::is_tool(t) && backends.for_tool(t).is_none())
+            {
+                let why = crate::typesafe::Answerers::why_not(name);
+                return Err(format!(
+                    "This workflow uses {name}, but {why}. Connect one on the Providers page."
+                ));
+            }
+            prep.typesafe = backends;
         }
         let team = self.team_named(def, &prep.flows);
         prep.crew = self.crew_for(agent_id, own.unwrap_or_default(), &team)?;
@@ -3027,7 +3023,7 @@ mod tests {
             ),
             (
                 json!([{"id": "t", "kind": "tool", "tool": "typesafe_yes_no", "args": {"content": "x", "question": "q"}}]),
-                "typesafe is not connected",
+                "neither typesafe nor a system one server is connected",
             ),
         ] {
             let db = TempDb::new();
@@ -3099,7 +3095,10 @@ mod tests {
         app.send();
         let _ = seen.recv().unwrap();
         let second = seen.recv().unwrap();
-        assert!(second.contains("typesafe is not connected"), "{second}");
+        assert!(
+            second.contains("neither typesafe nor a system one server is connected"),
+            "{second}"
+        );
         assert!(app.commands.is_empty() && !app.busy());
     }
 

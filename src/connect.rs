@@ -15,7 +15,7 @@ use crate::chatgpt;
 use crate::credentials::{self, Credential, Tokens};
 use crate::listing::{self, Error as ListError};
 use crate::models::{ModelInfo, ModelRef};
-use crate::providers::{CODEX, NEW_SERVER, ProviderAuth, SigningIn, normalize_server_url};
+use crate::providers::{CODEX, ProviderAuth, SigningIn, is_new_server, server_url};
 use crate::store::Verified;
 
 type Listed = Result<Vec<ModelInfo>, ListError>;
@@ -85,8 +85,8 @@ impl App {
         let existing = self.providers.get(id).cloned();
         let name = self.providers.name.text.trim().to_owned();
         let url = self.providers.url.text.trim().to_owned();
-        let target = if id == NEW_SERVER {
-            self.providers.new_server_id(&name)
+        let target = if is_new_server(id) {
+            self.providers.new_server_id(id, &name)
         } else {
             id.to_owned()
         };
@@ -99,7 +99,7 @@ impl App {
                 .and_then(|p| p.base_url.clone())
                 .unwrap_or_default()
         } else {
-            normalize_server_url(&url)
+            server_url(&target, &url)
         };
         let label = if !name.is_empty() {
             name
@@ -493,6 +493,7 @@ impl App {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::providers::NEW_SERVER;
     use crate::testing::{TempDb, serve};
     use crate::vault::Vault;
 

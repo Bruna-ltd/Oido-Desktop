@@ -576,6 +576,21 @@ impl Check<'_> {
                 if let Some(args) = &s.args {
                     template::refs_in(&Value::Object(args.clone()), &mut refs);
                 }
+                // A built-in tool's schema says what it can't run without; delegate is checked below.
+                if let Some(t) = s.tool.as_deref().filter(|t| *t != crate::tools::DELEGATE)
+                    && let Some(spec) = crate::tools::registered().into_iter().find(|x| x.name == t)
+                {
+                    let given = |k: &str| {
+                        s.args.as_ref().and_then(|a| a.get(k)).is_some_and(|v| {
+                            !v.is_null() && v.as_str().is_none_or(|v| !v.trim().is_empty())
+                        })
+                    };
+                    for k in spec.schema["required"].as_array().into_iter().flatten() {
+                        if let Some(k) = k.as_str().filter(|k| !given(k)) {
+                            self.bad.push(format!("{at}: {t} needs `{k}`"));
+                        }
+                    }
+                }
                 if s.tool.as_deref() == Some(crate::tools::DELEGATE) {
                     // The team member is fixed, so it is known and ready before the run starts.
                     let who = s
@@ -1310,6 +1325,19 @@ mod tests {
         assert_eq!(tools_used(&d), ["shell"]);
         assert_eq!(describe(&d.steps[0]), "shell: `ls {{inputs.folder}}`");
         assert!(describe(&d.steps[1]).starts_with("Decide: Any files? (yes / no)"));
+    }
+
+    #[test]
+    fn a_tool_step_without_a_required_argument_is_refused() {
+        let p = problems(json!({"steps": [
+            {"id": "f", "kind": "tool", "tool": "extract_fields", "args": {"content": "x"}},
+            {"id": "w", "kind": "tool", "tool": "web_fetch", "args": {"url": " "}},
+            {"id": "ok", "kind": "tool", "tool": "web_fetch", "args": {"url": "{{inputs.u}}"}}
+        ], "inputs": {"u": {"type": "string"}}}));
+        assert_eq!(
+            p,
+            "step 1 (\"f\"): extract_fields needs `fields`\nstep 2 (\"w\"): web_fetch needs `url`"
+        );
     }
 
     #[test]

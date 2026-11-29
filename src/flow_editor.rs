@@ -797,14 +797,13 @@ impl App {
     /// choose.
     pub fn step_tools(&self, current: &str) -> Vec<String> {
         let mut tools: Vec<String> = STEP_TOOLS.iter().map(|t| (*t).to_owned()).collect();
-        if self.typesafe_connected() {
-            tools.extend(
-                crate::typesafe::specs()
-                    .into_iter()
-                    .map(|t| t.name)
-                    .filter(|n| crate::typesafe::is_tool(n)),
-            );
-        }
+        let answerers = self.answerers();
+        tools.extend(
+            crate::typesafe::specs()
+                .into_iter()
+                .map(|t| t.name)
+                .filter(|n| crate::typesafe::is_tool(n) && answerers.can(n)),
+        );
         for server in self.mcp.servers.iter().filter(|m| m.offers()) {
             tools.extend(server.tools.iter().map(|t| server.qualified(&t.name)));
         }

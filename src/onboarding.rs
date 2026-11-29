@@ -224,7 +224,7 @@ mod tests {
         let mut app = connected();
         app.provider_connected();
         let offered = |a: &Agent| {
-            crate::delegate::tools_for(a, &[], false, &[])
+            crate::delegate::tools_for(a, &[], Default::default(), &[])
                 .iter()
                 .any(|t| t.name == TIGHTEN)
         };

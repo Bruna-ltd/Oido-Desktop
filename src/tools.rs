@@ -176,15 +176,20 @@ pub fn is_builtin(name: &str) -> bool {
 
 /// What an agent is offered: every built-in tool, then the TypeSafe and MCP tools it has chosen,
 /// in the register's order, then MCP servers' (`mcp`, as [`crate::mcp::specs`] gives them). A
-/// chosen name that is no longer registered is ignored, and so are TypeSafe's while TypeSafe is
-/// not connected (`typesafe`).
-pub fn offered(chosen: &[String], typesafe: bool, mcp: &[ToolSpec]) -> Vec<ToolSpec> {
+/// chosen name that is no longer registered is ignored, and so are TypeSafe's that no connected
+/// backend can answer (`answerers`).
+pub fn offered(
+    chosen: &[String],
+    answerers: crate::typesafe::Answerers,
+    mcp: &[ToolSpec],
+) -> Vec<ToolSpec> {
     let mut all: Vec<ToolSpec> = registered()
         .into_iter()
         .chain(mcp.iter().cloned())
         .filter(|t| {
             is_builtin(&t.name)
-                || (chosen.contains(&t.name) && (typesafe || !needs_typesafe(&t.name)))
+                || (chosen.contains(&t.name)
+                    && (!needs_typesafe(&t.name) || answerers.can(&t.name)))
         })
         .collect();
     // An agent given both browser tools is told to prefer Jev for whole tasks.
@@ -218,7 +223,7 @@ pub fn missing(
             let why = if crate::mcp::is_tool(name) {
                 crate::mcp::why_unavailable(servers, name)
             } else if needs_typesafe(name) {
-                "TypeSafe is not connected".to_owned()
+                crate::typesafe::Answerers::why_not(name).to_owned()
             } else {
                 "it is not available here".to_owned()
             };
@@ -439,6 +444,10 @@ fn own(name: &str) -> Option<(&'static str, &'static str)> {
             "Find in an image",
             "Asks TypeSafe where something is in an image, such as a button in a screenshot.",
         ),
+        crate::typesafe::EXTRACT => (
+            "Pull out fields",
+            "Asks your System One server (clairic) for typed values in a text or image, such as an invoice's total and due date.",
+        ),
         _ => return None,
     })
 }
@@ -545,6 +554,14 @@ pub fn answer(picks: &[String], typed: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typesafe::Answerers;
+
+    fn ts(on: bool) -> Answerers {
+        Answerers {
+            typesafe: on,
+            ..Answerers::default()
+        }
+    }
 
     #[test]
     fn a_question_is_read_from_its_arguments_and_tolerates_odd_ones() {
@@ -575,7 +592,7 @@ mod tests {
     fn every_agent_is_offered_the_built_in_tools_and_nothing_unregistered() {
         let names = |chosen: &[&str]| -> Vec<String> {
             let chosen: Vec<String> = chosen.iter().map(|c| (*c).to_owned()).collect();
-            offered(&chosen, false, &[])
+            offered(&chosen, Answerers::default(), &[])
                 .into_iter()
                 .map(|t| t.name)
                 .collect()
@@ -598,7 +615,7 @@ mod tests {
 
     #[test]
     fn the_tools_that_manage_the_app_and_run_scripts_are_every_agents_without_choosing() {
-        let names: Vec<String> = offered(&[], false, &[])
+        let names: Vec<String> = offered(&[], Answerers::default(), &[])
             .into_iter()
             .map(|t| t.name)
             .collect();
@@ -647,7 +664,7 @@ mod tests {
     fn jev_is_chosen_like_a_typesafe_tool_and_with_the_browser_is_preferred() {
         let names = |chosen: &[&str], on| -> Vec<String> {
             let chosen: Vec<String> = chosen.iter().map(|s| (*s).to_owned()).collect();
-            offered(&chosen, on, &[])
+            offered(&chosen, ts(on), &[])
                 .into_iter()
                 .map(|t| t.name)
                 .filter(|n| !is_builtin(n))
@@ -664,7 +681,7 @@ mod tests {
         assert_eq!(names(&[browser], true), [browser], "not added unchosen");
         let preferred = |chosen: &[&str]| {
             let chosen: Vec<String> = chosen.iter().map(|s| (*s).to_owned()).collect();
-            offered(&chosen, true, &[])
+            offered(&chosen, ts(true), &[])
                 .iter()
                 .any(|t| t.name == browser && t.description.starts_with("browser_jev IS AVAILABLE"))
         };
@@ -681,7 +698,7 @@ mod tests {
     fn typesafe_tools_are_offered_only_while_typesafe_is_connected() {
         let chosen: Vec<String> = vec![ASK.into(), crate::typesafe::YES_NO.into()];
         let names = |on| -> Vec<String> {
-            offered(&chosen, on, &[])
+            offered(&chosen, ts(on), &[])
                 .into_iter()
                 .map(|t| t.name)
                 .filter(|n| !is_builtin(n))
@@ -690,5 +707,59 @@ mod tests {
         assert!(names(false).is_empty());
         assert_eq!(names(true), [crate::typesafe::YES_NO]);
         assert!(is_job(crate::typesafe::SCORE) && knows(crate::typesafe::CHOOSE));
+    }
+
+    #[test]
+    fn every_system_one_tool_is_registered_known_and_routed_as_one() {
+        use crate::typesafe::{CHOOSE, EXTRACT, LOCATE, SCORE, YES_NO};
+        let names: Vec<String> = registered().into_iter().map(|t| t.name).collect();
+        for tool in [YES_NO, CHOOSE, SCORE, LOCATE, EXTRACT] {
+            assert!(names.iter().any(|n| n == tool), "{tool} is not registered");
+            assert!(
+                knows(tool) && is_job(tool) && needs_typesafe(tool),
+                "{tool}"
+            );
+            assert!(!is_builtin(tool), "{tool} is chosen per agent");
+            assert_eq!(shown(tool, &[]).group, TYPESAFE, "{tool}");
+        }
+        let required = registered()
+            .into_iter()
+            .find(|t| t.name == EXTRACT)
+            .map(|t| t.schema["required"].clone());
+        assert_eq!(required, Some(json!(["fields"])));
+    }
+
+    #[test]
+    fn a_system_one_server_alone_answers_questions_but_not_boxes_or_jev() {
+        use crate::typesafe::{EXTRACT, LOCATE, YES_NO};
+        let jev = crate::connector::jev::NAME;
+        let chosen: Vec<String> = [YES_NO, LOCATE, jev, EXTRACT].map(str::to_owned).to_vec();
+        let server = Answerers {
+            questions: true,
+            ..Answerers::default()
+        };
+        let names: Vec<String> = offered(&chosen, server, &[])
+            .into_iter()
+            .map(|t| t.name)
+            .filter(|n| !is_builtin(n))
+            .collect();
+        assert_eq!(names, [YES_NO]);
+        let why = missing(&chosen, &offered(&chosen, server, &[]), &[]);
+        assert_eq!(
+            why[0],
+            (LOCATE.to_owned(), "TypeSafe is not connected".to_owned())
+        );
+        assert!(why[2].1.contains("clairic"), "{why:?}");
+        let fields = Answerers {
+            fields: true,
+            ..Answerers::default()
+        };
+        let names: Vec<String> = offered(&chosen, fields, &[])
+            .into_iter()
+            .map(|t| t.name)
+            .filter(|n| !is_builtin(n))
+            .collect();
+        assert_eq!(names, [EXTRACT], "only fields, from a clairic-only server");
+        assert_eq!(shown(EXTRACT, &[]).group, TYPESAFE);
     }
 }

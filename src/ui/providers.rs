@@ -8,7 +8,10 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, TextInput};
 use super::model_picker::ModelPicker;
 
 use crate::app::{App, now};
-use crate::providers::{CODEX, NEW_SERVER, Provider, Providers, serves_chat, sign_up_url};
+use crate::providers::{
+    CODEX, NEW_SERVER, NEW_SYSTEM_ONE, Provider, Providers, is_new_server, is_system_one,
+    serves_chat, sign_up_url,
+};
 
 const PAGE: f32 = 768.0;
 
@@ -83,6 +86,7 @@ pub(super) fn unconnected(s: &App, k: &Kit) -> Vec<El> {
     let servers = p.servers();
     let mut server_rows: Vec<El> = servers.iter().map(|x| server_row(s, x, k)).collect();
     server_rows.push(add_server_row(s, k));
+    server_rows.push(add_system_one_row(s, k));
     let mut sections = vec![section("Custom servers", servers.len(), server_rows, k)];
     let available = p.available();
     if !available.is_empty() {
@@ -165,10 +169,10 @@ pub(super) fn ghost(label: &str, key: String, k: &Kit, on: impl Fn(&mut App) + '
 fn refresh_button(s: &App, id: &str, k: &Kit) -> El {
     let busy = s.providers.busy.contains(id);
     let on = id.to_owned();
-    Button::new(if busy {
-        "Refreshing…"
-    } else {
-        "Refresh models"
+    Button::new(match (busy, is_system_one(id)) {
+        (true, _) => "Refreshing…",
+        (false, true) => "Check again",
+        (false, false) => "Refresh models",
     })
     .variant(ButtonVariant::Ghost)
     .control_size(ControlSize::Small)
@@ -181,6 +185,17 @@ fn refresh_button(s: &App, id: &str, k: &Kit) -> El {
 
 /// "42 models" with how long ago they were fetched, or that there are none.
 fn models_line(p: &Providers, id: &str) -> Option<String> {
+    if is_system_one(id) {
+        // What it runs is what tools it can answer: clef questions, clairic fields.
+        let ids: Vec<&str> = p
+            .models
+            .get(id)?
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        return Some(ids.join(" + "));
+    }
     if !serves_chat(id) {
         return None;
     }
@@ -623,13 +638,18 @@ fn form_box(s: &App, k: &Kit, content: El) -> El {
 
 /// One form for adding a server (`NEW_SERVER`) or editing one.
 fn server_form(s: &App, id: &str, k: &Kit) -> El {
-    let is_new = id == NEW_SERVER;
+    let is_new = is_new_server(id);
+    let system_one = is_system_one(id);
     let submit = {
         let id = id.to_owned();
         move |s: &mut App, _: &mut rune::Tx| s.save_server(&id)
     };
     let name = TextInput::new(&s.providers.name)
-        .placeholder("Name, e.g. RunPod Llama 70B")
+        .placeholder(if system_one {
+            "Name, e.g. My clef server"
+        } else {
+            "Name, e.g. RunPod Llama 70B"
+        })
         .label("Server name")
         .width(None)
         .on_edit(|s: &mut App| &mut s.providers.name)
@@ -637,7 +657,11 @@ fn server_form(s: &App, id: &str, k: &Kit) -> El {
         .build(k)
         .key("name");
     let url = TextInput::new(&s.providers.url)
-        .placeholder("Server URL, e.g. https://xxxx.proxy.runpod.net/v1")
+        .placeholder(if system_one {
+            "URL it answers at, e.g. https://ai.example.com/v1/run"
+        } else {
+            "Server URL, e.g. https://xxxx.proxy.runpod.net/v1"
+        })
         .label("Server URL")
         .width(None)
         .on_edit(|s: &mut App| &mut s.providers.url)
@@ -664,7 +688,7 @@ fn server_form(s: &App, id: &str, k: &Kit) -> El {
         let busy = if is_new {
             s.providers
                 .busy
-                .contains(&s.providers.new_server_id(&s.providers.name.text))
+                .contains(&s.providers.new_server_id(&id, &s.providers.name.text))
         } else {
             s.providers.busy.contains(id.as_str())
         };
@@ -749,18 +773,39 @@ fn server_row(s: &App, p: &Provider, k: &Kit) -> El {
 }
 
 fn add_server_row(s: &App, k: &Kit) -> El {
-    let open = s.providers.open.as_deref() == Some(NEW_SERVER);
-    let form = open.then(|| server_form(s, NEW_SERVER, k));
+    add_row(
+        s,
+        NEW_SERVER,
+        "prov-add",
+        "Add a server you run yourself",
+        k,
+    )
+}
+
+/// The row for adding a server that answers typed questions (clef-shaped) rather than chatting.
+fn add_system_one_row(s: &App, k: &Kit) -> El {
+    add_row(
+        s,
+        NEW_SYSTEM_ONE,
+        "prov-add-systemone",
+        "Add a System One server (clef questions)",
+        k,
+    )
+}
+
+fn add_row(s: &App, slot: &'static str, key: &str, label: &str, k: &Kit) -> El {
+    let open = s.providers.open.as_deref() == Some(slot);
+    let form = open.then(|| server_form(s, slot, k));
     expandable(
-        "prov-add".into(),
+        key.into(),
         tile("Server", crate::providers::SERVER_COLOR, k),
-        text("Add a server you run yourself")
+        text(label)
             .font(k.ty.ui)
             .color(k.c.text_base)
             .truncate()
             .grow(1.0),
         "Add",
-        |s: &mut App| s.providers.toggle(NEW_SERVER),
+        move |s: &mut App| s.providers.toggle(slot),
         form,
         k,
     )
