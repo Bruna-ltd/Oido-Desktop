@@ -97,7 +97,11 @@ also becomes the workflow's result if nothing runs after it.
 
 In a `shell` step's `command`, each `{{…}}` is filled in as exactly its text, quoted for where it sits (bare, inside `"…"` or inside `'…'`), so a value with quotes, `$(…)` or backticks can never become shell syntax; a plain word goes in as it is.
 
-`tool` steps gain MCP tools by name (`mcp__server__tool`). `bind` works on every kind. A container
+`tool` steps gain MCP tools by name (`mcp__server__tool`). `bind` and `notes` work on every kind
+(`notes` is for whoever reads the workflow; the engine never reads it).
+
+An empty list is a value like any other: the next step runs, a `for_each` over it runs no rounds and
+binds `[]`, and nothing is invented to fill it. A container
 sees everything bound before it plus, inside its body, `item`/`index` (for_each) or `error` (catch).
 A name bound inside a body is visible only there; the container's own `bind` is what escapes.
 
@@ -639,3 +643,27 @@ editor's **Agents** picker change. A new workflow starts with none.
   picked agent's.
 - **`/save-workflow`** lists the saved workflow on the agent whose chat it came from.
 - **Deleting an agent** only takes it off; its workflows stay.
+
+## Taken from n8n (N1)
+
+From `docs/n8n-comparison.md`, the small and safe part:
+
+- **A step's own failure policy.** `tool`, `generate`, `decide` and `code` steps take `retries`
+  (0 to 10), `backoff_ms` (at most 60 000) and `on_error: continue`, the same limits as `try`.
+  `retries` runs the step again after a failure (never after Stop), and the step keeps one line in the
+  log; one that still fails says `(tried N times)`. `on_error: continue` records the error on the step's
+  line and binds `null`, and the run goes on. A loop's or `parallel` step's `on_error` is unchanged:
+  it is about its rounds or branches, never the loop's own failure. `try` stays the block form for
+  several steps with one way to recover. In the editor these are under **Advanced**.
+- **Notes** on every step, shown under **Advanced** or when a step has one.
+- **Secrets are kept as placeholders** in what a run record keeps: its inputs, output, error, and each
+  step's line, output and error (`RunRecord::redacted`, at the store). A waiting run's snapshot keeps
+  the real values, because it needs them to go on.
+- **The compile prompt's tool list** comes from `STEP_TOOLS`, so it offers `web_fetch` like the check
+  does.
+- **The editor's own problems** (a box that is not a whole number, a line without `=`) name the step's
+  id like `validate`'s do, so the graph shows them on the step.
+
+Not taken: a root `on_failure` list. A `try` around every step does the same and the editor already
+builds one; a second top-level list would touch every walk over the steps and the editor's places.
+

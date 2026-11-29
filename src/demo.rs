@@ -1470,6 +1470,28 @@ pub static SCENES: &[Scene] = &[
         graph_scene(s);
         s.open_add_menu();
     }),
+    ("workflow-step-advanced", |s| {
+        graph_scene(s);
+        let say = crate::workflow::editor::Loc {
+            place: Vec::new(),
+            index: 2,
+        };
+        if let Some(n) = s.wf_editor.as_mut().and_then(|e| e.node_mut(&say)) {
+            n.go_on = true;
+            for (i, spec) in crate::workflow::editor::specs(&n.kind).iter().enumerate() {
+                let text = match spec.key {
+                    "retries" => "2",
+                    "backoff_ms" => "1000",
+                    "notes" => "The news site is slow in the morning.",
+                    _ => continue,
+                };
+                n.fields[i] = rune::TextEdit::new(text);
+            }
+        }
+        s.wf_advanced = true;
+        s.wf_graph.selected = Some(say);
+        s.wf_graph.open = true;
+    }),
     ("workflow-node", |s| {
         if let Some((_, f)) = SCENES.iter().find(|(n, _)| *n == "workflow-logs") {
             f(s);

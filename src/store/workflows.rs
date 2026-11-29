@@ -155,6 +155,7 @@ impl Store {
     }
 
     pub fn start_workflow_run(&self, r: &RunRecord) -> Result<()> {
+        let r = &r.redacted();
         self.conn
             .prepare_cached(self.sql("StartWorkflowRun")?)?
             .execute((
@@ -169,6 +170,7 @@ impl Store {
     }
 
     pub fn finish_workflow_run(&self, r: &RunRecord) -> Result<()> {
+        let r = &r.redacted();
         self.conn
             .prepare_cached(self.sql("FinishWorkflowRun")?)?
             .execute((
@@ -269,6 +271,7 @@ impl Store {
         snapshot: &Snapshot,
         definition: &Definition,
     ) -> Result<()> {
+        let r = &r.redacted();
         let tx = self.conn.unchecked_transaction()?;
         self.conn
             .prepare_cached(self.sql("SaveWorkflowProgress")?)?
@@ -473,6 +476,41 @@ mod tests {
         let runs = db.list_workflow_runs("w1", 10).unwrap();
         assert_eq!(runs.len(), 1, "its runs stay");
         assert_eq!(runs[0].agent_id, None, "without the agent that is gone");
+    }
+
+    #[test]
+    fn a_secret_in_a_run_is_kept_as_a_placeholder() {
+        let (db, _, _) = store_with_agent();
+        db.insert_workflow(&saved()).unwrap();
+        let key = "sk-abcdefghijklmnopqrstuvwxyz012345";
+        let mut r = run(RunStatus::Running, 10);
+        r.inputs = format!(r#"{{"token":"{key}"}}"#);
+        db.start_workflow_run(&r).unwrap();
+        r.status = RunStatus::Failed;
+        r.output = format!("got {key}");
+        r.error = format!("bad key {key}");
+        r.finished_at = Some(11);
+        r.steps = vec![StepLog {
+            id: "s".into(),
+            kind: "tool".into(),
+            what: format!("shell: `curl -H {key}`"),
+            output: key.into(),
+            error: Some(key.into()),
+            ms: 1,
+            path: "0".into(),
+            rounds: Vec::new(),
+            running: false,
+        }];
+        db.finish_workflow_run(&r).unwrap();
+        let kept = &db.list_workflow_runs("w1", 10).unwrap()[0];
+        let all = format!("{kept:?}");
+        assert!(!all.contains(key), "{all}");
+        assert!(kept.steps[0].output.starts_with("<<"), "{all}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&kept.inputs).is_ok(),
+            "inputs stay JSON: {}",
+            kept.inputs
+        );
     }
 
     #[test]

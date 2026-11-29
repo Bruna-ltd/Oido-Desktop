@@ -13,7 +13,9 @@ use crate::app::App;
 use crate::flow_editor::Complete;
 use crate::picker::Item;
 use crate::workflow::cond;
-use crate::workflow::definition::{FOR_EACH, FieldKind, GENERATE, PARALLEL, SWITCH, TOOL, WHILE};
+use crate::workflow::definition::{
+    FOR_EACH, FieldKind, GENERATE, PARALLEL, SWITCH, TOOL, TRY, WHILE, retried_alone,
+};
 use crate::workflow::editor::{
     ArgKind, Block, Editor, INPUT_KINDS, KINDS, Loc, Menu, Node, ParamSpec, Part, Place, Refs,
     Target, params_of, specs,
@@ -1090,6 +1092,15 @@ pub(super) fn card(
             out = out.child(comparison(s, ed, at, n, k, layer));
             continue;
         }
+        // Trying a step again, and notes, are kept out of the way until asked for.
+        let tucked = match spec.key {
+            "notes" => !advanced && edit.text.trim().is_empty(),
+            "retries" | "backoff_ms" => n.kind != TRY && !advanced,
+            _ => false,
+        };
+        if tucked {
+            continue;
+        }
         let target = Target::Field(at.clone(), i);
         let f_at = at.clone();
         let box_id = format!("wfe-field-{key}-{i}");
@@ -1117,31 +1128,25 @@ pub(super) fn card(
         if spec.key == "cond" {
             out = out.child(expression_toggle(at, n, k));
         }
+        if spec.key == "backoff_ms" && retried_alone(&n.kind) {
+            out = out.child(go_on_toggle(
+                at,
+                n,
+                "Carry on without its result if it still fails",
+                k,
+            ));
+        }
     }
     if n.kind == GENERATE {
         out = out.children(reply_fields(at, n, &key, s, k, layer));
     }
     if n.kind == FOR_EACH || n.kind == PARALLEL {
-        let on = n.go_on;
-        let go = at.clone();
         let label = if n.kind == FOR_EACH {
             "Carry on when a round fails"
         } else {
             "Carry on when a branch fails"
         };
-        out = out.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    Switch::new(on)
-                        .label(label)
-                        .hide_label()
-                        .on_toggle(move |s: &mut App| s.editor_toggle_go_on(&go))
-                        .build(k),
-                )
-                .child(text(label).font(k.ty.small).color(c.text_muted)),
-        );
+        out = out.child(go_on_toggle(at, n, label, k));
     }
     if n.kind == SWITCH {
         let on = n.all;
@@ -1199,6 +1204,22 @@ pub(super) fn card(
 }
 
 /// The tool a step uses, chosen from the same searchable list an agent's tools are.
+/// The switch for carrying on when the step, or a round or branch of it, fails.
+fn go_on_toggle(at: &Loc, n: &Node, label: &'static str, k: &Kit) -> El {
+    let go = at.clone();
+    row()
+        .center_y()
+        .gap(8.0)
+        .child(
+            Switch::new(n.go_on)
+                .label(label)
+                .hide_label()
+                .on_toggle(move |s: &mut App| s.editor_toggle_go_on(&go))
+                .build(k),
+        )
+        .child(text(label).font(k.ty.small).color(k.c.text_muted))
+}
+
 fn tool_field(s: &App, at: &Loc, n: &Node, key: &str, k: &Kit, layer: &mut Vec<El>) -> El {
     use super::multi_picker::{Spec, build};
     use crate::picker::Item;

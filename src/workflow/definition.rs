@@ -48,9 +48,9 @@ const MAX_REPLY_FIELDS: usize = 20;
 /// A loop's most rounds when it names no limit, and the most it may name.
 pub const DEFAULT_ROUNDS: u32 = 100;
 pub const MAX_ROUNDS: u32 = 1000;
-/// Most times a `try` may run its steps again after they fail.
+/// Most times a `try`, or a step that says so, may run again after it fails.
 pub const MAX_RETRIES: u32 = 10;
-/// Longest a `try` may wait between attempts, in milliseconds.
+/// Longest a `try`, or a step that says so, may wait between attempts, in milliseconds.
 pub const MAX_BACKOFF_MS: u32 = 60_000;
 /// How deep workflows may call each other.
 pub const MAX_FLOW_DEPTH: usize = 5;
@@ -178,6 +178,9 @@ pub struct Step {
     /// Names the result so later steps can reference it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
+    /// A note for whoever reads the workflow, of any step. The engine never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     // tool
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
@@ -314,12 +317,25 @@ impl Step {
     }
 }
 
-/// The fields each kind takes besides `id`, `kind` and `bind`.
+/// The kinds that may say, on the step itself, to try again when it fails or to carry on without
+/// its result: those that make one value and run nothing inside them.
+pub fn retried_alone(kind: &str) -> bool {
+    matches!(kind, TOOL | GENERATE | DECIDE | CODE)
+}
+
+/// The fields each kind takes besides `id`, `kind`, `bind` and `notes`.
 fn takes(kind: &str) -> &'static [&'static str] {
     match kind {
-        TOOL => &["tool", "args"],
-        GENERATE => &["instruction", "reply"],
-        DECIDE => &["question", "options", "input"],
+        TOOL => &["tool", "args", "on_error", "retries", "backoff_ms"],
+        GENERATE => &["instruction", "reply", "on_error", "retries", "backoff_ms"],
+        DECIDE => &[
+            "question",
+            "options",
+            "input",
+            "on_error",
+            "retries",
+            "backoff_ms",
+        ],
         IF => &["cond", "then", "else"],
         SWITCH => &["on", "cases", "default", "all"],
         FOR_EACH => &["over", "as", "on_error", "collect", "steps"],
@@ -327,7 +343,7 @@ fn takes(kind: &str) -> &'static [&'static str] {
         SET => &["values"],
         TRY => &["retries", "backoff_ms", "steps", "catch"],
         FLOW => &["workflow", "inputs"],
-        CODE => &["script"],
+        CODE => &["script", "on_error", "retries", "backoff_ms"],
         WAIT => &["seconds", "approve"],
         PARALLEL => &["branches", "on_error"],
         _ => &[],
@@ -554,6 +570,22 @@ impl Check<'_> {
             ));
             return;
         }
+        if s.retries.is_some_and(|r| r > MAX_RETRIES) {
+            self.bad
+                .push(format!("{at}: retries is 0 to {MAX_RETRIES}"));
+        }
+        if s.backoff_ms.is_some_and(|b| b > MAX_BACKOFF_MS) {
+            self.bad.push(format!(
+                "{at}: the wait between attempts is at most {MAX_BACKOFF_MS} milliseconds"
+            ));
+        }
+        if let Some(v) = s.on_error.as_deref()
+            && v != STOP
+            && v != CONTINUE
+        {
+            self.bad
+                .push(format!("{at}: on_error is {STOP} or {CONTINUE}, not {v:?}"));
+        }
         let below = depth + 1;
         let mut refs: Vec<template::Ref> = Vec::new();
         match s.kind.as_str() {
@@ -689,13 +721,6 @@ impl Check<'_> {
                         "{at}: the item name {n:?} must be letters, digits and underscores, and not one the engine uses"
                     ));
                 }
-                if let Some(v) = s.on_error.as_deref()
-                    && v != STOP
-                    && v != CONTINUE
-                {
-                    self.bad
-                        .push(format!("{at}: on_error is {STOP} or {CONTINUE}, not {v:?}"));
-                }
                 let item = s.item_name().to_owned();
                 let end = self.body(&at, &s.steps, label, vis, &[item.as_str(), "index"], below);
                 self.collected(&at, s, &end);
@@ -714,15 +739,6 @@ impl Check<'_> {
                 }
             }
             TRY => {
-                if s.retries.is_some_and(|r| r > MAX_RETRIES) {
-                    self.bad
-                        .push(format!("{at}: retries is 0 to {MAX_RETRIES}"));
-                }
-                if s.backoff_ms.is_some_and(|b| b > MAX_BACKOFF_MS) {
-                    self.bad.push(format!(
-                        "{at}: the wait between attempts is at most {MAX_BACKOFF_MS} milliseconds"
-                    ));
-                }
                 self.body(&at, &s.steps, label, vis, &[], below);
                 if !s.catch.is_empty() {
                     self.block(
@@ -738,13 +754,6 @@ impl Check<'_> {
                     self.bad.push(format!(
                         "{at}: a parallel step needs 1 to {MAX_BRANCHES} branches"
                     ));
-                }
-                if let Some(v) = s.on_error.as_deref()
-                    && v != STOP
-                    && v != CONTINUE
-                {
-                    self.bad
-                        .push(format!("{at}: on_error is {STOP} or {CONTINUE}, not {v:?}"));
                 }
                 let mut named = BTreeSet::new();
                 for (n, b) in s.branches.iter().enumerate() {

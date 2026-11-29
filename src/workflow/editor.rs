@@ -11,7 +11,7 @@ use super::cond::{self, Op};
 use super::definition::{
     Branch, CODE, CONTINUE, Case, DECIDE, Definition, FLOW, FOR_EACH, Field, FieldKind, GENERATE,
     IF, Input, PARALLEL, SET, STEP_TOOLS, SWITCH, Step, TOOL, TRY, Trigger, WAIT, WHILE, each_step,
-    plain, validate,
+    plain, retried_alone, validate,
 };
 use super::{Published, Saved};
 use crate::schedules::form::TimingForm;
@@ -54,29 +54,51 @@ const fn spec(
     }
 }
 
-/// A tool step's boxes come from the tool's own arguments: see [`params_of`].
-static TOOL_BOXES: [Spec; 0] = [];
-static GENERATE_BOXES: [Spec; 1] = [spec(
-    "instruction",
-    "Instruction",
-    "What to write, with {{name}} for values",
-    3,
-    Refs::Braces,
-)];
-static DECIDE_BOXES: [Spec; 3] = [
+const RETRIES: Spec = spec("retries", "Try again this many times", "0", 1, Refs::None);
+const BACKOFF: Spec = spec(
+    "backoff_ms",
+    "Wait between tries (milliseconds)",
+    "0",
+    1,
+    Refs::None,
+);
+/// Every kind has it, last.
+const NOTES: Spec = spec(
+    "notes",
+    "Notes",
+    "Why this step is here, for whoever reads the workflow",
+    2,
+    Refs::None,
+);
+
+/// A tool step's other boxes come from the tool's own arguments: see [`params_of`].
+static TOOL_BOXES: [Spec; 3] = [RETRIES, BACKOFF, NOTES];
+static GENERATE_BOXES: [Spec; 4] = [
+    spec(
+        "instruction",
+        "Instruction",
+        "What to write, with {{name}} for values",
+        3,
+        Refs::Braces,
+    ),
+    RETRIES,
+    BACKOFF,
+    NOTES,
+];
+static DECIDE_BOXES: [Spec; 6] = [
     spec("question", "Question", "A fixed question", 1, Refs::None),
     spec("options", "Options, one per line", "yes\nno", 3, Refs::None),
     spec("input", "What to judge", "{{name}}", 1, Refs::Braces),
+    RETRIES,
+    BACKOFF,
+    NOTES,
 ];
-static IF_BOXES: [Spec; 1] = [spec(
-    "cond",
-    "Condition",
-    "files.exit_code == 0",
-    1,
-    Refs::Bare,
-)];
-static SWITCH_BOXES: [Spec; 1] = [spec("on", "Switch on", "inputs.kind", 1, Refs::Bare)];
-static FOR_EACH_BOXES: [Spec; 3] = [
+static IF_BOXES: [Spec; 2] = [
+    spec("cond", "Condition", "files.exit_code == 0", 1, Refs::Bare),
+    NOTES,
+];
+static SWITCH_BOXES: [Spec; 2] = [spec("on", "Switch on", "inputs.kind", 1, Refs::Bare), NOTES];
+static FOR_EACH_BOXES: [Spec; 4] = [
     spec(
         "over",
         "Go over",
@@ -92,8 +114,9 @@ static FOR_EACH_BOXES: [Spec; 3] = [
         1,
         Refs::Bare,
     ),
+    NOTES,
 ];
-static WHILE_BOXES: [Spec; 3] = [
+static WHILE_BOXES: [Spec; 4] = [
     spec(
         "cond",
         "Repeat while",
@@ -109,27 +132,23 @@ static WHILE_BOXES: [Spec; 3] = [
         1,
         Refs::Bare,
     ),
+    NOTES,
 ];
-static SET_BOXES: [Spec; 1] = [spec(
-    "values",
-    "Values, one per line: name = expression",
-    "total = inputs.a + inputs.b",
-    3,
-    Refs::Bare,
-)];
-
-static TRY_BOXES: [Spec; 2] = [
-    spec("retries", "Try again this many times", "0", 1, Refs::None),
+static SET_BOXES: [Spec; 2] = [
     spec(
-        "backoff_ms",
-        "Wait between tries (milliseconds)",
-        "0",
-        1,
-        Refs::None,
+        "values",
+        "Values, one per line: name = expression",
+        "total = inputs.a + inputs.b",
+        3,
+        Refs::Bare,
     ),
+    NOTES,
 ];
 
-static FLOW_BOXES: [Spec; 2] = [
+static TRY_BOXES: [Spec; 3] = [RETRIES, BACKOFF, NOTES];
+static PARALLEL_BOXES: [Spec; 1] = [NOTES];
+
+static FLOW_BOXES: [Spec; 3] = [
     spec(
         "workflow",
         "Workflow to run (its name)",
@@ -144,17 +163,23 @@ static FLOW_BOXES: [Spec; 2] = [
         3,
         Refs::Braces,
     ),
+    NOTES,
 ];
 
-static CODE_BOXES: [Spec; 1] = [spec(
-    "script",
-    "Script (its last value is the result)",
-    "let total = 0;\nfor n in files.stdout.split(\"\\n\") { total += n.len(); }\ntotal",
-    8,
-    Refs::Bare,
-)];
+static CODE_BOXES: [Spec; 4] = [
+    spec(
+        "script",
+        "Script (its last value is the result)",
+        "let total = 0;\nfor n in files.stdout.split(\"\\n\") { total += n.len(); }\ntotal",
+        8,
+        Refs::Bare,
+    ),
+    RETRIES,
+    BACKOFF,
+    NOTES,
+];
 
-static WAIT_BOXES: [Spec; 2] = [
+static WAIT_BOXES: [Spec; 3] = [
     spec(
         "seconds",
         "Wait this many seconds (a long wait is saved, and the run goes on when it is over)",
@@ -169,6 +194,7 @@ static WAIT_BOXES: [Spec; 2] = [
         2,
         Refs::Braces,
     ),
+    NOTES,
 ];
 
 /// The text boxes each kind of step has, in order.
@@ -186,6 +212,7 @@ pub fn specs(kind: &str) -> &'static [Spec] {
         FLOW => &FLOW_BOXES,
         CODE => &CODE_BOXES,
         WAIT => &WAIT_BOXES,
+        PARALLEL => &PARALLEL_BOXES,
         _ => &[],
     }
 }
@@ -829,11 +856,25 @@ impl Node {
             }
             _ => {}
         }
+        n.set_field("notes", text(&s.notes));
+        if retried_alone(&s.kind) {
+            n.set_field(
+                "retries",
+                s.retries.map(|r| r.to_string()).unwrap_or_default(),
+            );
+            n.set_field(
+                "backoff_ms",
+                s.backoff_ms.map(|r| r.to_string()).unwrap_or_default(),
+            );
+            n.go_on = s.on_error.as_deref() == Some(CONTINUE);
+        }
         n
     }
 
     /// The step this is, with what is wrong with its text boxes added to `bad`.
     pub fn to_step(&self, at: &str, bad: &mut Vec<String>) -> Step {
+        // How a problem names the step, so it can be shown on it.
+        let here = format!("{at} ({:?})", self.id.text.trim());
         let get = |key: &str| self.field_at(key).and_then(opt);
         let steps = |b: &Block, bad: &mut Vec<String>, label: &str| {
             b.steps
@@ -849,12 +890,19 @@ impl Node {
             found: self.found.clone(),
             ..Step::default()
         };
+        let whole = |key: &str, what: &str, bad: &mut Vec<String>| {
+            let text = get(key)?;
+            text.trim()
+                .parse::<u32>()
+                .map_err(|_| bad.push(format!("step {here}: {what} is a whole number")))
+                .ok()
+        };
         match self.kind.as_str() {
             TOOL => {
                 s.tool = Some(self.tool.clone()).filter(|t| !t.is_empty());
                 let mut args = serde_json::Map::new();
                 for (key, param) in &self.params {
-                    match param.value(key, at) {
+                    match param.value(key, &here) {
                         Ok(Some(v)) => {
                             args.insert(key.clone(), v);
                         }
@@ -913,19 +961,14 @@ impl Node {
                 if let Some(m) = get("max") {
                     match m.trim().parse::<u32>() {
                         Ok(n) => s.max = Some(n),
-                        Err(_) => bad.push(format!("step {at}: the most rounds is a whole number")),
+                        Err(_) => {
+                            bad.push(format!("step {here}: the most rounds is a whole number"))
+                        }
                     }
                 }
                 s.steps = steps(&self.blocks[0], bad, at);
             }
             TRY => {
-                let whole = |key: &str, what: &str, bad: &mut Vec<String>| {
-                    let text = get(key)?;
-                    text.trim()
-                        .parse::<u32>()
-                        .map_err(|_| bad.push(format!("step {at}: {what} is a whole number")))
-                        .ok()
-                };
                 s.retries = whole("retries", "how many times to try again", bad);
                 s.backoff_ms = whole("backoff_ms", "the wait between tries", bad);
                 s.steps = steps(&self.blocks[0], bad, at);
@@ -946,7 +989,7 @@ impl Node {
                 if let Some(n) = get("seconds") {
                     match n.trim().parse::<u32>() {
                         Ok(n) => s.seconds = Some(n),
-                        Err(_) => bad.push(format!("step {at}: the seconds are a whole number")),
+                        Err(_) => bad.push(format!("step {here}: the seconds are a whole number")),
                     }
                 }
             }
@@ -955,8 +998,8 @@ impl Node {
                 if let Some(text) = get("inputs") {
                     match serde_json::from_str::<Value>(&text) {
                         Ok(Value::Object(m)) => s.inputs = Some(m).filter(|m| !m.is_empty()),
-                        Ok(_) => bad.push(format!("step {at}: what to give is a JSON object, like {{\"folder\": \"notes\"}}")),
-                        Err(e) => bad.push(format!("step {at}: what to give is not JSON: {e}")),
+                        Ok(_) => bad.push(format!("step {here}: what to give is a JSON object, like {{\"folder\": \"notes\"}}")),
+                        Err(e) => bad.push(format!("step {here}: what to give is not JSON: {e}")),
                     }
                 }
             }
@@ -968,13 +1011,19 @@ impl Node {
                             values.insert(name.trim().to_owned(), src.trim().to_owned());
                         }
                         None => bad.push(format!(
-                            "step {at}: write each value as name = expression, not {line:?}"
+                            "step {here}: write each value as name = expression, not {line:?}"
                         )),
                     }
                 }
                 s.values = Some(values).filter(|v| !v.is_empty());
             }
             _ => {}
+        }
+        s.notes = get("notes");
+        if retried_alone(&self.kind) {
+            s.retries = whole("retries", "how many times to try again", bad);
+            s.backoff_ms = whole("backoff_ms", "the wait between tries", bad);
+            s.on_error = self.go_on.then(|| CONTINUE.to_owned());
         }
         s
     }
@@ -2359,11 +2408,12 @@ mod tests {
             },
             "steps": [
                 {"id": "ls", "kind": "tool", "tool": "shell", "bind": "files",
-                 "args": {"command": "ls {{inputs.folder}}"}},
+                 "args": {"command": "ls {{inputs.folder}}"},
+                 "retries": 1, "backoff_ms": 10, "on_error": "continue", "notes": "What is there"},
                 {"id": "ask", "kind": "decide", "question": "Any?", "options": ["yes", "no"],
                  "input": "{{files.stdout}}", "bind": "any"},
                 {"id": "say", "kind": "generate", "instruction": "Say {{any}}"},
-                {"id": "if", "kind": "if", "cond": "files.exit_code == 0", "bind": "r",
+                {"id": "if", "kind": "if", "cond": "files.exit_code == 0", "bind": "r", "notes": "Only when ls worked",
                  "then": [{"id": "each", "kind": "for_each", "over": "files.stdout.split(\"\\n\")", "as": "name",
                            "on_error": "continue",
                            "steps": [{"id": "show", "kind": "tool", "tool": "shell", "args": {"command": "echo {{name}}"}}]}],
@@ -2509,11 +2559,11 @@ mod tests {
         let p = e.problems.join("\n");
         for expected in [
             "The workflow needs a name.",
-            "step 1: timeout_secs is a whole number",
-            "step 6: the most rounds is a whole number",
-            "step 5.1: write each value as name = expression",
+            "step 1 (\"ls\"): timeout_secs is a whole number",
+            "step 6 (\"wait\"): the most rounds is a whole number",
+            "step 5.1 (\"a\"): write each value as name = expression",
             "the default is not a number",
-            "step 8: what to give is a JSON object",
+            "step 8 (\"sub\"): what to give is a JSON object",
         ] {
             assert!(p.contains(expected), "missing {expected:?} in:\n{p}");
         }

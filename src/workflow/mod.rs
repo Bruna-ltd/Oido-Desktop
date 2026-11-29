@@ -179,6 +179,27 @@ pub struct RunRecord {
     pub pause: Option<Pause>,
 }
 
+impl RunRecord {
+    /// The record with the secrets in what it shows (its inputs, output, error and each step's
+    /// line, output and error) replaced by placeholders, as it is to be kept. A waiting run's
+    /// snapshot is not this: it needs the real values to go on.
+    pub fn redacted(&self) -> RunRecord {
+        use crate::guard::secrets::redact;
+        let mut r = self.clone();
+        for text in [&mut r.inputs, &mut r.output, &mut r.error] {
+            *text = redact(text);
+        }
+        for step in &mut r.steps {
+            step.what = redact(&step.what);
+            step.output = redact(&step.output);
+            if let Some(e) = &mut step.error {
+                *e = redact(e);
+            }
+        }
+        r
+    }
+}
+
 #[cfg(test)]
 mod sort_tests {
     use super::*;

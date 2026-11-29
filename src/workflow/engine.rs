@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use super::definition::{
     CODE, CONTINUE, DECIDE, DEFAULT_ROUNDS, Definition, FLOW, FOR_EACH, Field, FieldKind, GENERATE,
     IF, INLINE_WAIT, MAX_FLOW_DEPTH, MAX_ROUNDS, PARALLEL, SET, SWITCH, Step, TOOL, TRY, WAIT,
-    WHILE, bound_in, branch, case_branch, child, describe, reads,
+    WHILE, bound_in, branch, case_branch, child, describe, reads, retried_alone,
 };
 use super::expr::Evaluator;
 use super::pause::{Decision, Frame, Snapshot, intern, span, unix_now};
@@ -652,8 +652,18 @@ impl Run<'_, '_> {
         } else if container || step.kind == SET {
             self.container(step, at, scope, slot)
         } else {
-            self.leaf(step, scope, from_input)
-                .map_err(|e| self.fail(step, e))
+            self.attempts(step, scope, from_input)
+        };
+        // A step that may fail on its own records why, and the run goes on without its result.
+        let (result, carried_on) = match result {
+            Err(Halt::Failed { step: id, error })
+                if id == step.id
+                    && retried_alone(&step.kind)
+                    && step.on_error.as_deref() == Some(CONTINUE) =>
+            {
+                (Ok(Value::Null), Some(error))
+            }
+            other => (other, None),
         };
         let made = self.touched.take().or(from_input);
         self.touched = outer.0.or(made);
@@ -668,8 +678,11 @@ impl Run<'_, '_> {
         log.running = false;
         let result = match result {
             Ok(value) => {
-                let text = template::as_text(&value);
-                if !container {
+                if let Some(error) = carried_on {
+                    log.output = "failed, and the run went on without its result".to_owned();
+                    log.error = Some(error);
+                } else if !container {
+                    let text = template::as_text(&value);
                     log.output = clip(&text, keep).0;
                     self.out.output = text;
                 }
@@ -1322,6 +1335,32 @@ impl Run<'_, '_> {
                 Ok(Value::Object(made))
             }
             other => Err(wrong(self, format!("{other} is not a step kind."))),
+        }
+    }
+
+    /// A step that makes one value, run again after a failure as many times as its `retries`
+    /// says, `backoff_ms` apart. A stop is never tried again.
+    fn attempts(
+        &mut self,
+        step: &Step,
+        scope: &Scope,
+        from_input: Option<&'static str>,
+    ) -> Result<Value, Halt> {
+        let retries = step.retries.unwrap_or(0);
+        let pause = Duration::from_millis(u64::from(step.backoff_ms.unwrap_or(0)));
+        let mut attempt = 1;
+        loop {
+            match self.leaf(step, scope, from_input) {
+                Ok(v) => return Ok(v),
+                Err(_) if attempt <= retries && !self.stopped() => {
+                    attempt += 1;
+                    self.pause(pause);
+                }
+                Err(e) if attempt > 1 => {
+                    return Err(self.fail(step, format!("{e} (tried {attempt} times)")));
+                }
+                Err(e) => return Err(self.fail(step, e)),
+            }
         }
     }
 
@@ -2292,6 +2331,56 @@ mod tests {
         assert_eq!(calls, 3);
         assert!(
             matches!(&out.ending, Ending::Failed { step, error } if step == "a" && error == "busy")
+        );
+    }
+
+    #[test]
+    fn a_step_can_try_again_or_carry_on_without_a_try_around_it() {
+        let d = def(json!({"steps": [
+            {"id": "a", "kind": "tool", "tool": "shell", "args": {"command": "go"},
+             "retries": 2, "bind": "got"},
+            sh("after", "saw {{got.stdout}}")
+        ]}));
+        let (out, calls) = flaky(&d, 2);
+        assert_eq!(out.ending, Ending::Succeeded);
+        assert_eq!(calls, 4, "two failures, the success, then the step after");
+        assert_eq!(
+            out.steps.len(),
+            2,
+            "one line for the step however often it ran"
+        );
+        assert!(out.output.contains("saw go"), "{}", out.output);
+        let (out, _) = flaky(&d, 3);
+        assert!(
+            matches!(&out.ending, Ending::Failed { step, error } if step == "a" && error == "busy (tried 3 times)"),
+            "{:?}",
+            out.ending
+        );
+
+        let d = def(json!({"steps": [
+            {"id": "a", "kind": "tool", "tool": "shell", "args": {"command": "go"},
+             "on_error": "continue", "bind": "got"},
+            {"id": "after", "kind": "set", "bind": "seen", "values": {"none": "got == ()"}}
+        ]}));
+        let (out, calls) = flaky(&d, 1);
+        assert_eq!(out.ending, Ending::Succeeded);
+        assert_eq!(calls, 1, "carrying on is not trying again");
+        assert_eq!(out.steps[0].error.as_deref(), Some("busy"));
+        assert!(
+            out.output.contains("true"),
+            "the result is nothing: {}",
+            out.output
+        );
+
+        // A loop's own failure is not a round's, so its on_error does not hide it.
+        let d = def(json!({"steps": [
+            {"id": "l", "kind": "for_each", "over": "42", "on_error": "continue", "steps": [sh("a", "x")]}
+        ]}));
+        let (out, _) = flaky(&d, 0);
+        assert!(
+            matches!(&out.ending, Ending::Failed { step, .. } if step == "l"),
+            "{:?}",
+            out.ending
         );
     }
 

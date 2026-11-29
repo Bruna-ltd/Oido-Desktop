@@ -417,6 +417,18 @@ impl Masker<'_> {
     }
 }
 
+/// `text` with every secret in it replaced by a placeholder, for text that is kept on disk, such as
+/// a workflow run's log.
+pub fn redact(text: &str) -> String {
+    let mut hidden = Hidden::default();
+    hidden.learn(text);
+    if hidden.is_empty() {
+        text.to_owned()
+    } else {
+        hidden.hide(text)
+    }
+}
+
 /// Whether `text` holds a placeholder.
 pub fn has_placeholder(text: &str) -> bool {
     PLACEHOLDER.is_match(text)
