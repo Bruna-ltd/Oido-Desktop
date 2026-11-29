@@ -164,6 +164,37 @@ impl App {
         ));
     }
 
+    /// Opens the editor on a workflow copied as text (see [`crate::workflow::export`]), as a new
+    /// one that is kept once it is changed. A name already in use gets a number; text that is not
+    /// a workflow says why on the Workflows page.
+    pub fn paste_workflow(&mut self, text: &str) {
+        let (name, goal, definition) = match crate::workflow::import(text) {
+            Ok(got) => got,
+            Err(why) => {
+                self.wf_notice = Some(why);
+                return;
+            }
+        };
+        let taken = self.workflows.iter().map(|w| w.name.as_str());
+        let name = match name.as_str() {
+            "" => crate::workflow::editor::new_workflow_name(taken),
+            given => crate::workflow::editor::free_name(given, taken),
+        };
+        let mut ed = Editor::from_saved(&crate::workflow::Saved {
+            id: String::new(),
+            name,
+            goal,
+            definition,
+            created_at: now(),
+            published: None,
+        });
+        ed.workflow = None;
+        self.wf_notice = None;
+        self.wf_menu = None;
+        self.reset_test();
+        self.wf_editor = Some(ed);
+    }
+
     /// The editor on saved workflow `w`, with the agents that list it, and the one last run
     /// with picked to run it if it is one of them.
     pub(crate) fn editor_for(&self, w: &crate::workflow::Saved) -> Editor {
@@ -884,6 +915,33 @@ impl App {
     /// Has a model look at the result the step at `at` made when it was tried, and keep the fields
     /// it finds on the step, so boxes after it can offer them by name. The model is the one
     /// chosen for it, or else the workflow's agent's.
+    /// What `text` in a box gives with the inputs and results of the steps last tried one at a
+    /// time: the value of an expression, or the text with its `{{…}}` filled in. `None` when nothing
+    /// has been tried, or the box takes plain text.
+    pub(crate) fn preview(&self, text: &str, refs: Refs) -> Option<Result<String, String>> {
+        let memos = self.wf_test.memos.as_ref()?;
+        if text.trim().is_empty()
+            || refs == Refs::None
+            || (refs == Refs::Braces && !text.contains("{{"))
+        {
+            return None;
+        }
+        let mut scope = crate::workflow::template::Scope::new();
+        scope.insert("inputs".to_owned(), Arc::new(memos.inputs.clone()));
+        for (_, memo) in &memos.steps {
+            if let Some((name, value)) = &memo.bound {
+                scope.insert(name.clone(), Arc::new(value.clone()));
+            }
+        }
+        let eval = crate::workflow::expr::Evaluator::new(&Arc::new(AtomicBool::new(false)));
+        Some(match refs {
+            Refs::Bare => eval
+                .eval(&scope, text)
+                .map(|v| crate::workflow::template::as_text(&v)),
+            _ => crate::workflow::template::render(&scope, text, &eval),
+        })
+    }
+
     /// What the step at `at` made in the last run of it: a top-level step's bound result, kept as
     /// it is; for a step inside another, what its last round wrote in the log, read as JSON if it
     /// is.
@@ -1272,6 +1330,39 @@ mod tests {
             .filter(|t| crate::typesafe::is_tool(t))
             .count();
         assert_eq!(offered, 4, "yes/no, choose, score and locate");
+    }
+
+    #[test]
+    fn a_copied_workflow_pastes_as_a_new_one_with_a_free_name() {
+        let mut app = crate::testing::samples();
+        let w = crate::workflow::Saved {
+            id: "w1".into(),
+            name: "Daily".into(),
+            goal: "g".into(),
+            definition: serde_json::from_value(serde_json::json!({"steps": [
+                {"id": "a", "kind": "tool", "tool": "shell", "args": {"command": "ls"}, "notes": "look"}
+            ]}))
+            .unwrap_or_default(),
+            created_at: 0,
+            published: None,
+        };
+        app.workflows.push(w.clone());
+        app.paste_workflow(&crate::workflow::export(&w.name, &w.goal, &w.definition));
+        let Some(ed) = app.wf_editor.as_ref() else {
+            panic!("the editor opens");
+        };
+        assert_eq!(ed.workflow, None, "a new workflow, not the one copied");
+        assert_eq!(ed.name.text, format!("{} 2", w.name), "the name is in use");
+        assert_eq!(ed.definition(), Ok(w.definition.clone()));
+
+        app.wf_editor = None;
+        app.paste_workflow("not a workflow");
+        assert!(app.wf_editor.is_none());
+        assert!(
+            app.wf_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("not JSON"))
+        );
     }
 
     #[test]
@@ -1790,10 +1881,28 @@ mod tests {
         app.run_step(&top(2));
         assert!(out(&app).steps[0].output.contains("new-stamp"));
 
+        // A box shows what it gives with what was made.
+        let gives = app
+            .preview("echo {{two.stdout}}", Refs::Braces)
+            .unwrap()
+            .unwrap();
+        assert!(gives.contains("new-stamp"), "{gives}");
+        let gives = app
+            .preview("two.exit_code + 1", Refs::Bare)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gives, "1");
+        assert!(app.preview("nope.x", Refs::Bare).unwrap().is_err());
+        assert!(app.preview("plain words", Refs::Braces).is_none());
+
         // Forgetting what was made starts from the top again; one that is not fit to run is said.
         assert!(app.wf_test.memos.as_ref().is_some_and(|m| m.len() == 3));
         app.forget_step_results();
         assert!(app.wf_test.memos.is_none());
+        assert!(
+            app.preview("two.exit_code", Refs::Bare).is_none(),
+            "nothing tried, nothing shown"
+        );
         set(
             &mut app,
             &Target::Param(top(1), "timeout_secs".into(), ArgKind::Whole),

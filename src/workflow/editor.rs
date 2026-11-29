@@ -1067,16 +1067,20 @@ fn cut_after(node: &mut Node, place: &[(usize, usize)], index: usize) {
 /// What a new workflow is called until it is renamed: "My workflow", then "My workflow 2", "My
 /// workflow 3" and so on, the first that is not already a name (capitals aside).
 pub fn new_workflow_name<'a>(taken: impl IntoIterator<Item = &'a str>) -> String {
-    const BASE: &str = "My workflow";
+    free_name("My workflow", taken)
+}
+
+/// `base`, or `base 2`, `base 3` and so on: the first that is not in `taken` (capitals aside).
+pub fn free_name<'a>(base: &str, taken: impl IntoIterator<Item = &'a str>) -> String {
     let taken: Vec<String> = taken.into_iter().map(|n| n.trim().to_lowercase()).collect();
     let free = |name: &str| !taken.contains(&name.to_lowercase());
-    if free(BASE) {
-        return BASE.to_owned();
+    if free(base) {
+        return base.to_owned();
     }
     (2..)
-        .map(|n| format!("{BASE} {n}"))
+        .map(|n| format!("{base} {n}"))
         .find(|name| free(name))
-        .unwrap_or_else(|| BASE.to_owned())
+        .unwrap_or_else(|| base.to_owned())
 }
 
 pub const INPUT_KINDS: [&str; 3] = ["string", "number", "boolean"];

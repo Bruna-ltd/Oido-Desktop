@@ -179,6 +179,84 @@ pub struct RunRecord {
     pub pause: Option<Pause>,
 }
 
+/// What marks text as a copied workflow, and which shape of it.
+const EXPORT_MARK: &str = "oido_workflow";
+
+/// A workflow as text to copy elsewhere: its name, goal and steps, as JSON.
+pub fn export(name: &str, goal: &str, definition: &Definition) -> String {
+    let all = serde_json::json!({
+        EXPORT_MARK: 1,
+        "name": name,
+        "goal": goal,
+        "definition": definition,
+    });
+    serde_json::to_string_pretty(&all).unwrap_or_default()
+}
+
+/// A workflow from text made by [`export`] (or a bare definition): its name, goal and steps, if
+/// they are a workflow that passes the check. It is someone else's text, so it starts by hand: a
+/// schedule it came with is dropped.
+pub fn import(text: &str) -> Result<(String, String, Definition), String> {
+    let value: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|_| "What is copied is not a workflow: it is not JSON.".to_owned())?;
+    let (name, goal, def) = match value.get(EXPORT_MARK) {
+        Some(_) => (
+            value["name"].as_str().unwrap_or_default().to_owned(),
+            value["goal"].as_str().unwrap_or_default().to_owned(),
+            value["definition"].clone(),
+        ),
+        None => (String::new(), String::new(), value),
+    };
+    let mut def: Definition = serde_json::from_value(def)
+        .map_err(|e| format!("What is copied is not a workflow: {e}."))?;
+    def.trigger = definition::Trigger::Manual;
+    definition::validate(&def)
+        .map_err(|bad| format!("The copied workflow has problems: {}", bad.join("; ")))?;
+    Ok((name.trim().to_owned(), goal.trim().to_owned(), def))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod exchange_tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_workflow_comes_back_the_same_without_its_schedule() {
+        let mut def: Definition = serde_json::from_value(serde_json::json!({
+            "steps": [{"id": "a", "kind": "tool", "tool": "shell", "args": {"command": "ls"},
+                       "notes": "look", "retries": 1}],
+            "success": "listed"
+        }))
+        .unwrap_or_default();
+        let text = export("Look", "See what is there", &def);
+        assert_eq!(
+            import(&text),
+            Ok((
+                "Look".to_owned(),
+                "See what is there".to_owned(),
+                def.clone()
+            ))
+        );
+        def.trigger = definition::Trigger::Schedule {
+            timing: crate::schedule::timing::Timing::Once(0),
+            inputs: serde_json::Map::new(),
+        };
+        let (_, _, back) = import(&export("x", "", &def)).unwrap_or_default();
+        assert_eq!(back.trigger, definition::Trigger::Manual);
+        // A bare definition is a workflow too; anything else says why not.
+        assert!(
+            import(r#"{"steps": [{"id": "a", "kind": "set", "bind": "x", "values": {"k": "1"}}]}"#)
+                .is_ok()
+        );
+        assert!(import("hello").unwrap_err().contains("not JSON"));
+        assert!(
+            import(r#"{"steps": []}"#)
+                .unwrap_err()
+                .contains("at least one step")
+        );
+    }
+}
+
 impl RunRecord {
     /// The record with the secrets in what it shows (its inputs, output, error and each step's
     /// line, output and error) replaced by placeholders, as it is to be kept. A waiting run's

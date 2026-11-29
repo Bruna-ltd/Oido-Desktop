@@ -1125,6 +1125,9 @@ pub(super) fn card(
             k,
             move |s: &mut App| s.editor_text(&Target::Field(f_at.clone(), i)),
         ));
+        if edit.focused {
+            out = out.children(preview_line(s, &edit.text, spec.refs, k));
+        }
         if spec.key == "cond" {
             out = out.child(expression_toggle(at, n, k));
         }
@@ -1204,6 +1207,24 @@ pub(super) fn card(
 }
 
 /// The tool a step uses, chosen from the same searchable list an agent's tools are.
+/// What the box being typed in gives with the results of the last try, under it.
+fn preview_line(s: &App, src: &str, refs: Refs, k: &Kit) -> Option<El> {
+    let (words, color) = match s.preview(src, refs)? {
+        Ok(v) => (
+            format!("Gives: {}", crate::runs::clip(&v, 300).0),
+            k.c.text_muted,
+        ),
+        Err(why) => (format!("Cannot work it out yet: {why}"), k.c.warning.icon),
+    };
+    Some(
+        text(words)
+            .font(k.ty.caption())
+            .color(color)
+            .wrap()
+            .selectable(true),
+    )
+}
+
 /// The switch for carrying on when the step, or a round or branch of it, fails.
 fn go_on_toggle(at: &Loc, n: &Node, label: &'static str, k: &Kit) -> El {
     let go = at.clone();
@@ -1379,6 +1400,11 @@ fn tool_params(s: &App, at: &Loc, n: &Node, key: &str, k: &Kit, layer: &mut Vec<
                         s.editor_text(&Target::Param(at_for.clone(), name.clone(), kind))
                     },
                 ))
+                .children(
+                    given
+                        .filter(|g| g.edit.focused)
+                        .and_then(|g| preview_line(s, &g.edit.text, Refs::Braces, k)),
+                )
                 .children(help_line(&p.help, k))
         };
         out.push(item);

@@ -6,7 +6,9 @@ Oido's tree workflows, and a ranked list of things worth taking.
 Status: 2026-11-29. Items 1, 2, 3, 6, 8 (narrowed) and 9 of section 6 are built; see "Taken from
 n8n (N1)" in `docs/workflow-builder.md`. Item 7 was dropped there, with the reason. Item 5 (run to here / run this step) already existed
 before this document: the step panel has **Execute step** and **Run what comes before**
-(`engine::execute_through` with memos), so G4.1 and G4.3 are not gaps. Read
+(`engine::execute_through` with memos), so G4.1 and G4.3 are not gaps. Items 4, 12 and the
+export/import half of 13 are built too ("Taken from n8n (N2)"); path autocomplete (G3.2) already
+existed. Read
 `docs/workflow-builder.md` first: it is the authority on what Oido's engine does, and this document
 does not propose changing its ADRs. Where a recommendation would break ADR-2 (tree, not graph) or
 ADR-3 (Rhai), it says so and proposes the tree-shaped form instead.

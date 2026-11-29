@@ -667,3 +667,21 @@ From `docs/n8n-comparison.md`, the small and safe part:
 Not taken: a root `on_failure` list. A `try` around every step does the same and the editor already
 builds one; a second top-level list would touch every walk over the steps and the editor's places.
 
+## Taken from n8n (N2)
+
+- **What a box gives.** While a box that takes names has the cursor, a line under it shows what it
+  gives with the inputs and results of the last **Run what comes before** (`App::preview`): an
+  expression's value, or the text with its `{{…}}` filled in, or why it cannot be worked out yet.
+  Nothing shows before anything was tried. Names were already finished as they are typed.
+- **Tool search by words.** The picker's search (`picker::matching`, shared by every picker) also
+  finds an item when each word typed starts a word of its label, name, description or group, in
+  any order: "github issues" finds `mcp__github__search_issues`. These rank after the plain matches.
+- **Copy and paste a workflow.** **Copy** on a card puts it on the clipboard as JSON
+  (`workflow::export`: `oido_workflow`, `name`, `goal`, `definition`); **Paste workflow** on the
+  Workflows page opens it in the editor as a new workflow, kept once it is changed
+  (`workflow::import`). Pasted text is checked with `validate`, its trigger becomes manual (a
+  schedule never comes in with someone else's text), and a name in use gets a number.
+
+Not taken: a gallery of preset workflows. The Add examples button was taken out on purpose
+(ADR-12 work); presets would bring it back under another name.
+

@@ -28,6 +28,19 @@ fn new_button(k: &Kit) -> El {
         .key("wf-new")
 }
 
+/// Makes a workflow from one copied as text, with the editor's Copy.
+fn paste_button(k: &Kit) -> El {
+    Button::new("Paste workflow")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .help("Make a workflow from one copied with Copy on a card")
+        .on_press_tx(|_: &mut App, tx: &mut rune::Tx| {
+            tx.read_clipboard(|s: &mut App, content, _| s.paste_workflow(content.text()));
+        })
+        .build(k)
+        .key("wf-paste")
+}
+
 /// What the last press said, if anything.
 fn notice(s: &App, k: &Kit) -> Option<El> {
     s.wf_notice.as_ref().map(|why| {
@@ -54,7 +67,7 @@ fn empty(s: &App, k: &Kit) -> El {
                 .max_w(460.0)
                 .wrap(),
         )
-        .child(new_button(k))
+        .child(row().gap(8.0).child(new_button(k)).child(paste_button(k)))
         .children(notice(s, k))
 }
 
@@ -146,6 +159,7 @@ fn index(s: &App, k: &Kit) -> El {
                                 ),
                         )
                         .child(el().grow(1.0))
+                        .child(paste_button(k))
                         .child(
                             Button::new("New workflow")
                                 .variant(ButtonVariant::Submit)
@@ -254,7 +268,7 @@ fn item(s: &App, w: &Saved, k: &Kit) -> El {
     k.interactive(e)
 }
 
-/// Run (or Stop), Edit and Delete for one card. Delete asks a second time on the card it was
+/// Run (or Stop), Edit, Copy and Delete for one card. Delete asks a second time on the card it was
 /// pressed on.
 fn actions(s: &App, w: &Saved, k: &Kit) -> El {
     let running = s.wf_jobs.contains_key(&w.id);
@@ -294,6 +308,12 @@ fn actions(s: &App, w: &Saved, k: &Kit) -> El {
         small("Edit", ButtonVariant::Ghost, "wf-edit")
             .disabled(running)
             .on_press(move |s: &mut App| s.open_in_builder(&edit_id)),
+    );
+    let text = crate::workflow::export(&w.name, &w.goal, &w.definition);
+    out = out.child(
+        small("Copy", ButtonVariant::Ghost, "wf-copy")
+            .help("Copy it as text, to paste with Paste workflow, here or elsewhere")
+            .on_press_tx(move |_: &mut App, tx: &mut rune::Tx| tx.copy(text.clone())),
     );
     if asking {
         out.child(

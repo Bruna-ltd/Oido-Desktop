@@ -344,7 +344,8 @@ impl Item {
 }
 
 /// The items that match `query`, best first within each group, groups in their order: a label or
-/// name that starts with it, then one that contains it, then a description that does. All, in
+/// name that starts with it, then one that contains it, then a description that does, then one
+/// whose label, name, description and group have a word starting with each word of it. All, in
 /// order, when the query is empty. Plain text, not scattered letters: with a long list those match
 /// nearly everything.
 pub fn matching<'a>(items: &'a [Item], query: &str) -> Vec<&'a Item> {
@@ -353,6 +354,14 @@ pub fn matching<'a>(items: &'a [Item], query: &str) -> Vec<&'a Item> {
         return items.iter().collect();
     }
     let group_at = |group: &str| items.iter().position(|it| it.group == group);
+    // Each word of the query starts a word of the label, name, description or group.
+    let every_word = |s: &Item| {
+        let all = format!("{} {} {} {}", s.label, s.name, s.description, s.group).to_lowercase();
+        let words: Vec<&str> = all.split(|c: char| !c.is_alphanumeric()).collect();
+        query
+            .split_whitespace()
+            .all(|q| words.iter().any(|w| w.starts_with(q)))
+    };
     let mut hits: Vec<(Option<usize>, u8, usize)> = items
         .iter()
         .enumerate()
@@ -364,6 +373,8 @@ pub fn matching<'a>(items: &'a [Item], query: &str) -> Vec<&'a Item> {
                 1
             } else if s.description.to_lowercase().contains(&query) {
                 2
+            } else if every_word(s) {
+                3
             } else {
                 return None;
             };
@@ -423,6 +434,12 @@ mod multi_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(names("send e"), ["Send email"], "the label is searched");
+        assert_eq!(
+            names("resend list"),
+            ["List emails"],
+            "the words may be anywhere, the group too"
+        );
+        assert_eq!(names("email send"), ["Send email"], "in any order");
         assert_eq!(
             names("e"),
             ["Read files", "Run commands", "Send email", "List emails"],
