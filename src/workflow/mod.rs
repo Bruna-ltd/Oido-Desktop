@@ -102,6 +102,85 @@ impl Saved {
     }
 }
 
+/// What the draft changes from the published copy, a line each: inputs, steps added, taken out or
+/// changed (by id; a container counts as changed only for its own fields, not for what is inside
+/// it), steps moved, and what counts as done and what starts it.
+pub fn changes(live: &Definition, draft: &Definition) -> Vec<String> {
+    use definition::{Step, each_step, plain};
+    let mut out = Vec::new();
+    for (name, input) in &draft.inputs {
+        match live.inputs.get(name) {
+            None => out.push(format!("Input {name} added")),
+            Some(was) if was != input => out.push(format!("Input {name} changed")),
+            Some(_) => {}
+        }
+    }
+    for name in live
+        .inputs
+        .keys()
+        .filter(|n| !draft.inputs.contains_key(*n))
+    {
+        out.push(format!("Input {name} taken out"));
+    }
+    // A step's own fields, without the steps inside it.
+    let own = |s: &Step| Step {
+        then: Vec::new(),
+        otherwise: Vec::new(),
+        cases: s
+            .cases
+            .iter()
+            .map(|c| definition::Case {
+                when: c.when.clone(),
+                steps: Vec::new(),
+            })
+            .collect(),
+        default: Vec::new(),
+        steps: Vec::new(),
+        catch: Vec::new(),
+        branches: s
+            .branches
+            .iter()
+            .map(|b| definition::Branch {
+                name: b.name.clone(),
+                steps: Vec::new(),
+            })
+            .collect(),
+        ..s.clone()
+    };
+    let steps = |d: &Definition| {
+        let mut all: Vec<Step> = Vec::new();
+        each_step(&d.steps, &mut |s| all.push(own(s)));
+        all
+    };
+    let (was, now) = (steps(live), steps(draft));
+    for s in &now {
+        match was.iter().find(|w| w.id == s.id) {
+            None => out.push(format!("Added: {}", plain(s))),
+            Some(w) if w != s => out.push(format!("Changed: {}", plain(s))),
+            Some(_) => {}
+        }
+    }
+    for w in was.iter().filter(|w| !now.iter().any(|s| s.id == w.id)) {
+        out.push(format!("Taken out: {}", plain(w)));
+    }
+    let order = |a: &[Step], b: &[Step]| -> Vec<String> {
+        a.iter()
+            .filter(|s| b.iter().any(|o| o.id == s.id))
+            .map(|s| s.id.clone())
+            .collect()
+    };
+    if order(&was, &now) != order(&now, &was) {
+        out.push("Some steps were moved".to_owned());
+    }
+    if live.success != draft.success {
+        out.push("What counts as done changed".to_owned());
+    }
+    if live.trigger != draft.trigger {
+        out.push("What starts it changed".to_owned());
+    }
+    out
+}
+
 /// A workflow just learned from a chat and not saved yet. Nothing runs from a draft.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Draft {
@@ -219,6 +298,44 @@ pub fn import(text: &str) -> Result<(String, String, Definition), String> {
 #[allow(clippy::unwrap_used)]
 mod exchange_tests {
     use super::*;
+
+    #[test]
+    fn the_changes_from_the_published_copy_are_said_a_line_each() {
+        let d = |v: serde_json::Value| -> Definition { serde_json::from_value(v).unwrap() };
+        let live = d(serde_json::json!({
+            "inputs": {"folder": {"type": "string"}},
+            "steps": [
+                {"id": "ls", "kind": "tool", "tool": "shell", "args": {"command": "ls"}},
+                {"id": "if", "kind": "if", "cond": "true", "then": [
+                    {"id": "say", "kind": "generate", "instruction": "hi"}]},
+                {"id": "old", "kind": "set", "bind": "x", "values": {"k": "1"}}
+            ],
+            "success": "listed"
+        }));
+        assert!(changes(&live, &live).is_empty());
+        let draft = d(serde_json::json!({
+            "inputs": {"folder": {"type": "string"}, "n": {"type": "number"}},
+            "steps": [
+                {"id": "if", "kind": "if", "cond": "true", "then": [
+                    {"id": "say", "kind": "generate", "instruction": "hello"}]},
+                {"id": "ls", "kind": "tool", "tool": "shell", "args": {"command": "ls"}},
+                {"id": "new", "kind": "wait", "seconds": 5}
+            ],
+            "success": "listed"
+        }));
+        let got = changes(&live, &draft);
+        assert_eq!(
+            got,
+            [
+                "Input n added",
+                "Changed: Ask the AI: hello",
+                "Added: Wait 5 seconds",
+                "Taken out: Remember k",
+                "Some steps were moved",
+            ],
+            "the if itself did not change, only what is inside it"
+        );
+    }
 
     #[test]
     fn a_copied_workflow_comes_back_the_same_without_its_schedule() {

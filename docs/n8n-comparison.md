@@ -8,7 +8,8 @@ n8n (N1)" in `docs/workflow-builder.md`. Item 7 was dropped there, with the reas
 before this document: the step panel has **Execute step** and **Run what comes before**
 (`engine::execute_through` with memos), so G4.1 and G4.3 are not gaps. Items 4, 12 and the
 export/import half of 13 are built too ("Taken from n8n (N2)"); path autocomplete (G3.2) already
-existed. Read
+existed. Items 10 (functions, not `set` presets) and 15 are built ("Taken from n8n (N3)"); 11 and
+14 were dropped there, with the reasons. Read
 `docs/workflow-builder.md` first: it is the authority on what Oido's engine does, and this document
 does not propose changing its ADRs. Where a recommendation would break ADR-2 (tree, not graph) or
 ADR-3 (Rhai), it says so and proposes the tree-shaped form instead.

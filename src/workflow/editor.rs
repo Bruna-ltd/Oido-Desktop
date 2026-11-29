@@ -99,13 +99,7 @@ static IF_BOXES: [Spec; 2] = [
 ];
 static SWITCH_BOXES: [Spec; 2] = [spec("on", "Switch on", "inputs.kind", 1, Refs::Bare), NOTES];
 static FOR_EACH_BOXES: [Spec; 4] = [
-    spec(
-        "over",
-        "Go over",
-        "files.stdout.split(\"\\n\")",
-        1,
-        Refs::Bare,
-    ),
+    spec("over", "Go over", "files.stdout.lines()", 1, Refs::Bare),
     spec("as", "Call each item", "item", 1, Refs::None),
     spec(
         "collect",
@@ -170,7 +164,7 @@ static CODE_BOXES: [Spec; 4] = [
     spec(
         "script",
         "Script (its last value is the result)",
-        "let total = 0;\nfor n in files.stdout.split(\"\\n\") { total += n.len(); }\ntotal",
+        "let total = 0;\nfor n in files.stdout.lines() { total += n.len(); }\ntotal",
         8,
         Refs::Bare,
     ),

@@ -685,3 +685,20 @@ builds one; a second top-level list would touch every walk over the steps and th
 Not taken: a gallery of preset workflows. The Add examples button was taken out on purpose
 (ADR-12 work); presets would bring it back under another name.
 
+## Taken from n8n (N3)
+
+- **What is not published yet.** In the editor's settings, a published workflow with changes lists
+  them before Publish (`workflow::changes`): inputs added, changed or taken out; steps added, changed
+  or taken out, by id (a container counts as changed only for its own fields); steps moved; and
+  what counts as done or starts it.
+- **Text from tools into values.** Expressions and scripts gain `parse_json(text)` (a JSON answer
+  into a value to reach into), `to_json(value)` and `text.lines()` (lines without the blank ones).
+  Everything else n8n has separate nodes for (filter, sort, limit, dedup, sum) is already a Rhai
+  array method.
+
+Not taken: pinning a step's result on the draft (G4.2). Steps tried one at a time already keep what
+they made and are not run again while unchanged (memos), which is the part of pinning that saves
+time; a pin kept across sessions would be one more thing that can be stale. And a plan before
+drafting (G6.2): plan mode in chat already plans the work, and `/save-workflow` turns what ran into
+a workflow.
+

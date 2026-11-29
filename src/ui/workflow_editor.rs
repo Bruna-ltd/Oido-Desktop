@@ -177,8 +177,39 @@ fn basics(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
             k,
             |s: &mut App| s.editor_text(&Target::Goal),
         ))
+        .children(unpublished(s, ed, k))
         .child(agent_row(s, ed, k, layer))
         .child(inputs(s, ed, k, layer))
+}
+
+/// What the saved draft changes from the published copy, when there is one and they differ: the
+/// question to answer before pressing Publish.
+fn unpublished(s: &App, ed: &Editor, k: &Kit) -> Option<El> {
+    let w = s
+        .workflows
+        .iter()
+        .find(|w| ed.workflow.as_ref() == Some(&w.id))?;
+    let lines = crate::workflow::changes(w.live()?, &w.definition);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(
+        col()
+            .key("wfe-changes")
+            .w_full()
+            .gap(4.0)
+            .child(
+                text("Not published yet")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            )
+            .children(lines.into_iter().map(|l| {
+                text(format!("· {l}"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted)
+                    .wrap()
+            })),
+    )
 }
 
 /// When it is done, what is wrong with it, and a test run.

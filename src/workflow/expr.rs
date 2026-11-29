@@ -66,6 +66,30 @@ fn base() -> Engine {
                 .map_err(|e| format!("{pattern:?} is not a pattern: {e}").into())
         },
     );
+    // Tool results are text: a JSON answer becomes a value to reach into, a value becomes JSON
+    // text to hand on, and lines of output become a list without the blank ones.
+    engine.register_fn(
+        "parse_json",
+        |text: rhai::ImmutableString| -> Result<Dynamic, Box<EvalAltResult>> {
+            let value: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("it is not JSON: {e}"))?;
+            rhai::serde::to_dynamic(value)
+        },
+    );
+    engine.register_fn(
+        "to_json",
+        |v: Dynamic| -> Result<String, Box<EvalAltResult>> {
+            let value: serde_json::Value = rhai::serde::from_dynamic(&v)?;
+            Ok(value.to_string())
+        },
+    );
+    engine.register_fn("lines", |text: rhai::ImmutableString| -> rhai::Array {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| Dynamic::from(l.to_owned()))
+            .collect()
+    });
     engine
 }
 
@@ -298,6 +322,31 @@ mod tests {
 
     fn ev() -> Evaluator {
         Evaluator::new(&Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn text_from_a_tool_turns_into_values_and_back() {
+        let e = ev();
+        let s = scope();
+        assert_eq!(
+            e.eval(&s, r#"parse_json("{\"a\": [1, 2]}").a[1]"#).unwrap(),
+            json!(2)
+        );
+        assert!(
+            e.eval(&s, r#"parse_json("nope")"#)
+                .unwrap_err()
+                .contains("not JSON")
+        );
+        assert_eq!(
+            e.eval(&s, "to_json(inputs.tags)").unwrap(),
+            json!(r#"["a","b"]"#)
+        );
+        assert_eq!(
+            e.eval(&s, r#"(files.stdout + "\n\n  c.txt \n").lines()"#)
+                .unwrap(),
+            json!(["a.txt", "b.txt", "c.txt"])
+        );
+        assert_eq!(check(&["files"], "files.stdout.lines().len()"), Ok(()));
     }
 
     #[test]
