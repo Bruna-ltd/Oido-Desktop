@@ -1060,3 +1060,54 @@ pub fn confirm_delete(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .on_close(|s: &mut App| s.roster.confirm = None)
         .build(k, layer);
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use crate::app::App;
+
+    #[test]
+    fn the_wheel_scrolls_the_form_while_the_name_field_has_focus() {
+        let app = App::new(None);
+        let mut rt = Runtime::new(
+            app,
+            super::super::view,
+            (1280.0, 320.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        let (bx, by) = rt.find("new-agent").expect("the sidebar shows");
+        rt.pointer_move(bx, by);
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.1);
+        rt.frame(0.5);
+        let (_, before) = rt.find("name").expect("the form shows");
+        // A trackpad swipe, as Wayland delivers it: Started, Moved deltas, Ended.
+        let at = |dy: f32, phase| {
+            rune::WheelEvent::new(0.0, dy)
+                .at(1000.0, 250.0)
+                .precise(true)
+                .phase(phase)
+        };
+        rt.wheel_event(at(-4.0, rune::GesturePhase::Began));
+        for i in 1..=20 {
+            rt.wheel_event(at(-15.0, rune::GesturePhase::Moved));
+            // The input method repeats an empty composition while the name field has focus.
+            rt.ime(rune::Ime::Preedit(String::new(), None));
+            rt.frame(0.5 + f64::from(i) * 0.016);
+        }
+        rt.wheel_event(at(0.0, rune::GesturePhase::Ended));
+        rt.frame(1.0);
+        let (_, after) = rt.find("name").unwrap();
+        assert!(
+            after < before - 100.0,
+            "the form scrolled: {before} -> {after}"
+        );
+    }
+}

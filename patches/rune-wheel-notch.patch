@@ -1,7 +1,22 @@
-diff --git a/crates/rune/src/runtime/scroll/x.rs b/crates/rune/src/runtime/scroll/x.rs
+diff --git c/crates/rune/src/runtime/input/app_ime.rs w/crates/rune/src/runtime/input/app_ime.rs
+index 7fbae7bf..d227dd3e 100644
+--- c/crates/rune/src/runtime/input/app_ime.rs
++++ w/crates/rune/src/runtime/input/app_ime.rs
+@@ -29,6 +29,10 @@ impl<S: 'static> Runtime<S> {
+     pub(super) fn run_ime(&mut self, ev: Ime, one: &mut Tx) -> bool {
+         let app = self.app_ime.composing() || matches!(ev, Ime::Enabled | Ime::Disabled) || self.focused_input().is_none();
+         let active = self.composing() || matches!(&ev, Ime::Preedit(s, _) | Ime::Commit(s) if !s.is_empty());
++        // Some input methods (fcitx5 on Wayland) repeat an empty preedit while a field has focus.
++        // It changes nothing, so it must not edit the field: that would pull the page back to
++        // the caret and undo every scroll.
++        if !app && !active && matches!(ev, Ime::Preedit(..) | Ime::Commit(..)) { return false; }
+         let ran = if app { self.app_ime_event(&ev, one) } else { self.with_focused(|e| e.ime(&ev), one) };
+         // The key that confirmed or cancelled a composition comes back up unheard.
+         if ran && active { self.ime_eat_key_up = true; }
+diff --git c/crates/rune/src/runtime/scroll/x.rs w/crates/rune/src/runtime/scroll/x.rs
 index 044ba182..60db02d4 100644
---- a/crates/rune/src/runtime/scroll/x.rs
-+++ b/crates/rune/src/runtime/scroll/x.rs
+--- c/crates/rune/src/runtime/scroll/x.rs
++++ w/crates/rune/src/runtime/scroll/x.rs
 @@ -57,14 +57,23 @@ impl WheelLock {
      }
  }
