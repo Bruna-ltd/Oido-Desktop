@@ -15,7 +15,9 @@
 //!   aside or new work is answered as an ordinary message and the plan stays as it was.
 //!
 //! Whenever planning cannot help (off, no folder, TypeSafe or the planner failing, a short
-//! request) the message goes the ordinary way, as if this were off.
+//! request) the message goes the ordinary way, as if this were off. So does every message in a
+//! chat a channel carries: a plan is approved, changed or cancelled only here, never by whoever
+//! writes from Telegram, Slack or WhatsApp.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -60,6 +62,7 @@ impl App {
         if !self.plan_on
             || message.trim().is_empty()
             || self.busy_in(sid)
+            || self.channels.kind_of(sid).is_some()
             || !self.typesafe_connected()
         {
             return false;
@@ -649,6 +652,16 @@ mod tests {
         assert!(!app.plan_begin(&sid, "build me a website"));
         // On, but TypeSafe is not connected: still nothing.
         app.plan_on = true;
+        assert!(!app.plan_begin(&sid, "build me a website"));
+        // A chat a channel carries is never planned, so no plan waits on a channel's OK.
+        app.channels
+            .get_mut(crate::channels::Kind::Telegram)
+            .chats
+            .push(crate::channels::Binding {
+                user: "u".into(),
+                agent: app.roster.current().unwrap().id.clone(),
+                session: sid.clone(),
+            });
         assert!(!app.plan_begin(&sid, "build me a website"));
         assert!(app.planning.is_empty());
     }
