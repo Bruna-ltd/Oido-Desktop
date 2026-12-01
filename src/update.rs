@@ -218,21 +218,26 @@ fn parse_release(json: &str, asset: &str) -> Result<Option<Release>, String> {
 /// installed by a package manager, say), in words.
 fn install(release: &Release, exe: &Path) -> Result<(), String> {
     let agent = agent(DOWNLOAD_TIMEOUT);
-    let fetch = |url: &str, limit: u64| -> Result<Vec<u8>, String> {
-        agent
-            .get(url)
-            .call()
-            .map_err(|e| format!("could not download the update: {e}"))?
-            .body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()
-            .map_err(|e| format!("could not download the update: {e}"))
-    };
+    let fetch = |url: &str, limit: u64| download(&agent, url, limit);
     let signature = fetch(&release.signature, SIGNATURE_LEN)?;
     let binary = fetch(&release.binary, MAX_BINARY)?;
     verify(&binary, release.version, &signature, RELEASE_KEY)?;
     replace(exe, &binary).map_err(|e| format!("could not replace {}: {e}", exe.display()))
+}
+
+/// The body at `url`, refused past `limit` bytes.
+fn download(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("could not download the update: {e}"))?
+        .body_mut()
+        .with_config()
+        // Ureq refuses a body exactly `limit` long: reading to its end asks for one byte more.
+        // A signature is exactly its length, so leave room for that read.
+        .limit(limit + 1)
+        .read_to_vec()
+        .map_err(|e| format!("could not download the update: {e}"))
 }
 
 /// Whether `signature` is `key`'s (hex) over `binary` released as `version`.
@@ -370,6 +375,34 @@ pub fn every_so_often(check: impl Fn() + Send + 'static) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Serves `body` once on a local port and returns its URL.
+    fn serve_once(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sig", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = conn.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            conn.write_all(head.as_bytes()).unwrap();
+            conn.write_all(&body).unwrap();
+        });
+        url
+    }
+
+    #[test]
+    fn a_signature_exactly_its_length_downloads() {
+        let agent = agent(Duration::from_secs(5));
+        let got = download(&agent, &serve_once(vec![7; 64]), SIGNATURE_LEN).unwrap();
+        assert_eq!(got.len(), 64);
+        let err = download(&agent, &serve_once(vec![7; 66]), SIGNATURE_LEN).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+    }
 
     fn v(s: &str) -> Version {
         s.parse().unwrap()
