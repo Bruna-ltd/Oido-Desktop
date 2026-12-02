@@ -19,7 +19,7 @@ use crate::providers::ModelStatus;
 use crate::store::Counted;
 use crate::usage::{Source, Totals};
 use crate::workflow::compile::{self, Trace};
-use crate::workflow::definition::{Definition, STEP_TOOLS};
+use crate::workflow::definition::{Definition, is_step_tool};
 use crate::workflow::engine::{self, Ending, Env, Outcome, ToolOutcome, Usage};
 use crate::workflow::pause::{Decision, Snapshot};
 use crate::workflow::{Draft, Pause, Published, RunRecord, RunStatus, Saved};
@@ -54,8 +54,7 @@ pub fn trace_of(messages: &[Message]) -> (String, Vec<Trace>) {
             Message::User(p) => request.push(p.text.as_str()),
             Message::Assistant { tools, .. } => {
                 for t in tools {
-                    let useful =
-                        STEP_TOOLS.contains(&t.name.as_str()) || t.name == crate::tools::ASK;
+                    let useful = is_step_tool(&t.name) || t.name == crate::tools::ASK;
                     if let (true, Some(result), false) = (useful, &t.output, t.id.is_empty()) {
                         trace.push(Trace {
                             tool: t.name.clone(),
@@ -968,6 +967,14 @@ impl App {
             return;
         };
         let (request, trace) = trace_of(&chat.messages);
+        // Said now, not from the worker, so an agent that asked is told the truth straight away.
+        if trace.is_empty() {
+            self.teaching.insert(
+                sid.to_owned(),
+                Teach::Failed(compile::NOTHING_TO_LEARN.to_owned()),
+            );
+            return;
+        }
         let into = Draft {
             session_id: sid.to_owned(),
             agent_id: agent.id.clone(),
@@ -2113,11 +2120,23 @@ mod tests {
                 call("storage.read", "", Some("sample")),
             ]),
             Message::User("second".into()),
+            reply(vec![
+                call("skill", "e", Some("how to")),
+                call("delegate", "f", Some("team answer")),
+                call("typesafe_score", "g", Some("7")),
+                call("mcp__news__fetch", "h", Some("page")),
+            ]),
         ]);
         assert_eq!(request, "first\n\nsecond");
         assert_eq!(
             trace.iter().map(|t| t.tool.as_str()).collect::<Vec<_>>(),
-            ["shell", "ask_user_question"]
+            [
+                "shell",
+                "ask_user_question",
+                "delegate",
+                "typesafe_score",
+                "mcp__news__fetch"
+            ]
         );
     }
 

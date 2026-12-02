@@ -13,6 +13,8 @@ use crate::runs::clip;
 const ATTEMPTS: usize = 3;
 /// The most calls sent: the latest, on the theory that "save this" means the work just done.
 pub const MAX_TRACE: usize = 40;
+/// Why a chat with no tool calls a step could make cannot be learned.
+pub const NOTHING_TO_LEARN: &str = "There is nothing to learn from yet: the agent has not used a tool a workflow can use in this chat.";
 /// Each result is cut to this before it is sent.
 const RESULT_BYTES: usize = 3000;
 
@@ -25,10 +27,19 @@ pub struct Trace {
     pub result: String,
 }
 
-/// The prompt, with the tools a step may call taken from [`definition::STEP_TOOLS`], so it never
+/// The prompt, with the tools a step may call as [`definition::is_step_tool`] allows, so it never
 /// offers one the check refuses or leaves one out.
 static SYSTEM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    SYSTEM_TEXT.replace("{TOOLS}", &definition::STEP_TOOLS.join(" | "))
+    let mut tools = definition::STEP_TOOLS.to_vec();
+    tools.extend([
+        crate::tools::DELEGATE,
+        crate::typesafe::YES_NO,
+        crate::typesafe::CHOOSE,
+        crate::typesafe::SCORE,
+        crate::typesafe::LOCATE,
+        "mcp__<server>__<tool>",
+    ]);
+    SYSTEM_TEXT.replace("{TOOLS}", &tools.join(" | "))
 });
 
 const SYSTEM_TEXT: &str = r#"You turn an agent's successful run into a reusable workflow: a fixed definition that an engine runs step by step next time, without a model planning it. You are given what the user asked for and what happened in the run, in order.
@@ -42,6 +53,7 @@ Step kinds (each has a unique "id": letters, digits, - or _, starting with a let
 - {"id","kind":"tool","tool":"<{TOOLS}>","args":{...},"bind":"<name>"}  (the arguments are those of the tool in the trace)
 - {"id","kind":"generate","instruction":"<what to write; reference values with {{...}}>","bind":"<name>"}  (one piece of writing by a model, for work the agent did in its own words)
 - {"id","kind":"decide","question":"<fixed question, no {{...}}>","options":["a","b"],"input":"{{value being judged}}","bind":"<name>"}  (a choice among fixed options)
+A delegate step hands work to a team member: {"agent": "<their exact name, fixed text>", "task": "<what to do>"}, and its result is their answer as text. Keep the delegate calls the trace shows rather than redoing the member's work in other steps.
 "bind" is optional except on decide. Inputs are {"name": {"type": "string|number|boolean", "description": "...", "default": ...}}; an input with no default is required.
 
 References: {{inputs.x}} for an input; {{name}} or {{name.field}} for an earlier step's result. A shell result is an object with exit_code, stdout and stderr, so use {{name.stdout}}. read_file, write_file and edit_file results are text. A reference may only look back at earlier steps.
@@ -154,10 +166,7 @@ pub fn compile(
     into: &Draft,
 ) -> Result<Draft, String> {
     if trace.is_empty() {
-        return Err(
-            "There is nothing to learn from yet: the agent has not used a tool in this chat."
-                .to_owned(),
-        );
+        return Err(NOTHING_TO_LEARN.to_owned());
     }
     let first = format!(
         "THE USER ASKED:\n{request}\n\nTRACE:\n{}",
@@ -220,6 +229,20 @@ mod tests {
 ```json
 {"name": "List files", "goal_summary": "Lists them.", "definition": {"steps": [{"id": "ls", "kind": "tool", "tool": "shell", "args": {"command": "ls"}}]}}
 ```"#;
+
+    #[test]
+    fn a_chat_that_only_delegated_is_learned_as_delegate_steps() {
+        let delegated = [Trace {
+            tool: "delegate".into(),
+            args: r#"{"agent":"News Team","task":"rank the news"}"#.into(),
+            result: "1. Fire".into(),
+        }];
+        let reply = r#"{"name":"News","definition":{"steps":[{"id":"n","kind":"tool","tool":"delegate","args":{"agent":"News Team","task":"rank the news"}}]}}"#;
+        let model = |_: &str, _: &str| Ok(reply.to_owned());
+        let d = compile(&model, "rank news", &delegated, &into()).unwrap();
+        assert_eq!(d.definition.steps[0].tool.as_deref(), Some("delegate"));
+        assert!(SYSTEM.contains("delegate") && SYSTEM.contains("typesafe_score"));
+    }
 
     #[test]
     fn a_good_answer_becomes_a_draft_for_this_chat_even_inside_a_code_fence() {

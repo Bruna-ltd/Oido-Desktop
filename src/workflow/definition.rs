@@ -39,6 +39,15 @@ pub const STEP_TOOLS: [&str; 5] = [
     crate::files::EDIT,
 ];
 
+/// Whether a tool step may call `name`: one of [`STEP_TOOLS`], a team member through `delegate`,
+/// a TypeSafe tool, or an MCP tool.
+pub fn is_step_tool(name: &str) -> bool {
+    STEP_TOOLS.contains(&name)
+        || name == crate::tools::DELEGATE
+        || crate::typesafe::is_tool(name)
+        || crate::mcp::is_tool(name)
+}
+
 /// Steps in a definition, those inside containers counted.
 pub const MAX_STEPS: usize = 50;
 /// Containers inside containers.
@@ -592,12 +601,7 @@ impl Check<'_> {
             TOOL => {
                 match s.tool.as_deref() {
                     None | Some("") => self.bad.push(format!("{at}: a tool step needs a tool")),
-                    Some(t)
-                        if !STEP_TOOLS.contains(&t)
-                            && !crate::mcp::is_tool(t)
-                            && !crate::typesafe::is_tool(t)
-                            && t != crate::tools::DELEGATE =>
-                    {
+                    Some(t) if !is_step_tool(t) => {
                         self.bad.push(format!(
                             "{at}: {t:?} is not a tool a workflow can use; they are {}, a TypeSafe tool such as typesafe_yes_no, or an MCP tool such as mcp__server__tool",
                             STEP_TOOLS.join(", ")
