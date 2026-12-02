@@ -113,6 +113,9 @@ pub struct App {
     pub skill_draft: Option<crate::skill_draft::Form>,
     /// Whether TypeSafe judges each finished run for a skill (Settings), and agents' own choices.
     pub score_runs: bool,
+    /// Settings → Memory: agents search their earlier chats, and keep notes you approve.
+    pub recall_on: bool,
+    pub notes_on: bool,
     pub score_overrides: std::collections::HashMap<String, bool>,
     /// Runs whose chat offers to make a skill of them, until the offer is answered.
     pub skill_offers: Vec<String>,
@@ -263,6 +266,8 @@ pub struct App {
     pub guard: crate::guard::Guard,
     /// The commands set to run around tool calls (see `hooks`).
     pub hooks: crate::hooks::Hooks,
+    /// What agents were told to remember, oldest first (see [`crate::notes`]).
+    pub notes: Vec<crate::notes::Note>,
     /// The Hooks screen's form, as filled in.
     pub hook_form: crate::hooks::Form,
     /// Chats with hooks running off the UI thread, and how many jobs each has out.
@@ -393,6 +398,8 @@ impl App {
             resuming: std::collections::HashSet::new(),
             skill_draft: None,
             score_runs: persist::score_runs(store.as_ref()),
+            recall_on: persist::recall_on(store.as_ref()),
+            notes_on: persist::notes_on(store.as_ref()),
             score_overrides: persist::score_overrides(store.as_ref()),
             skill_offers: persist::skill_offers(store.as_ref()),
             route_bulk: persist::route_bulk(store.as_ref()),
@@ -477,6 +484,10 @@ impl App {
             channels: crate::channels::Channels::default(),
             guard: crate::guard::Guard::load(store.as_ref()),
             hooks: crate::hooks::Hooks::load(store.as_ref()),
+            notes: store
+                .as_ref()
+                .and_then(|db| db.notes().ok())
+                .unwrap_or_default(),
             hook_form: crate::hooks::Form::default(),
             hooking: std::collections::HashMap::new(),
             hooked: std::collections::HashSet::new(),

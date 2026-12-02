@@ -243,6 +243,31 @@ impl Store {
             .execute((session_id, seq as i64, serde_json::to_string(m)?))?;
         Ok(())
     }
+
+    /// What agent `agent_id` and the person said in its chats other than `skip` that matches
+    /// `query`, an FTS5 query (see [`crate::recall::queries`]), best first, at most `limit`.
+    pub fn search_messages(
+        &self,
+        agent_id: &str,
+        skip: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::recall::Hit>> {
+        let mut stmt = self.conn.prepare_cached(self.sql("SearchMessages")?)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map((query, agent_id, skip, limit), |r| {
+            Ok(crate::recall::Hit {
+                session: r.get(0)?,
+                title: r.get(1)?,
+                seq: r.get(2)?,
+                at: r.get(3)?,
+                cut: r.get(4)?,
+                by: r.get(5)?,
+                channel: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +293,75 @@ mod tests {
         assert_eq!(again[0].sessions.len(), 1, "no second chat is made up");
         assert_eq!(again[0].chat().id, chat, "the same chat comes back");
         assert_eq!(again[0].chat().messages.len(), 1);
+    }
+
+    #[test]
+    fn chats_are_searchable_as_they_are_saved_changed_and_deleted() {
+        use crate::model::{Message, Outcome, chat};
+        let db = Store::in_memory(Vault::fixed([1; 32])).unwrap();
+        let mut a = Agent::blank("a".into());
+        a.name = "A".into();
+        a.sessions = vec![chat("Trip", vec![]), chat("Now", vec![])];
+        let mut b = Agent::blank("b".into());
+        b.name = "B".into();
+        b.sessions = vec![chat("Other", vec![])];
+        db.save_roster(&[a.clone(), b.clone()]).unwrap();
+        let (trip, now, other) = (&a.sessions[0].id, &a.sessions[1].id, &b.sessions[0].id);
+        db.put_message(
+            trip,
+            0,
+            &Message::User("My flight to Lárnaca leaves at 9".into()),
+        )
+        .unwrap();
+        db.put_message(
+            trip,
+            1,
+            &Message::reply("Noted the flight.", None, Outcome::Done),
+        )
+        .unwrap();
+        db.put_message(now, 0, &Message::User("flight again".into()))
+            .unwrap();
+        db.put_message(other, 0, &Message::User("flight elsewhere".into()))
+            .unwrap();
+        let find = |q: &str| {
+            let (all, _) = crate::recall::queries(q).unwrap();
+            db.search_messages("a", now, &all, 10).unwrap()
+        };
+        let hits = find("flight");
+        assert_eq!(
+            hits.len(),
+            2,
+            "only agent a's chats, not the one open: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .all(|h| h.session == *trip && h.title == "Trip" && !h.channel)
+        );
+        assert!(
+            find("larnaca flig")
+                .iter()
+                .any(|h| h.cut.contains("[Lárnaca]")),
+            "accents and prefixes"
+        );
+        // A reply changed in place is found by its new words only.
+        db.put_message(
+            trip,
+            1,
+            &Message::reply("Booked the taxi.", None, Outcome::Done),
+        )
+        .unwrap();
+        assert_eq!(find("taxi").len(), 1);
+        assert_eq!(find("noted").len(), 0);
+        // Rewinding a chat, and deleting it, takes its words out.
+        db.conn
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND seq >= 1",
+                [trip],
+            )
+            .unwrap();
+        assert_eq!(find("taxi").len(), 0);
+        db.delete_session(trip).unwrap();
+        assert!(find("flight").is_empty());
     }
 
     #[test]

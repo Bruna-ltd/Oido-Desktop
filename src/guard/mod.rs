@@ -598,6 +598,7 @@ impl Guard {
         let revealed = hidden.reveal_json(args);
         found.extend(blocked::check(name, &revealed, at, &self.blocked()));
         found.extend(approvals::check(name, &at.ask));
+        found.extend(crate::notes::check(name, &revealed));
         if self.on(Pack::Secrets) || !hidden.is_empty() {
             if let Some(unknown) = secrets::first_placeholder(&revealed) {
                 found.push(actions::Finding {

@@ -6,13 +6,16 @@ use std::path::Path;
 
 use chrono::{DateTime, FixedOffset, Local};
 
+/// How the block names the date and time: text holding it was copied from the block.
+pub const NOW_LABEL: &str = "Current date and time:";
+
 /// The context block for `now` and the working folder `folder`, as lines under a heading. The
 /// folder is given in full because tools that do not run in it, such as an MCP server's, need
 /// absolute paths.
 pub fn text(now: DateTime<FixedOffset>, folder: &Path) -> String {
     let when = now.format("%A, %-d %B %Y, %H:%M (UTC%:z)");
     format!(
-        "## Context\n- Current date and time: {when}\n- Working folder: {}",
+        "## Context\n- {NOW_LABEL} {when}\n- Working folder: {}",
         folder.display()
     )
 }

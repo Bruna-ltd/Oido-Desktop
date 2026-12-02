@@ -482,6 +482,7 @@ impl App {
             self.typesafe_connected(),
             &crate::mcp::specs(&self.mcp.servers),
         );
+        self.without_memory_off(&mut tools);
         let missing = crate::tools::missing(&agent.tools, &tools, &self.mcp.servers);
         let brief = crate::tools::within(&brief, &missing);
         // A list-and-judge task reads through a script, not a call at a time; a lead with a team
@@ -843,16 +844,55 @@ impl App {
         self.summarize(sid, &model, cut, ask, hidden)
     }
 
-    /// The brief an agent is given (its system prompt), and each of its skills still in the
-    /// folder, which the skill tool offers by description.
+    /// The brief an agent is given (its system prompt, then the notes it keeps), and each of its
+    /// skills still in the folder, which the skill tool offers by description.
     pub(crate) fn brief_of(
         &self,
         agent: &crate::agents::Agent,
     ) -> (String, Vec<crate::skills::Skill>) {
+        let notes = match self.notes_on {
+            true => crate::notes::brief(&self.notes, &agent.id),
+            false => String::new(),
+        };
+        let brief = match (agent.prompt.trim().is_empty(), notes.is_empty()) {
+            (_, true) => agent.prompt.clone(),
+            (true, false) => notes,
+            (false, false) => format!("{}\n\n{notes}", agent.prompt),
+        };
         (
-            agent.prompt.clone(),
+            brief,
             crate::skills::chosen(self.skills_dir.as_deref(), &agent.skills),
         )
+    }
+
+    /// Settings: agents search their earlier chats, or do not.
+    pub fn set_recall_on(&mut self, on: bool) {
+        self.recall_on = on;
+        self.save("the recall setting", |db| {
+            db.set_setting(crate::persist::RECALL, &on)
+        });
+    }
+
+    /// Settings: agents propose notes and are given the ones saved, or neither.
+    pub fn set_notes_on(&mut self, on: bool) {
+        self.notes_on = on;
+        self.save("the notes setting", |db| {
+            db.set_setting(crate::persist::NOTES, &on)
+        });
+    }
+
+    /// The memory tools Settings has turned off, taken out of `tools`.
+    pub(crate) fn without_memory_off(&self, tools: &mut Vec<crate::completion::ToolSpec>) {
+        tools.retain(|t| {
+            (self.recall_on || t.name != crate::recall::NAME)
+                && (self.notes_on || t.name != crate::notes::REMEMBER)
+        });
+    }
+
+    /// Forgets note `id`.
+    pub(crate) fn forget_note(&mut self, id: &str) {
+        self.notes.retain(|n| n.id != id);
+        self.save("the note", |db| db.delete_note(id));
     }
 
     /// Saves how chat `sid`'s run stands with the steps it just took, and shows them if the Runs
@@ -1202,6 +1242,8 @@ impl App {
     pub(crate) fn dispatch_calls(&mut self, sid: &str) {
         self.run_file_tools(sid);
         self.run_skill_calls(sid);
+        self.run_recall_calls(sid);
+        self.run_remember_calls(sid);
         self.run_process_calls(sid);
         self.run_teach_calls(sid);
         self.run_schedule_calls(sid);
@@ -1770,6 +1812,100 @@ impl App {
         let mine = agent.skills.clone();
         for (id, args) in calls {
             let told = crate::skills::run(self.skills_dir.as_deref(), &mine, &args);
+            self.resolve(sid, &id, told, true);
+        }
+    }
+
+    /// Answers the calls of the `recall` tool the agent just made, at once: each is a search of
+    /// the agent's earlier chats. What came from a chat carried on from a channel is outside text.
+    fn run_recall_calls(&mut self, sid: &str) {
+        let Some(agent) = self.roster.owner_of(sid) else {
+            return;
+        };
+        let calls: Vec<(String, String)> = match agent
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .and_then(|s| s.messages.last())
+        {
+            Some(Message::Assistant { tools, .. }) => tools
+                .iter()
+                .filter(|t| t.name == crate::recall::NAME && t.output.is_none())
+                .map(|t| (t.id.clone(), t.args.clone()))
+                .collect(),
+            _ => return,
+        };
+        let agent_id = agent.id.clone();
+        for (id, args) in calls {
+            let (told, channel) = match crate::recall::parse(&args) {
+                Err(why) => (why, false),
+                Ok((query, limit)) => {
+                    let found = match (&self.store, crate::recall::queries(&query)) {
+                        (Some(db), Some((all, any))) => db
+                            .search_messages(&agent_id, sid, &all, limit)
+                            .and_then(|hits| match hits.is_empty() {
+                                true => db.search_messages(&agent_id, sid, &any, limit),
+                                false => Ok(hits),
+                            }),
+                        // No saved chats (a throwaway store), or no word worth looking for.
+                        _ => Ok(Vec::new()),
+                    };
+                    match found {
+                        Ok(hits) => (
+                            crate::recall::told(&query, &hits),
+                            hits.iter().any(|h| h.channel),
+                        ),
+                        Err(e) => (
+                            format!("Error: the earlier chats could not be searched: {e}"),
+                            false,
+                        ),
+                    }
+                }
+            };
+            if channel {
+                self.mark_outside(sid, &id, crate::recall::CHANNEL_SOURCE.to_owned());
+            }
+            self.resolve(sid, &id, told, true);
+        }
+    }
+
+    /// Saves the notes the agent asked to keep: each call ran only once you allowed it (see
+    /// [`crate::notes::check`]), so what reaches here is what you saw on the card.
+    fn run_remember_calls(&mut self, sid: &str) {
+        let Some(agent) = self.roster.owner_of(sid) else {
+            return;
+        };
+        let calls: Vec<(String, String)> = match agent
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .and_then(|s| s.messages.last())
+        {
+            Some(Message::Assistant { tools, .. }) => tools
+                .iter()
+                .filter(|t| t.name == crate::notes::REMEMBER && t.output.is_none())
+                .map(|t| (t.id.clone(), t.args.clone()))
+                .collect(),
+            _ => return,
+        };
+        let agent_id = agent.id.clone();
+        for (id, args) in calls {
+            let made = crate::notes::parse(&args)
+                .and_then(|p| crate::notes::make(p, &self.notes, &agent_id, sid));
+            let told = match made {
+                Ok(note) => {
+                    let saved = note.clone();
+                    self.save("the note", |db| db.put_note(&saved));
+                    let told = format!(
+                        "Saved the note “{}”. It is in your instructions from your next message on.",
+                        note.title
+                    );
+                    self.notes.retain(|n| n.id != note.id);
+                    self.notes.push(note);
+                    told
+                }
+                Err(why) => why,
+            };
             self.resolve(sid, &id, told, true);
         }
     }

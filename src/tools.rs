@@ -45,6 +45,8 @@ pub fn registered() -> Vec<ToolSpec> {
             }),
         },
         crate::flows::script_spec(),
+        crate::recall::spec(),
+        crate::notes::spec(),
         crate::schedule::tool::spec(),
         crate::mcp::tool::spec(),
         crate::agent_tool::spec(),
@@ -281,6 +283,7 @@ pub fn summary(name: &str, args: &str) -> String {
             .unwrap_or_else(|| args.to_owned()),
         SCRIPT => crate::flows::script_summary(args),
         TEACH => "Save this as a workflow".to_owned(),
+        crate::notes::REMEMBER => crate::notes::summary(args),
         crate::schedule::tool::NAME => crate::schedule::tool::summary(args),
         crate::mcp::tool::NAME => crate::mcp::tool::summary(args),
         crate::agent_tool::NAME => crate::agent_tool::summary(args),
@@ -386,6 +389,14 @@ fn own(name: &str) -> Option<(&'static str, &'static str)> {
             "Turns what it just did into a workflow you can run again.",
         ),
         RUN_WORKFLOW => ("Run workflows", "Runs one of your saved workflows by name."),
+        crate::notes::REMEMBER => (
+            "Remember notes",
+            "Proposes notes to keep for later chats; each waits for you to save it.",
+        ),
+        crate::recall::NAME => (
+            "Recall earlier chats",
+            "Searches what you and it said in its other chats with you.",
+        ),
         SCRIPT => (
             "Run a script of steps",
             "Fetches, filters and judges data in steps that run on their own, and brings back only the result.",

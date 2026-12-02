@@ -1212,6 +1212,39 @@ pub static SCENES: &[Scene] = &[
             tools: vec![crate::tools::SHELL.into(), crate::web::NAME.into()],
         };
     }),
+    // What an agent keeps from earlier chats, at the end of its options.
+    ("agent-notes", |s| {
+        load_samples(s);
+        s.edit_agent(&Target::agent("atlas"));
+        s.roster.form.advanced = true;
+        let note = |id: &str, agent: Option<&str>, title: &str, applies: &str, body: &str| {
+            crate::notes::Note {
+                id: id.into(),
+                agent: agent.map(str::to_owned),
+                title: title.into(),
+                applies: applies.into(),
+                body: body.into(),
+                session: None,
+                updated_at: 0,
+            }
+        };
+        s.notes = vec![
+            note(
+                "n1",
+                Some("atlas"),
+                "Keep X posts under 280 characters",
+                "when posting on X",
+                "Count before sending; links count as 23.",
+            ),
+            note(
+                "n2",
+                None,
+                "The work calendar is the one to book in",
+                "",
+                "",
+            ),
+        ];
+    }),
     // A brief far longer than the field: it stops growing and scrolls.
     ("agent-edit-long", |s| {
         load_samples(s);

@@ -9,6 +9,10 @@
 //! The invariant everything else leans on: only a `Pending` step can change. A `Done` step is
 //! never run again and never patched, because it may have had a side effect.
 
+/// Whether plan mode is offered. Off: it is set aside for now, its code kept. The Settings switch
+/// is hidden and a saved "on" is ignored, so no message is planned.
+pub const OFFERED: bool = false;
+
 pub mod chat;
 pub mod exec;
 pub mod planner;

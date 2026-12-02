@@ -18,6 +18,7 @@ mod channels;
 mod extensions;
 mod mcp;
 mod models;
+mod notes;
 mod providers;
 mod runs;
 mod schedules;
@@ -113,7 +114,7 @@ impl From<std::io::Error> for Error {
 }
 
 /// Schema steps, in order. The file's `user_version` says how many have run.
-const MIGRATIONS: [&str; 36] = [
+const MIGRATIONS: [&str; 38] = [
     include_str!("../../db/migrations/001_init.sql"),
     include_str!("../../db/migrations/002_provider_keys.sql"),
     include_str!("../../db/migrations/003_models.sql"),
@@ -150,9 +151,11 @@ const MIGRATIONS: [&str; 36] = [
     include_str!("../../db/migrations/034_channel_log.sql"),
     include_str!("../../db/migrations/035_agent_approvals.sql"),
     include_str!("../../db/migrations/036_shared_workflows.sql"),
+    include_str!("../../db/migrations/037_message_search.sql"),
+    include_str!("../../db/migrations/038_notes.sql"),
 ];
 
-const QUERY_FILES: [&str; 11] = [
+const QUERY_FILES: [&str; 12] = [
     include_str!("../../db/queries/settings.sql"),
     include_str!("../../db/queries/providers.sql"),
     include_str!("../../db/queries/agents.sql"),
@@ -164,6 +167,7 @@ const QUERY_FILES: [&str; 11] = [
     include_str!("../../db/queries/usage.sql"),
     include_str!("../../db/queries/channels.sql"),
     include_str!("../../db/queries/extensions.sql"),
+    include_str!("../../db/queries/notes.sql"),
 ];
 
 pub struct Store {

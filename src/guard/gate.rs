@@ -506,6 +506,91 @@ mod tests {
         )
     }
 
+    fn remembering(db: &TempDb) -> (App, std::sync::mpsc::Receiver<String>) {
+        app_with_server(
+            db,
+            vec![
+                (
+                    200,
+                    EVENTS,
+                    calling(
+                        crate::notes::REMEMBER,
+                        json!({"title": "Keep X posts under 280 characters", "when": "when posting on X"}),
+                    ),
+                ),
+                (200, EVENTS, text_stream("Noted.")),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_note_is_kept_only_once_you_allow_it_and_reaches_the_next_brief() {
+        let dir = folder();
+        let db = TempDb::new();
+        let (mut app, seen) = remembering(&db);
+        let sid = send(&mut app, &dir, "shell", "too long, X allows 280");
+        let _ = seen.recv().unwrap();
+        let call = last_call(&app);
+        assert_eq!(call.trip.as_ref().unwrap().state, TripState::Asking);
+        assert!(
+            call.trip
+                .unwrap()
+                .why
+                .contains("“Keep X posts under 280 characters” (when posting on X)")
+        );
+        assert!(app.notes.is_empty(), "nothing kept before the go-ahead");
+
+        app.decide_trip(&sid, "g1", true);
+        assert_eq!(app.notes.len(), 1);
+        assert_eq!(
+            app.store.as_ref().unwrap().notes().unwrap(),
+            app.notes,
+            "saved"
+        );
+        let next = seen.recv().unwrap();
+        assert!(
+            next.contains("- keep x posts under 280 characters (when posting on x)"),
+            "in the brief: {next}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn with_memory_off_in_settings_no_memory_tool_or_note_reaches_the_model() {
+        let dir = folder();
+        let db = TempDb::new();
+        let (mut app, seen) = app_with_server(&db, vec![(200, EVENTS, text_stream("Hi."))]);
+        app.notes = vec![crate::notes::Note {
+            id: "n".into(),
+            agent: None,
+            title: "Kept note".into(),
+            applies: String::new(),
+            body: String::new(),
+            session: None,
+            updated_at: 0,
+        }];
+        app.recall_on = false;
+        app.notes_on = false;
+        send(&mut app, &dir, "shell", "hello");
+        let sent = seen.recv().unwrap();
+        assert!(!sent.contains("\"name\":\"recall\"") && !sent.contains("\"name\":\"remember\""));
+        assert!(!sent.contains("kept note"), "{sent}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_note_is_not_kept() {
+        let dir = folder();
+        let db = TempDb::new();
+        let (mut app, seen) = remembering(&db);
+        let sid = send(&mut app, &dir, "shell", "too long");
+        let _ = seen.recv().unwrap();
+        app.decide_trip(&sid, "g1", false);
+        assert!(app.notes.is_empty());
+        assert!(app.store.as_ref().unwrap().notes().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_risky_command_waits_for_your_go_ahead_and_runs_once_allowed() {

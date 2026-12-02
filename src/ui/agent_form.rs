@@ -619,6 +619,7 @@ fn more_options(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             blocked_field(s, k, layer),
             approvals_field(s, k, layer),
         ];
+        let fields = fields.into_iter().chain(notes_field(s, k));
         let mut body = col().w_full().px(20.0).pb(20.0).gap(20.0);
         for (i, f) in fields.into_iter().enumerate() {
             if i > 0 {
@@ -629,6 +630,63 @@ fn more_options(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         out = out.child(rule(k)).child(body.pt(20.0));
     }
     out
+}
+
+/// What the agent was told to remember, its own notes and those for every agent, each with a way
+/// to forget it. Only for an agent that exists.
+fn notes_field(s: &App, k: &Kit) -> Option<El> {
+    let Some(FormKind::Edit(t)) = &s.roster.editing else {
+        return None;
+    };
+    let mine: Vec<&crate::notes::Note> = s.notes.iter().filter(|n| n.is_for(&t.id)).collect();
+    let about = if mine.is_empty() {
+        "Nothing yet. When you tell it to remember something, or correct it on something that will come up again, it proposes a note and you choose whether to keep it."
+    } else {
+        "Notes you allowed it to keep from earlier chats. They go to the model with the brief."
+    };
+    let mut out = field("Remembered", about, k);
+    for n in mine {
+        let mut detail = n.applies.clone();
+        if !n.body.is_empty() {
+            if !detail.is_empty() {
+                detail.push_str(". ");
+            }
+            detail.push_str(&n.body);
+        }
+        if n.agent.is_none() {
+            detail = format!("For every agent. {detail}");
+        }
+        let id = n.id.clone();
+        out = out.child(
+            row()
+                .key(format!("note-{}", n.id))
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(n.title.clone())
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .wrap(),
+                        )
+                        .children((!detail.is_empty()).then(|| hint(detail, k))),
+                )
+                .child(
+                    Button::new("Forget")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut App| s.forget_note(&id))
+                        .build(k)
+                        .key(format!("note-forget-{}", n.id)),
+                ),
+        );
+    }
+    Some(out)
 }
 
 /// The skills block: a title, what it is for, and the multi-select.

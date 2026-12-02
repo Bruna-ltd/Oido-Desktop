@@ -20,8 +20,33 @@ const APPEARANCE: &str = "appearance";
 const AUTO_UPDATE: &str = "updates.auto";
 pub const RUN_SCHEDULES: &str = "schedules.run";
 pub const ROUTE_BULK: &str = "router.bulk";
+/// Whether agents search their earlier chats with `recall` (Settings → Memory). On unless turned off.
+pub fn recall_on(store: Option<&Store>) -> bool {
+    flag(store, RECALL, "the recall setting")
+}
+
+/// Whether agents propose notes and are given the saved ones (Settings → Memory). On unless
+/// turned off.
+pub fn notes_on(store: Option<&Store>) -> bool {
+    flag(store, NOTES, "the notes setting")
+}
+
+/// The switch saved as `key`, on when it was never set or cannot be read.
+fn flag(store: Option<&Store>, key: &str, what: &str) -> bool {
+    store
+        .and_then(|db| {
+            db.setting::<bool>(key).unwrap_or_else(|e| {
+                eprintln!("oido: could not read {what}: {e}");
+                None
+            })
+        })
+        .unwrap_or(true)
+}
+
 /// Whether TypeSafe judges each finished run for a skill (docs/skills-from-runs.md, ADR-6).
 pub const SCORE_RUNS: &str = "runs.score";
+pub const RECALL: &str = "memory.recall";
+pub const NOTES: &str = "memory.notes";
 /// Agents' own choices about that, by agent id (ADR-8).
 pub const SCORE_AGENTS: &str = "runs.score.agents";
 pub const PLAN: &str = "plan.on";
@@ -133,6 +158,9 @@ pub fn score_runs(store: Option<&Store>) -> bool {
 /// Whether a message that takes several steps is planned first (Settings → Context). Off unless
 /// turned on.
 pub fn plan_on(store: Option<&Store>) -> bool {
+    if !crate::plan::OFFERED {
+        return false;
+    }
     let Some(db) = store else {
         return false;
     };
@@ -530,6 +558,21 @@ mod onboarding_tests {
         assert_eq!(db.setting::<bool>(ONBOARDED).unwrap(), Some(true));
         // Disconnecting later does not bring setup back.
         assert!(!needs_onboarding(Some(&db), &providers::init()));
+    }
+
+    #[test]
+    fn memory_is_on_until_turned_off() {
+        let db = db();
+        assert!(recall_on(Some(&db)) && notes_on(Some(&db)) && recall_on(None));
+        db.set_setting(NOTES, &false).unwrap();
+        assert!(!notes_on(Some(&db)) && recall_on(Some(&db)));
+    }
+
+    #[test]
+    fn plan_mode_stays_off_while_it_is_not_offered_even_if_saved_on() {
+        let db = db();
+        db.set_setting(PLAN, &true).unwrap();
+        assert_eq!(plan_on(Some(&db)), crate::plan::OFFERED);
     }
 
     #[test]

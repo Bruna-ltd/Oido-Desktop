@@ -99,8 +99,14 @@ pub fn tools_for(
     mcp: &[ToolSpec],
 ) -> Vec<ToolSpec> {
     let mut all = tools::offered(&agent.tools, typesafe, mcp);
+    let mut skills = skills.to_vec();
+    for s in crate::skills::built_in_for(&all) {
+        if !skills.iter().any(|c| c.name == s.name) {
+            skills.push(s);
+        }
+    }
     if !skills.is_empty() {
-        all.push(crate::skills::spec(skills));
+        all.push(crate::skills::spec(&skills));
     }
     all.push(spec(&agent.subagents));
     if crate::onboarding::is_setup(agent) {
@@ -119,7 +125,7 @@ const HELPER_BRIEF: &str = "You are a helper working for another agent. You are 
 const LEAD_RULE: &str = "Do not read many items into your own context one call at a time: everything you read stays there and is re-sent on every later call. When a task lists or searches for items and then reads, filters or judges each (emails, files, pages, search results), make one `script` call instead: a tool step to list, a for_each over the items with a tool step to read and a yes_no `generate` step to judge, and a final `code` step that returns only the short result. For open-ended work that needs several steps and judgment, hand it to the `delegate` tool's `helper`. One call whose whole result you need is fine to make yourself.";
 
 /// What a lead with a team is told instead: the team does the work, the lead only hands it on.
-const TEAM_RULE: &str = "You lead a team, and the team does the work. Do not do any task yourself: do not search, fetch, read, write, run commands or use connected services such as mail or calendar, even when you see such calls earlier in this chat. For every task, call `delegate` with the team member whose role fits, and give it everything it needs, since it sees nothing but the task. Hand separate parts to the members that fit, several calls in one turn. Only when no member fits, hand it to `helper`. Your own tools are only for asking the person something, sending them a file, or running a saved workflow that fits. When the answers come back, reply to the person from them.";
+const TEAM_RULE: &str = "You lead a team, and the team does the work. Do not do any task yourself: do not search, fetch, read, write, run commands or use connected services such as mail or calendar, even when you see such calls earlier in this chat. For every task, call `delegate` with the team member whose role fits, and give it everything it needs, since it sees nothing but the task. Hand separate parts to the members that fit, several calls in one turn. Only when no member fits, hand it to `helper`. Your own tools are only for asking the person something, sending them a file, running a saved workflow that fits, changing the agents themselves with `agents` when you have it (team members cannot), and your memory: `recall` searches your earlier chats with the person, so use it first, before asking them or the team, when they refer to something they told you before; `remember` proposes a note to keep, so call it whenever they ask you to remember something or correct you on something that will come up again. When the answers come back, reply to the person from them.";
 
 /// `brief`, an agent's own instructions, with what it is told about delegating: to its `team` when
 /// it has one, else when to use a script or its helper.
@@ -1389,6 +1395,17 @@ impl App {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn a_team_lead_may_still_use_its_memory_tools() {
+        let mut member = Agent::blank("m".into());
+        member.name = "Mail".into();
+        let brief = lead_brief("", &[member]);
+        assert!(
+            brief.contains(crate::recall::NAME) && brief.contains(crate::notes::REMEMBER),
+            "the rule that forbids doing tasks names them as the lead's own: {brief}"
+        );
+    }
+
     #[test]
     fn a_list_and_judge_task_is_left_the_script_and_the_names_of_the_tools_it_calls() {
         let spec = |name: &str| ToolSpec {

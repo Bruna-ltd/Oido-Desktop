@@ -36,7 +36,15 @@ pub fn screen(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(section("Schedules", vec![schedules_row(s, k)], k))
                 .child(section(
                     "Context",
-                    vec![router_row(s, k), score_row(s, k), plan_row(s, k)],
+                    [router_row(s, k), score_row(s, k)]
+                        .into_iter()
+                        .chain(crate::plan::OFFERED.then(|| plan_row(s, k)))
+                        .collect(),
+                    k,
+                ))
+                .child(section(
+                    "Memory",
+                    vec![recall_row(s, k), notes_row(s, k)],
                     k,
                 ))
                 .child(section("Browser", browser_rows(s, k), k))
@@ -256,6 +264,42 @@ fn score_row(s: &App, k: &Kit) -> El {
             .label("Spot runs worth a skill")
             .hide_label()
             .on_toggle(|s: &mut App| s.set_score_runs(!s.score_runs))
+            .build(k),
+        k,
+    )
+}
+
+fn recall_row(s: &App, k: &Kit) -> El {
+    setting(
+        "recall-on",
+        "Recall earlier chats",
+        "Agents can search what you and they said in their other chats, when you refer to something from before. Each agent searches only its own chats; nothing leaves this computer.",
+        Switch::new(s.recall_on)
+            .label("Recall earlier chats")
+            .hide_label()
+            .on_toggle(|s: &mut App| s.set_recall_on(!s.recall_on))
+            .build(k),
+        k,
+    )
+}
+
+fn notes_row(s: &App, k: &Kit) -> El {
+    let saved = s.notes.len();
+    let kept = match saved {
+        0 => "None kept yet.".to_owned(),
+        1 => "1 kept; each agent's page lists its own.".to_owned(),
+        n => format!("{n} kept; each agent's page lists its own."),
+    };
+    setting(
+        "notes-on",
+        "Keep notes",
+        &format!(
+            "When you tell an agent to remember something, or correct it on something that will come up again, it proposes a short note; it is kept only if you allow it, and goes with the agent's instructions from then on. Off, no notes are proposed or used, and the saved ones stay. {kept}"
+        ),
+        Switch::new(s.notes_on)
+            .label("Keep notes")
+            .hide_label()
+            .on_toggle(|s: &mut App| s.set_notes_on(!s.notes_on))
             .build(k),
         k,
     )
