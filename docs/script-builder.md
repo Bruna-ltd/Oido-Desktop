@@ -4,7 +4,7 @@ A workflow can be written as code: a Rhai script whose tool calls are typed, che
 before it runs, and gated like every other tool call. It is a second way to write a workflow, for
 people who would rather type than stack cards.
 
-Status: agreed 2026-12-02 (interview). **P1 and P2 built** on `feat/script-builder`; P3 next. Builds on
+Status: agreed 2026-12-02 (interview). **P1, P2 built**; P3 in progress (`ask` / `wait` built) on `feat/script-builder`. Builds on
 `docs/workflow-builder.md`; read that and `src/workflow/mod.rs` first.
 
 ## What exists today
@@ -135,6 +135,16 @@ branches. Anything not known is `any` and never an error, so the checker never b
 - Learned result shapes live for the session (`App::wf_shapes`), from test and dry runs.
 - Dry run: MCP tools count as reads by name (`get_`, `list_`, `search_`, …); everything else that
   is not `read_file`, `web_fetch` or TypeSafe asks. With no window (tests, headless) it skips.
+
+## As built (P3)
+
+- `ask("…")` gives `true` when approved; declined, it throws `You declined: …`, which a `catch`
+  can handle. `wait(n)`: up to `INLINE_WAIT` seconds it waits in place, longer it pauses with a
+  time to go on. Both use the step engine's waiting runs (`Snapshot` + `workflow_waits`).
+- `Snapshot.journal` holds the inputs and every call's what/args/result. On resume the script runs
+  from the top; each call must match its entry or the run fails as changed. A pause ends the
+  script through the progress hook, so `catch` cannot keep it.
+- A sub-workflow (`run_flow`, or a `flow` step into a script) that waits is still refused.
 
 ## Risks
 

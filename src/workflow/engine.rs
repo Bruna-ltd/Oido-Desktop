@@ -1552,6 +1552,7 @@ fn walk_value(mut run: Run, def: &Definition, mut scope: Scope) -> (Outcome, Val
                 output: run.out.output.clone(),
                 steps: run.out.steps.clone(),
                 usage: run.out.usage,
+                journal: None,
             });
             Ending::Waiting {
                 step,
@@ -1613,6 +1614,9 @@ pub(super) fn execute_nested(
 /// waited at. A snapshot that does not fit `def` (it was changed since) ends the run with that
 /// said.
 pub fn resume(def: &Definition, snapshot: Snapshot, decision: Decision, env: &Env) -> Outcome {
+    if def.is_script() {
+        return super::script::resume(def, snapshot, decision, env);
+    }
     let mut run = start(env);
     run.out.output = snapshot.output;
     run.out.steps = snapshot.steps;

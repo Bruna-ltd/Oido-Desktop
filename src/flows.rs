@@ -2664,6 +2664,59 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_script_waits_for_your_answer_across_a_restart_and_goes_on_without_redoing_its_calls() {
+        let db = TempDb::new();
+        let (mut app, _seen) = app_with_server(&db, vec![]);
+        app.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
+        let w = Saved {
+            id: new_id(),
+            name: "Ask first".into(),
+            goal: String::new(),
+            definition: Definition {
+                script: "let a = shell(#{ command: \"echo report\" });\nask(`Send ${a.stdout.trimmed()}?`);\nshell(#{ command: \"echo sent\" }).stdout.trimmed()".into(),
+                ..Definition::default()
+            },
+            created_at: now(),
+            published: None,
+        }
+        .published_as_is();
+        app.save("w", |db| db.insert_workflow(&w));
+        let me = app.current().unwrap().id.clone();
+        app.list_workflow(&me, &w.id, true);
+        app.workflows.push(w.clone());
+        app.go(Route::Workflows);
+        app.select_workflow(&w.id);
+        app.run_open_workflow();
+        let run = app.wf_runs[0].clone();
+        assert_eq!(run.status, RunStatus::Waiting, "{}", run.error);
+        let pause = run.pause.clone().unwrap();
+        assert_eq!(
+            (pause.step.as_str(), pause.prompt.as_str()),
+            ("line 2", "Send report?")
+        );
+
+        let mut later = db.open();
+        later.set_model(app.current().unwrap().model.clone());
+        later.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
+        later.load_workflows();
+        later.go(Route::Workflows);
+        later.select_workflow(&w.id);
+        assert_eq!(later.wf_runs[0].status, RunStatus::Waiting);
+        later.answer_wait(&w.id, &run.id, Decision::Go, true);
+        let done = &later.wf_runs[0];
+        assert_eq!(
+            done.status,
+            RunStatus::Succeeded,
+            "{} {:?}",
+            done.error,
+            later.wf_notice
+        );
+        assert_eq!(done.output, "sent");
+        assert_eq!(done.steps.len(), 3, "{:?}", done.steps);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_run_waits_for_your_answer_across_a_restart_and_goes_on_from_the_wait_when_you_give_it() {
         let wait = |id: &str| Step {
             id: id.into(),

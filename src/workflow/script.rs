@@ -7,8 +7,8 @@
 //! its own and each call is a request down a channel to the run's thread, which makes the call,
 //! logs it and answers.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::definition::{Definition, STEP_TOOLS};
 use super::engine::{self, Ending, Env, Outcome, StepLog, Usage};
+use super::pause::{Decision, Entry, Journal, Snapshot};
 use super::template::as_text;
 use crate::runs::clip;
 
@@ -32,6 +33,10 @@ pub(super) const TOOL: &str = "tool";
 pub(super) const GENERATE: &str = "generate";
 pub(super) const DECIDE: &str = "decide";
 pub(super) const RUN_FLOW: &str = "run_flow";
+pub(super) const ASK: &str = "ask";
+pub(super) const WAIT: &str = "wait";
+const PAUSED: &str = "paused";
+const CHANGED: &str = "The workflow was changed while this waited, so it cannot go on.";
 /// How much of a call's result its log line keeps.
 const LOG_OUTPUT: usize = 4000;
 const STOPPED: &str = "stopped";
@@ -76,6 +81,49 @@ enum Call {
         name: String,
         inputs: Map<String, Value>,
     },
+    /// Waits for you to approve `prompt`.
+    Ask(String),
+    /// Waits this many seconds; a long wait pauses the run.
+    Wait(i64),
+}
+
+impl Call {
+    /// What the call is, to tell a replayed call is the one recorded.
+    fn ident(&self) -> String {
+        match self {
+            Call::Tool(name) => format!("tool {name}"),
+            Call::Generate { .. } => GENERATE.to_owned(),
+            Call::Decide { .. } => DECIDE.to_owned(),
+            Call::Flow { name, .. } => format!("flow {name}"),
+            Call::Ask(_) => ASK.to_owned(),
+            Call::Wait(_) => WAIT.to_owned(),
+        }
+    }
+
+    /// What it was given, to tell a replayed call is the one recorded.
+    fn given(&self, args: &Value) -> Value {
+        match self {
+            Call::Tool(_) => args.clone(),
+            Call::Generate { instruction, data } => json!([instruction, data]),
+            Call::Decide {
+                question,
+                options,
+                input,
+            } => json!([question, options, input]),
+            Call::Flow { name, inputs } => json!([name, inputs]),
+            Call::Ask(prompt) => json!(prompt),
+            Call::Wait(n) => json!(n),
+        }
+    }
+
+    /// Whether it pauses the run until it is answered.
+    fn pauses(&self) -> bool {
+        match self {
+            Call::Ask(_) => true,
+            Call::Wait(n) => *n > i64::from(super::definition::INLINE_WAIT),
+            _ => false,
+        }
+    }
 }
 
 struct Request {
@@ -251,11 +299,31 @@ fn json_of(v: &Dynamic) -> Result<Value, Box<EvalAltResult>> {
 
 /// The engine a run uses: the shared limits and helpers, a higher operation budget, Stop, and
 /// every function that reaches out sending its request down `tx`.
-fn engine_for(ast: &rhai::AST, tx: mpsc::Sender<Request>, env: &Env) -> Engine {
+fn engine_for(
+    ast: &rhai::AST,
+    tx: mpsc::Sender<Request>,
+    env: &Env,
+    halted: &Arc<AtomicBool>,
+) -> Engine {
     let mut e = super::expr::base();
     e.set_max_operations(MAX_OPERATIONS);
     let stop = Arc::clone(env.cancel);
-    e.on_progress(move |_| stop.load(Ordering::Relaxed).then(|| STOPPED.into()));
+    // A pause or a changed script ends it at once: Rhai's `catch` cannot hold on to that.
+    let halt = Arc::clone(halted);
+    e.on_progress(move |_| {
+        (stop.load(Ordering::Relaxed) || halt.load(Ordering::Relaxed)).then(|| STOPPED.into())
+    });
+    let t = tx.clone();
+    e.register_fn(ASK, move |ctx: NativeCallContext, prompt: &str| {
+        ask(&t, &ctx, Call::Ask(prompt.to_owned()), rhai::Map::new())
+    });
+    let t = tx.clone();
+    e.register_fn(WAIT, move |ctx: NativeCallContext, seconds: i64| {
+        if !(1..=i64::from(super::definition::MAX_WAIT)).contains(&seconds) {
+            return Err(format!("wait takes 1 to {} seconds", super::definition::MAX_WAIT).into());
+        }
+        ask(&t, &ctx, Call::Wait(seconds), rhai::Map::new())
+    });
     for name in plain_tools() {
         let tx = tx.clone();
         e.register_fn(name, move |ctx: NativeCallContext, args: rhai::Map| {
@@ -344,6 +412,18 @@ struct Dispatch<'a, 'e> {
     outside: Option<&'static str>,
     /// The workflows being run inside one another, outermost first, this one's last.
     flows: Vec<String>,
+    /// Every call made, in order, with what it gave: what a pause keeps to replay.
+    journal: Vec<Entry>,
+    /// A resumed run's calls up to its pause, answered from here instead of being made again.
+    replay: VecDeque<Entry>,
+    /// What was answered to the call a resumed run paused at.
+    decision: Option<Decision>,
+    /// The run is pausing at a call: what it asks, until when (a long wait), and its line.
+    pause: Option<(String, Option<i64>, usize)>,
+    /// What was replayed is not what the script now calls.
+    changed: bool,
+    /// Ends the script at its next operation, for a pause or a change.
+    halted: Arc<AtomicBool>,
 }
 
 impl Dispatch<'_, '_> {
@@ -353,10 +433,98 @@ impl Dispatch<'_, '_> {
         }
     }
 
+    fn halt(&self) {
+        self.halted.store(true, Ordering::Relaxed);
+    }
+
     fn handle(&mut self, req: &Request) -> Result<Value, String> {
-        if self.env.cancel.load(Ordering::Relaxed) {
+        if self.env.cancel.load(Ordering::Relaxed) || self.pause.is_some() || self.changed {
             return Err(STOPPED.to_owned());
         }
+        let (what, given) = (req.call.ident(), req.call.given(&req.args));
+        if let Some(e) = self.replay.pop_front() {
+            if e.what != what || e.args != given {
+                self.changed = true;
+                self.halt();
+                return Err(CHANGED.to_owned());
+            }
+            self.calls += 1;
+            let answer = match &e.error {
+                Some(why) => Err(why.clone()),
+                None => Ok(e.value.clone()),
+            };
+            self.journal.push(e);
+            return answer;
+        }
+        if req.call.pauses() {
+            return self.pause_point(req, what, given);
+        }
+        let result = self.logged(req);
+        self.journal.push(Entry {
+            what,
+            args: given,
+            value: result.as_ref().ok().cloned().unwrap_or(Value::Null),
+            error: result.as_ref().err().cloned(),
+        });
+        result
+    }
+
+    /// An `ask`, or a wait too long to wait out here: answered when the run goes on, else it
+    /// pauses the run here.
+    fn pause_point(&mut self, req: &Request, what: String, given: Value) -> Result<Value, String> {
+        let (kind, said) = describe(&req.call, &req.args);
+        let Some(decision) = self.decision.take() else {
+            let (prompt, until) = match &req.call {
+                Call::Ask(prompt) => (prompt.clone(), None),
+                Call::Wait(n) => (
+                    format!(
+                        "Wait {}",
+                        super::pause::span(u32::try_from(*n).unwrap_or(u32::MAX))
+                    ),
+                    Some(super::pause::unix_now() + n),
+                ),
+                _ => unreachable!("only asks and waits pause"),
+            };
+            self.out.steps.push(StepLog {
+                id: format!("line {}", req.line),
+                kind: kind.to_owned(),
+                what: said,
+                output: format!("waiting: {prompt}"),
+                error: None,
+                ms: 0,
+                path: String::new(),
+                rounds: Vec::new(),
+                running: false,
+            });
+            self.tell();
+            self.pause = Some((prompt, until, req.line));
+            self.halt();
+            return Err(PAUSED.to_owned());
+        };
+        let result = match (decision, &req.call) {
+            (Decision::Declined, Call::Ask(prompt)) => Err(format!("You declined: {prompt}")),
+            (Decision::Declined, _) => Err("You declined the wait.".to_owned()),
+            (Decision::Go, Call::Wait(n)) => Ok(json!({ "waited": n })),
+            (Decision::Go, _) => Ok(Value::Bool(true)),
+        };
+        if let Some(log) = self.out.steps.last_mut() {
+            match &result {
+                Ok(v) => log.output = as_text(v),
+                Err(e) => log.error = Some(e.clone()),
+            }
+        }
+        self.tell();
+        self.journal.push(Entry {
+            what,
+            args: given,
+            value: result.as_ref().ok().cloned().unwrap_or(Value::Null),
+            error: result.as_ref().err().cloned(),
+        });
+        result
+    }
+
+    /// Makes a call with a line in the log for it.
+    fn logged(&mut self, req: &Request) -> Result<Value, String> {
         self.calls += 1;
         if self.calls > MAX_CALLS {
             return Err(format!("a script may make {MAX_CALLS} calls at most"));
@@ -448,6 +616,17 @@ impl Dispatch<'_, '_> {
                 ))
             }
             Call::Flow { name, inputs } => self.flow(name, inputs),
+            Call::Wait(n) => {
+                let until = Instant::now() + std::time::Duration::from_secs(n.unsigned_abs());
+                while Instant::now() < until {
+                    if env.cancel.load(Ordering::Relaxed) {
+                        return Err(STOPPED.to_owned());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Ok(json!({ "waited": n }))
+            }
+            Call::Ask(_) => unreachable!("an ask is a pause point"),
         }
     }
 
@@ -501,6 +680,8 @@ fn describe(call: &Call, args: &Value) -> (&'static str, String) {
         Call::Generate { instruction, .. } => ("generate", clip(instruction, 120).0),
         Call::Decide { question, .. } => ("decide", clip(question, 120).0),
         Call::Flow { name, .. } => ("flow", format!("ran {name}")),
+        Call::Ask(prompt) => ("wait", format!("ask: {}", clip(prompt, 120).0)),
+        Call::Wait(n) => ("wait", format!("wait {n} s")),
     }
 }
 
@@ -542,13 +723,49 @@ pub(super) fn run_nested(
     env: &Env,
     flows: Vec<String>,
 ) -> (Outcome, Value) {
-    let mut d = Dispatch {
+    drive(src, inputs, dispatch(env, flows))
+}
+
+fn dispatch<'a, 'e>(env: &'a Env<'e>, flows: Vec<String>) -> Dispatch<'a, 'e> {
+    Dispatch {
         env,
         out: empty(),
         calls: 0,
         outside: None,
         flows,
+        journal: Vec::new(),
+        replay: VecDeque::new(),
+        decision: None,
+        pause: None,
+        changed: false,
+        halted: Arc::default(),
+    }
+}
+
+/// Goes on with a script that paused, once `decision` answers the call it paused at: it runs
+/// again from the top, its calls up to the pause answered from the snapshot's journal.
+pub fn resume(def: &Definition, snapshot: Snapshot, decision: Decision, env: &Env) -> Outcome {
+    let mut d = dispatch(env, Vec::new());
+    let Some(journal) = snapshot.journal else {
+        d.out.ending = Ending::Failed {
+            step: String::new(),
+            error: CHANGED.to_owned(),
+        };
+        return d.out;
     };
+    d.out.steps = snapshot.steps;
+    d.out.usage = snapshot.usage;
+    d.outside = snapshot
+        .tainted
+        .first()
+        .map(|(_, why)| super::pause::intern(why));
+    d.replay = journal.calls.into();
+    d.decision = Some(decision);
+    drive(&def.script, &journal.inputs, d).0
+}
+
+fn drive(src: &str, inputs: &Value, mut d: Dispatch) -> (Outcome, Value) {
+    let env = d.env;
     let ast = match PARSER.compile(src) {
         Ok(ast) => ast,
         Err(e) => {
@@ -560,12 +777,12 @@ pub(super) fn run_nested(
         }
     };
     let (tx, rx) = mpsc::channel::<Request>();
-    let engine = engine_for(&ast, tx, env);
-    let inputs = rhai::serde::to_dynamic(inputs).unwrap_or(Dynamic::UNIT);
+    let engine = engine_for(&ast, tx, env, &d.halted);
+    let given = rhai::serde::to_dynamic(inputs).unwrap_or(Dynamic::UNIT);
     let result = std::thread::scope(|s| {
         let worker = s.spawn(move || {
             let mut scope = rhai::Scope::new();
-            scope.push_constant_dynamic("inputs", inputs);
+            scope.push_constant_dynamic("inputs", given);
             let got = engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast);
             drop(engine);
             got
@@ -576,6 +793,39 @@ pub(super) fn run_nested(
         }
         worker.join()
     });
+    d.out.outside = d.outside;
+    if let Some((prompt, until, line)) = d.pause.take() {
+        d.out.snapshot = Some(Snapshot {
+            frames: Vec::new(),
+            taken: d.calls,
+            tainted: d
+                .outside
+                .map(|why| vec![("script".to_owned(), why.to_owned())])
+                .unwrap_or_default(),
+            steered: None,
+            output: String::new(),
+            steps: d.out.steps.clone(),
+            usage: d.out.usage,
+            journal: Some(Journal {
+                inputs: inputs.clone(),
+                calls: std::mem::take(&mut d.journal),
+            }),
+        });
+        d.out.ending = Ending::Waiting {
+            step: format!("line {line}"),
+            prompt,
+            until,
+        };
+        return (d.out, Value::Null);
+    }
+    // A resumed script that ends before it reaches its pause is not the one that paused.
+    if d.changed || !d.replay.is_empty() {
+        d.out.ending = Ending::Failed {
+            step: String::new(),
+            error: CHANGED.to_owned(),
+        };
+        return (d.out, Value::Null);
+    }
     let value = match result {
         Err(_) => Err(("the script".to_owned(), "the script crashed".to_owned())),
         Ok(Err(e)) => Err((at(e.position()), failure(&e))),
@@ -586,7 +836,6 @@ pub(super) fn run_nested(
             )
         }),
     };
-    d.out.outside = d.outside;
     match value {
         Ok(v) => {
             d.out.output = as_text(&v);
@@ -793,5 +1042,92 @@ mod tests {
         );
         assert_eq!(u.flows, ["Daily"]);
         assert_eq!(u.agents, ["News Team"]);
+    }
+
+    /// Runs `src`, or resumes it from `from` with `decision`, counting the shell calls made.
+    fn pausing(src: &str, from: Option<(Snapshot, Decision)>) -> (Outcome, usize) {
+        let made = Mutex::new(0usize);
+        let tool = |_: &str, args: &Value, _: Option<&str>| {
+            *made.lock().unwrap() += 1;
+            ToolOutcome {
+                value: json!({"exit_code": 0, "stdout": args["command"], "stderr": ""}),
+                ..ToolOutcome::default()
+            }
+        };
+        let model = |_: &str, _: &str| -> engine::Answer { Ok(("x".into(), Usage::default())) };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flow = |_: &str| None;
+        let env = Env {
+            tool: &tool,
+            model: &model,
+            cancel: &cancel,
+            flow: &flow,
+            progress: None,
+        };
+        let out = match from {
+            None => run(&script(src), &json!({"n": 1}), &env),
+            Some((snap, decision)) => resume(&script(src), snap, decision, &env),
+        };
+        (out, made.into_inner().unwrap())
+    }
+
+    #[test]
+    fn an_ask_pauses_and_the_run_goes_on_without_making_its_calls_again() {
+        let src = "let a = shell(#{ command: \"one\" });\nask(\"Go on?\");\nlet b = shell(#{ command: \"two\" });\na.stdout + b.stdout + inputs.n";
+        let (out, made) = pausing(src, None);
+        assert_eq!(made, 1);
+        assert_eq!(
+            out.ending,
+            Ending::Waiting {
+                step: "line 2".into(),
+                prompt: "Go on?".into(),
+                until: None
+            }
+        );
+        // Kept as JSON, as the app keeps it, and read back.
+        let snap: Snapshot =
+            serde_json::from_value(serde_json::to_value(out.snapshot.unwrap()).unwrap()).unwrap();
+        let (done, made) = pausing(src, Some((snap.clone(), Decision::Go)));
+        assert_eq!(done.ending, Ending::Succeeded, "{:?}", done.ending);
+        assert_eq!(done.output, "onetwo1");
+        assert_eq!(made, 1, "only the call after the pause is made");
+        assert_eq!(done.steps.len(), 3);
+
+        let caught = src.replace(
+            "ask(\"Go on?\");",
+            "let r = \"\"; try { ask(\"Go on?\") } catch (e) { r = e }",
+        );
+        let (out, _) = pausing(&caught, None);
+        let (declined, _) = pausing(&caught, Some((out.snapshot.unwrap(), Decision::Declined)));
+        assert_eq!(
+            declined.ending,
+            Ending::Succeeded,
+            "a decline can be caught: {:?}",
+            declined.ending
+        );
+
+        let changed = src.replace("\"one\"", "\"uno\"");
+        let (refused, made) = pausing(&changed, Some((snap, Decision::Go)));
+        assert!(
+            matches!(&refused.ending, Ending::Failed { error, .. } if error.contains("changed"))
+        );
+        assert_eq!(made, 0);
+    }
+
+    #[test]
+    fn a_long_wait_pauses_until_a_time_and_a_catch_cannot_keep_the_pause() {
+        let (out, made) = pausing(
+            "try { wait(3600) } catch { }\nshell(#{ command: \"after\" })",
+            None,
+        );
+        assert_eq!(made, 0, "nothing after the pause runs");
+        match out.ending {
+            Ending::Waiting { until: Some(t), .. } => {
+                assert!(t > super::super::pause::unix_now() + 3000)
+            }
+            other => panic!("{other:?}"),
+        }
+        let (out, _) = pausing("wait(0)", None);
+        assert!(matches!(out.ending, Ending::Failed { .. }));
     }
 }

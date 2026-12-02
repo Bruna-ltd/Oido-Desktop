@@ -590,6 +590,7 @@ mod tests {
                 output: "so far".into(),
                 steps: Vec::new(),
                 usage: Default::default(),
+                journal: None,
             };
             db.pause_workflow_run(&r, &pause, &snapshot, &def())
                 .unwrap();

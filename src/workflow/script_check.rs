@@ -14,7 +14,7 @@ use rhai::{ASTNode, Expr, FnCallExpr, Position, Stmt};
 use serde_json::Value;
 
 use super::script::{
-    DECIDE, GENERATE, MCP, PARSER, RUN_FLOW, TOOL, arg_text, plain_tools, tool_of,
+    ASK, DECIDE, GENERATE, MCP, PARSER, RUN_FLOW, TOOL, WAIT, arg_text, plain_tools, tool_of,
 };
 
 /// What a value is, as far as the checker knows.
@@ -589,7 +589,8 @@ impl Walk<'_, '_> {
             GENERATE | DECIDE | "to_json" | "trimmed" | "type_of" | "to_string" => Ty::Str,
             "lines" | "split" => Ty::List(Box::new(Ty::Str)),
             "len" => Ty::Int,
-            "matches" | "contains" | "is_empty" => Ty::Bool,
+            ASK | "matches" | "contains" | "is_empty" => Ty::Bool,
+            WAIT => Ty::Obj([("waited".to_owned(), Ty::Int)].into_iter().collect(), true),
             "range" => Ty::List(Box::new(Ty::Int)),
             _ => Ty::Any,
         }
@@ -921,6 +922,9 @@ pub fn complete(
     if caret > src.len() || !src.is_char_boundary(caret) {
         return None;
     }
+    if in_text(src, caret) {
+        return None;
+    }
     let (from, word) = word_before(src, caret);
     let before = &src[..from];
     let lower = word.to_lowercase();
@@ -1050,6 +1054,8 @@ pub fn complete(
             (DECIDE, "decide(\"", "the model picks one of fixed options"),
             (RUN_FLOW, "run_flow(\"", "runs another workflow"),
             (TOOL, "tool(\"", "a tool by its exact name"),
+            (ASK, "ask(\"", "waits for you to approve"),
+            (WAIT, "wait(", "waits seconds; a long wait pauses the run"),
         ] {
             if wanted(name) {
                 items.push(Suggestion {
@@ -1071,6 +1077,27 @@ pub fn complete(
     }
     items.truncate(OFFERED);
     (!items.is_empty()).then_some(Completions { from, items })
+}
+
+/// Whether `caret` is inside a string or a comment on its line, where nothing is offered.
+fn in_text(src: &str, caret: usize) -> bool {
+    let line = &src[src[..caret].rfind('\n').map_or(0, |i| i + 1)..caret];
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev = ' ';
+    for ch in line.chars() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if ch == '\\' => escaped = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '`' => quote = Some(ch),
+            None if ch == '/' && prev == '/' => return true,
+            None => {}
+        }
+        prev = ch;
+    }
+    quote.is_some()
 }
 
 fn first_line(text: &str) -> String {
@@ -1187,6 +1214,22 @@ pub fn signature(
                 "Runs another workflow the agent may run, and gives its result.",
                 &[("name", "text", true), ("inputs", "map", false)],
                 "any",
+            ));
+        }
+        ASK => {
+            return Some(helper(
+                "ask(question)",
+                "Waits for you to approve. Declining throws an error a catch can handle. The run keeps waiting across a restart.",
+                &[("question", "text", true)],
+                "true",
+            ));
+        }
+        WAIT => {
+            return Some(helper(
+                "wait(seconds)",
+                "Waits. Up to two minutes it waits here; longer, the run pauses and goes on later, even after a restart.",
+                &[("seconds", "whole number", true)],
+                "map { waited }",
             ));
         }
         TOOL => {
@@ -1369,6 +1412,8 @@ mod tests {
         assert_eq!(labels("mcp::gh::l|"), ["list_issues"]);
         assert_eq!(labels("let files = 1;\nfi|"), ["files"]);
         assert!(labels("shell(#{ command: \"a|").is_empty());
+        assert!(labels("// a note: sh|").is_empty());
+        assert_eq!(labels("let s = \"x\"; sh|"), ["shell"]);
     }
 
     #[test]

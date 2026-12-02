@@ -72,6 +72,29 @@ pub struct Snapshot {
     pub output: String,
     pub steps: Vec<StepLog>,
     pub usage: Usage,
+    /// A script's pause: it runs again from the top, and these answer its calls up to the pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<Journal>,
+}
+
+/// What a script workflow did before it paused, in order, to replay when it goes on.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Journal {
+    pub inputs: Value,
+    pub calls: Vec<Entry>,
+}
+
+/// One call a script made and what it gave. `what` and `args` must be the same when it is
+/// replayed, or the script is not the one that paused.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub what: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What was answered to a waiting step.
