@@ -170,6 +170,10 @@ pub fn parse(args: &str) -> Result<Call, String> {
             })
         }
         Some("update") => {
+            // A silently ignored `lead` once left a model telling the person an agent had moved.
+            if text("lead").is_some() {
+                return Err("`lead` is only for create: an agent cannot be moved into or out of a team. To have it in a team, create a team member with `lead` and the same instructions, tools and skills, then delete the old one.".into());
+            }
             let f = fields()?;
             if f == Fields::default() {
                 return Err(
@@ -783,6 +787,10 @@ mod tests {
         for (args, said) in [
             (r#"{"action":"create"}"#, "`name`"),
             (r#"{"action":"update","agent":"x"}"#, "say what to change"),
+            (
+                r#"{"action":"update","agent":"x","lead":"y","description":"d"}"#,
+                "only for create",
+            ),
             (r#"{"action":"delete"}"#, "`agent`"),
             (
                 r#"{"action":"create","name":"x","tools":"shell"}"#,

@@ -16,6 +16,35 @@ pub struct Skill {
     pub description: String,
 }
 
+/// Skills that come with the app, about the app itself: (name, description, the tool that brings
+/// it, instructions). Every agent with that tool has the skill, chosen or not.
+const BUILT_IN: [(&str, &str, &str, &str); 2] = [
+    (
+        "oido-agents",
+        "How to change agents and team members here: tools, skills, model, instructions, moving one to a team. Read it before any `agents` change.",
+        crate::agent_tool::NAME,
+        include_str!("../assets/skills/oido-agents.md"),
+    ),
+    (
+        "oido-workflows",
+        "How to make, run and schedule workflows here. Read it before making or promising a workflow.",
+        crate::tools::TEACH,
+        include_str!("../assets/skills/oido-workflows.md"),
+    ),
+];
+
+/// The built-in skills that come with the tools in `tools`.
+pub fn built_in_for(tools: &[ToolSpec]) -> Vec<Skill> {
+    BUILT_IN
+        .iter()
+        .filter(|(_, _, tool, _)| tools.iter().any(|t| t.name == *tool))
+        .map(|(name, description, _, _)| Skill {
+            name: (*name).to_owned(),
+            description: (*description).to_owned(),
+        })
+        .collect()
+}
+
 /// Where skills live.
 pub fn dir() -> Option<PathBuf> {
     match std::env::var_os("OIDO_SKILLS") {
@@ -117,6 +146,9 @@ pub fn run(dir: Option<&Path>, chosen: &[String], args: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
+    if let Some((.., text)) = BUILT_IN.iter().find(|b| b.0 == name) {
+        return text.trim().to_owned();
+    }
     if !chosen.iter().any(|c| c == name) {
         return format!(
             "Error: you have no skill called \"{name}\". Yours are: {}.",
@@ -338,5 +370,15 @@ mod tests {
         assert!(run(None, &mine, r#"{"name":"beta"}"#).starts_with("Error"));
         assert!(run(Some(&root), &mine, "nonsense").starts_with("Error"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_apps_own_skills_come_with_their_tools_and_can_always_be_read() {
+        let tools = crate::tools::registered();
+        let names: Vec<String> = built_in_for(&tools).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["oido-agents", "oido-workflows"]);
+        assert!(built_in_for(&[]).is_empty());
+        let told = run(None, &[], r#"{"name":"oido-agents"}"#);
+        assert!(told.contains("`update` cannot do it"), "{told}");
     }
 }
