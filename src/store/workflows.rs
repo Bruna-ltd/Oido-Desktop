@@ -378,6 +378,7 @@ mod tests {
 
     fn def() -> Definition {
         Definition {
+            script: String::new(),
             steps: vec![Step {
                 id: "s".into(),
                 kind: "generate".into(),

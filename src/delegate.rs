@@ -1730,6 +1730,7 @@ mod tests {
             name: "Tidy Up".into(),
             goal: "Tidies.".into(),
             definition: crate::workflow::definition::Definition {
+                script: String::new(),
                 steps: vec![step],
                 ..Default::default()
             },

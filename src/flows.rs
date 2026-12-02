@@ -2069,6 +2069,7 @@ mod tests {
             name: "Say it".into(),
             goal: "Says it.".into(),
             definition: Definition {
+                script: String::new(),
                 inputs: serde_json::from_value(inputs).unwrap(),
                 steps,
                 success: String::new(),
@@ -2119,13 +2120,13 @@ mod tests {
                 call("ask_user_question", "d", Some("Blue")),
                 call("storage.read", "", Some("sample")),
             ]),
-            Message::User("second".into()),
             reply(vec![
                 call("skill", "e", Some("how to")),
                 call("delegate", "f", Some("team answer")),
                 call("typesafe_score", "g", Some("7")),
                 call("mcp__news__fetch", "h", Some("page")),
             ]),
+            Message::User("second".into()),
         ]);
         assert_eq!(request, "first\n\nsecond");
         assert_eq!(
@@ -2508,6 +2509,7 @@ mod tests {
         );
         // One that does not exist is said too.
         let lost = Definition {
+            script: String::new(),
             steps: vec![Step {
                 id: "x".into(),
                 kind: "flow".into(),

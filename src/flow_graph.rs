@@ -824,6 +824,7 @@ mod tests {
             usage: Default::default(),
             snapshot: None,
             memos: Vec::new(),
+            outside: None,
         });
         let shown = app.shown_run().unwrap();
         assert!(

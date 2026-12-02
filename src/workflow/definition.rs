@@ -82,7 +82,12 @@ pub const CONTINUE: &str = "continue";
 pub struct Definition {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, Input>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
+    /// A script workflow's Rhai source (see `docs/script-builder.md`). When it is set, `steps` is
+    /// empty and [`super::script`] runs this instead.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub script: String,
     /// What shows a run did its job, in plain words.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub success: String,
@@ -103,6 +108,13 @@ pub enum Trigger {
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         inputs: Map<String, Value>,
     },
+}
+
+impl Definition {
+    /// Whether this is a script workflow rather than a tree of steps.
+    pub fn is_script(&self) -> bool {
+        !self.script.trim().is_empty()
+    }
 }
 
 impl Trigger {
@@ -893,7 +905,12 @@ pub fn validate(def: &Definition) -> Result<(), Vec<String>> {
             ));
         }
     }
-    if def.steps.is_empty() {
+    if def.is_script() {
+        if !def.steps.is_empty() {
+            check.bad.push("a script workflow has no steps".to_owned());
+        }
+        check.bad.extend(super::script::parse_problems(&def.script));
+    } else if def.steps.is_empty() {
         check
             .bad
             .push("a workflow needs at least one step".to_owned());

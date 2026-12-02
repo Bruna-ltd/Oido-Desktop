@@ -28,6 +28,17 @@ fn new_button(k: &Kit) -> El {
         .key("wf-new")
 }
 
+/// Opens the editor on a new workflow written as code.
+fn script_button(k: &Kit) -> El {
+    Button::new("New script")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .help("Write a workflow as code: tools are functions, checked as you type")
+        .on_press(|s: &mut App| s.new_script())
+        .build(k)
+        .key("wf-new-script")
+}
+
 /// Makes a workflow from one copied as text, with the editor's Copy.
 fn paste_button(k: &Kit) -> El {
     Button::new("Paste workflow")
@@ -67,7 +78,13 @@ fn empty(s: &App, k: &Kit) -> El {
                 .max_w(460.0)
                 .wrap(),
         )
-        .child(row().gap(8.0).child(new_button(k)).child(paste_button(k)))
+        .child(
+            row()
+                .gap(8.0)
+                .child(new_button(k))
+                .child(script_button(k))
+                .child(paste_button(k)),
+        )
         .children(notice(s, k))
 }
 
@@ -159,6 +176,7 @@ fn index(s: &App, k: &Kit) -> El {
                                 ),
                         )
                         .child(el().grow(1.0))
+                        .child(script_button(k))
                         .child(paste_button(k))
                         .child(
                             Button::new("New workflow")
@@ -216,10 +234,14 @@ fn item(s: &App, w: &Saved, k: &Kit) -> El {
     }
     meta.push(format!("Created {}", ago(now() - w.created_at)));
     meta.push(agents_label(&names));
-    meta.push(format!(
-        "{} steps",
-        crate::workflow::editor::step_count(&w.definition)
-    ));
+    meta.push(if w.definition.is_script() {
+        format!("Script · {} lines", w.definition.script.lines().count())
+    } else {
+        format!(
+            "{} steps",
+            crate::workflow::editor::step_count(&w.definition)
+        )
+    });
     let state = match (w.live(), w.has_unpublished_changes()) {
         (None, _) => ("Draft", BadgeVariant::Neutral),
         (Some(_), true) => ("Unpublished changes", BadgeVariant::Accent),

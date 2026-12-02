@@ -276,6 +276,7 @@ mod tests {
             name: "Digest".into(),
             goal: String::new(),
             definition: Definition {
+                script: String::new(),
                 inputs: serde_json::from_value(
                     json!({"folder": {"type": "string", "default": "notes"}}),
                 )

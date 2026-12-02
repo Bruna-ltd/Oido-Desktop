@@ -1390,6 +1390,7 @@ pub static SCENES: &[Scene] = &[
             ..step("write", "generate")
         };
         let def = Definition {
+            script: String::new(),
             inputs: [(
                 "since".to_owned(),
                 Input {
@@ -1515,6 +1516,15 @@ pub static SCENES: &[Scene] = &[
         }
     }),
     ("workflow-graph", |s| graph_scene(s)),
+    // A script workflow in the editor, with one call the checker underlines.
+    ("workflow-script", |s| {
+        nested_workflow(s);
+        s.new_script();
+        if let Some(code) = s.wf_editor.as_mut().and_then(|e| e.script.as_mut()) {
+            code.text = code.text.replace("command: \"ls\"", "comand: \"ls\"");
+        }
+        s.check_script();
+    }),
     ("workflow-picker", |s| {
         graph_scene(s);
         s.open_add_menu();
@@ -1622,6 +1632,7 @@ pub static SCENES: &[Scene] = &[
             usage: Usage::default(),
             snapshot: None,
             memos: Vec::new(),
+            outside: None,
         });
         s.select_step(None);
     }),
@@ -1779,6 +1790,7 @@ pub static SCENES: &[Scene] = &[
             usage: Usage::default(),
             snapshot: None,
             memos: Vec::new(),
+            outside: None,
         });
         if let Some(ed) = s.wf_editor.as_mut() {
             ed.problems = vec!["step 5.1 (\"send\"): a tool step needs a tool".into()];
@@ -1836,6 +1848,7 @@ pub static SCENES: &[Scene] = &[
             usage: Usage::default(),
             snapshot: None,
             memos: Vec::new(),
+            outside: None,
         });
     }),
     ("draft", |s| {
@@ -1887,6 +1900,7 @@ pub static SCENES: &[Scene] = &[
                 name: "Summarise notes".into(),
                 goal: "Lists the notes folder and summarises it.".into(),
                 definition: Definition {
+                    script: String::new(),
                     steps: vec![list, say],
                     success: "A summary was written.".into(),
                     ..Definition::default()

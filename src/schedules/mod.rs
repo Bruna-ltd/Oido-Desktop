@@ -1188,6 +1188,7 @@ mod tests {
             name: "Echo".into(),
             goal: String::new(),
             definition: Definition {
+                script: String::new(),
                 inputs: serde_json::from_value(json!({"word": {"type": "string"}})).unwrap(),
                 steps: vec![Step {
                     id: "say".into(),

@@ -14,6 +14,7 @@ pub mod examples;
 pub mod expr;
 pub mod layout;
 pub mod pause;
+pub mod script;
 pub mod template;
 pub mod trace;
 

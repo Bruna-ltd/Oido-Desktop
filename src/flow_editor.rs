@@ -164,6 +164,14 @@ impl App {
         ));
     }
 
+    /// Opens the editor on a new script workflow, started with an example of each kind of call.
+    pub fn new_script(&mut self) {
+        self.new_workflow();
+        if let Some(ed) = &mut self.wf_editor {
+            ed.script = Some(rune::TextEdit::new(crate::workflow::script::STARTER));
+        }
+    }
+
     /// Opens the editor on a workflow copied as text (see [`crate::workflow::export`]), as a new
     /// one that is kept once it is changed. A name already in use gets a number; text that is not
     /// a workflow says why on the Workflows page.
@@ -460,9 +468,7 @@ impl App {
     /// with it. The editor stays open: leaving it is [`App::cancel_editor`], and nothing is lost
     /// by that either, because the draft is kept as it is changed.
     pub fn save_editor(&mut self) {
-        if let Some(ed) = &mut self.wf_editor {
-            ed.check();
-        }
+        self.check_script();
         self.persist_draft();
     }
 
@@ -480,7 +486,7 @@ impl App {
             .workflow
             .as_ref()
             .and_then(|id| self.workflows.iter().find(|w| &w.id == id));
-        if existing.is_none() && ed.steps.is_empty() {
+        if existing.is_none() && ed.is_empty() {
             return None;
         }
         let created = existing.map_or_else(now, |w| w.created_at);
@@ -526,7 +532,7 @@ impl App {
             .as_ref()
             .and_then(|id| self.workflows.iter().find(|w| &w.id == id))
         else {
-            return ed.steps.is_empty();
+            return ed.is_empty();
         };
         let now = ed.draft(&kept.id, kept.created_at);
         kept.name == now.name && kept.goal == now.goal && kept.definition == now.definition
@@ -535,8 +541,8 @@ impl App {
     /// Saves the draft and leaves the editor open. Returns the workflow's id, or `None` if it
     /// is not fit to save (what is wrong is in the editor).
     fn persist_editor(&mut self) -> Option<String> {
+        self.check_script();
         let ed = self.wf_editor.as_mut()?;
-        ed.check();
         if !ed.problems.is_empty() {
             return None;
         }
@@ -653,10 +659,10 @@ impl App {
 
     /// Looks again at what is typed.
     pub fn check_editor(&mut self) {
+        self.check_script();
         let Some(ed) = &mut self.wf_editor else {
             return;
         };
-        ed.check();
         // What is wrong, said where the logs are, with the step each is about.
         self.wf_test.result = None;
         self.wf_test.notice = Some(if ed.problems.is_empty() {
@@ -665,6 +671,31 @@ impl App {
             problems_notice("What is wrong:", &ed.problems)
         });
         self.wf_logs_open = true;
+    }
+
+    /// Checks the editor's workflow, and for a script also its tool calls against the tools'
+    /// schemas, keeping where each problem is so the code can mark it.
+    pub(crate) fn check_script(&mut self) {
+        let found = match self.wf_editor.as_ref().and_then(|ed| ed.script.as_ref()) {
+            Some(code) => crate::workflow::script::check(&code.text, &|t| self.step_tool_schema(t)),
+            None => Vec::new(),
+        };
+        let Some(ed) = &mut self.wf_editor else {
+            return;
+        };
+        ed.check();
+        // A parse error is already among the problems, from the definition's own check.
+        let parsed = crate::workflow::script::parse_problems(
+            &ed.script
+                .as_ref()
+                .map(|c| c.text.clone())
+                .unwrap_or_default(),
+        )
+        .is_empty();
+        if parsed {
+            ed.problems.extend(found.iter().map(ToString::to_string));
+        }
+        ed.script_problems = found;
     }
 
     pub fn toggle_menu(&mut self, menu: &Menu) {
@@ -1413,6 +1444,37 @@ mod tests {
     fn pick_me(app: &mut App) {
         let me = app.current().unwrap().id.clone();
         app.toggle_editor_agent(&me);
+    }
+
+    #[test]
+    fn a_script_is_checked_against_the_tools_and_kept_as_code_when_it_is_right() {
+        let db = TempDb::new();
+        let mut app = on_the_page(&db);
+        app.new_script();
+        pick_me(&mut app);
+        set(&mut app, &Target::Script, "shell(#{ comand: \"ls\" })");
+        app.check_editor();
+        let ed = app.wf_editor.as_ref().unwrap();
+        assert!(
+            ed.script_problems
+                .iter()
+                .any(|p| p.message.contains("comand")),
+            "{:?}",
+            ed.problems
+        );
+        assert!(ed.problems.iter().any(|p| p.contains("comand")));
+        set(
+            &mut app,
+            &Target::Script,
+            "shell(#{ command: \"ls\" }).stdout",
+        );
+        app.publish_editor();
+        let ed = app.wf_editor.as_ref().unwrap();
+        assert!(ed.problems.is_empty(), "{:?}", ed.problems);
+        let kept = &app.workflows[0].definition;
+        assert!(kept.is_script() && kept.steps.is_empty());
+        assert_eq!(kept.script, "shell(#{ command: \"ls\" }).stdout");
+        assert!(app.workflows[0].live().is_some());
     }
 
     #[test]

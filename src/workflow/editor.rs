@@ -1099,6 +1099,8 @@ pub enum Target {
     Param(Loc, String, ArgKind),
     /// The name of a field of an AI step's reply.
     Reply(Loc, usize),
+    /// A script workflow's code.
+    Script,
 }
 
 /// Which pop-up list of the editor is open; one at a time.
@@ -1139,6 +1141,10 @@ pub struct Editor {
     pub success: TextEdit,
     pub inputs: Vec<InputRow>,
     pub steps: Vec<Node>,
+    /// A script workflow's code; `None` for a workflow of steps.
+    pub script: Option<TextEdit>,
+    /// What the checker found in the code, as of the last check, to mark where it is.
+    pub script_problems: Vec<super::script::Problem>,
     pub trigger: TriggerEdit,
     /// The live copy, kept so saving a draft does not lose it.
     published: Option<Published>,
@@ -1239,6 +1245,8 @@ impl Editor {
             success: TextEdit::new(""),
             inputs: Vec::new(),
             steps: Vec::new(),
+            script: None,
+            script_problems: Vec::new(),
             trigger: TriggerEdit::manual(),
             published: None,
             problems: Vec::new(),
@@ -1275,6 +1283,8 @@ impl Editor {
                 })
                 .collect(),
             steps: d.steps.iter().map(Node::from_step).collect(),
+            script: d.is_script().then(|| TextEdit::new(d.script.clone())),
+            script_problems: Vec::new(),
             trigger: TriggerEdit::of(&d.trigger),
             published: w.published.clone(),
             problems: Vec::new(),
@@ -1387,16 +1397,33 @@ impl Editor {
             .enumerate()
             .map(|(i, n)| n.to_step(&(i + 1).to_string(), &mut bad))
             .collect();
+        let script = self
+            .script
+            .as_ref()
+            .map(|code| code.text.clone())
+            .unwrap_or_default();
+        let blank_script = self.script.is_some() && script.trim().is_empty();
         let def = Definition {
+            script,
             inputs,
             steps,
             success: self.success.text.trim().to_owned(),
             trigger,
         };
-        if let Err(more) = validate(&def) {
+        if blank_script {
+            bad.push("The script is empty.".to_owned());
+        } else if let Err(more) = validate(&def) {
             bad.extend(more);
         }
         (def, bad)
+    }
+
+    /// Whether there is nothing in it yet to keep: no step, or a script with no code.
+    pub fn is_empty(&self) -> bool {
+        match &self.script {
+            Some(code) => code.text.trim().is_empty(),
+            None => self.steps.is_empty(),
+        }
     }
 
     /// The live copy changed (published or taken down) while the editor was open.
@@ -1695,6 +1722,7 @@ impl Editor {
     pub fn text_mut(&mut self, which: &Target) -> Option<&mut TextEdit> {
         match which {
             Target::Name => Some(&mut self.name),
+            Target::Script => self.script.as_mut(),
             Target::Goal => Some(&mut self.goal),
             Target::Success => Some(&mut self.success),
             Target::InputName(i) => self.inputs.get_mut(*i).map(|r| &mut r.name),

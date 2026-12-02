@@ -264,7 +264,10 @@ fn graph(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
                                 .min_w(0.0)
                                 .min_h(0.0)
                                 .gap(12.0)
-                                .child(workflow_graph::view(s, ed, k, layer))
+                                .child(match &ed.script {
+                                    Some(code) => script_view(ed, code, k),
+                                    None => workflow_graph::view(s, ed, k, layer),
+                                })
                                 .children(super::workflow_logs::panel(s, ed, k)),
                         )
                         .children(side(s, ed, k, layer)),
@@ -272,6 +275,71 @@ fn graph(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     super::workflow_node::window(s, ed, k, layer);
     page
+}
+
+/// A script workflow's code: coloured as Rust (Rhai reads much the same), with what the checker
+/// found underlined (the list is with the settings). Checked again as it is typed.
+fn script_view(ed: &Editor, code: &TextEdit, k: &Kit) -> El {
+    let c = &k.c;
+    let src = code.text.as_str();
+    let found = rune_kit::syntax::highlight(Some("rust"), src);
+    let mut spans = rune_kit::syntax::SyntaxTheme::from_kit(k).spans(&found, 0);
+    for p in &ed.script_problems {
+        let (start, end) = word_at(src, p.line, p.column);
+        spans.push(rune::Span::new(start, end).underline(c.danger.icon));
+    }
+    col().key("wfe-script").grow(1.0).min_h(0.0).gap(8.0).child(
+        col()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(14.0)
+            .py(12.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(
+                1.0,
+                if code.focused {
+                    c.border_strong
+                } else {
+                    c.border_base
+                },
+            )
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                text_input(code, k.ty.mono.lh(20.0))
+                    .key("wfe-script-code".to_owned())
+                    .w_full()
+                    .color(c.text_base)
+                    .caret(c.text_base, k.selection())
+                    .label("Script".to_owned())
+                    .spans(spans)
+                    .on_edit(|s: &mut App| s.editor_text(&Target::Script))
+                    .on_input_change(|s: &mut App, _| s.check_script()),
+            ),
+    )
+}
+
+/// The byte range of the word at 1-based `line` and `column` of `src`, at least one character, so
+/// a problem's mark has something to underline.
+fn word_at(src: &str, line: usize, column: usize) -> (usize, usize) {
+    let start_of_line: usize = src
+        .split_inclusive('\n')
+        .take(line.saturating_sub(1))
+        .map(str::len)
+        .sum();
+    let rest = &src[start_of_line.min(src.len())..];
+    let col = rest
+        .char_indices()
+        .nth(column.saturating_sub(1))
+        .map_or(rest.len(), |(i, _)| i);
+    let start = start_of_line + col;
+    let word = src[start.min(src.len())..]
+        .find(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == ':' || ch == '#'))
+        .unwrap_or(src.len() - start.min(src.len()));
+    let end = (start + word.max(1)).min(src.len());
+    (src.floor_char_boundary(start), src.ceil_char_boundary(end))
 }
 
 /// The panel at the right: the workflow's own settings, the list of steps to add, or the trigger.

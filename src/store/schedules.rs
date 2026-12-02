@@ -245,6 +245,7 @@ mod tests {
             name: "Digest".into(),
             goal: String::new(),
             definition: Definition {
+                script: String::new(),
                 steps: vec![Step {
                     id: "s".into(),
                     kind: "generate".into(),

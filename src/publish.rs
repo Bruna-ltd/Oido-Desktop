@@ -139,6 +139,7 @@ mod tests {
 
     fn definition(command: &str) -> Definition {
         Definition {
+            script: String::new(),
             steps: vec![Step {
                 id: "say".into(),
                 kind: "tool".into(),

@@ -34,8 +34,11 @@ const KEPT_PATTERNS: usize = 32;
 const STOPPED: &str = "stopped";
 const TOO_LONG: &str = "too long";
 
-fn base() -> Engine {
+pub(super) fn base() -> Engine {
     let mut engine = Engine::new();
+    // Modules are on for a script's `mcp::server::tool` calls; `import` must still find nothing,
+    // or a script could read a file.
+    engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     engine.set_max_operations(MAX_OPERATIONS);
     engine.set_max_call_levels(MAX_CALL_LEVELS);
     engine.set_max_expr_depths(MAX_EXPR_DEPTH, MAX_EXPR_DEPTH / 2);
