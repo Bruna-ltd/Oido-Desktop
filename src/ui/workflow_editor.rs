@@ -282,6 +282,7 @@ fn graph(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
 /// the ways to finish what is typed. Checked again as it is typed.
 fn script_view(s: &App, ed: &Editor, code: &TextEdit, k: &Kit) -> El {
     let c = &k.c;
+    let style = k.ty.mono.lh(20.0);
     let src = code.text.as_str();
     let found = rune_kit::syntax::highlight(Some("rust"), src);
     let mut spans = rune_kit::syntax::SyntaxTheme::from_kit(k).spans(&found, 0);
@@ -319,20 +320,72 @@ fn script_view(s: &App, ed: &Editor, code: &TextEdit, k: &Kit) -> El {
                     stick_bottom: false,
                 })
                 .child(
-                    text_input(code, k.ty.mono.lh(20.0))
-                        .key("wfe-script-code".to_owned())
+                    row()
                         .w_full()
-                        .color(c.text_base)
-                        .caret(c.text_base, k.selection())
-                        .label("Script".to_owned())
-                        .spans(spans)
-                        .on_edit(|s: &mut App| s.editor_text(&Target::Script))
-                        .on_input_change(|s: &mut App, _| s.check_script())
-                        .on_input_key(|s: &mut App, key, _| s.script_key(key))
-                        .on_submit(|s: &mut App, _| s.script_newline()),
+                        .gap(12.0)
+                        .child(line_numbers(s, ed, code, style, k))
+                        .child(
+                            text_input(code, style)
+                                .key("wfe-script-code".to_owned())
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .on_layout_tx(|s: &mut App, [_, _, w, _], tx| {
+                                    if (s.wf_code_width - w).abs() > 0.5 {
+                                        s.wf_code_width = w;
+                                    } else {
+                                        tx.live_only();
+                                    }
+                                })
+                                .color(c.text_base)
+                                .caret(c.text_base, k.selection())
+                                .label("Script".to_owned())
+                                .spans(spans)
+                                .on_edit(|s: &mut App| s.editor_text(&Target::Script))
+                                .on_input_change(|s: &mut App, _| s.check_script())
+                                .on_input_key(|s: &mut App, key, _| s.script_key(key))
+                                .on_submit(|s: &mut App, _| s.script_newline()),
+                        ),
                 ),
         )
         .children(script_help(s, k))
+}
+
+/// The script's line numbers, each as tall as its line is laid out (a long line wraps onto more
+/// rows), with the caret's line brighter and a line with a problem in the danger colour.
+fn line_numbers(s: &App, ed: &Editor, code: &TextEdit, style: rune::TextStyle, k: &Kit) -> El {
+    let c = &k.c;
+    let row_h = style.line_height;
+    let caret_line = code.text[..code.range().1].matches('\n').count() + 1;
+    let bad: std::collections::BTreeSet<usize> =
+        ed.script_report.problems.iter().map(|p| p.line).collect();
+    let lines: Vec<&str> = code.text.split('\n').collect();
+    let digits = lines.len().to_string().len().max(2);
+    let wide = s.wf_code_width;
+    col()
+        .key("wfe-script-lines")
+        .w(digits as f32 * 9.0 + 4.0)
+        .children(lines.iter().enumerate().map(|(i, line)| {
+            let n = i + 1;
+            let h = if wide > 0.0 && !line.is_empty() {
+                rune::text::measure(line, &[], style, Some(wide))
+                    .1
+                    .max(row_h)
+            } else {
+                row_h
+            };
+            let color = if bad.contains(&n) {
+                c.danger.icon
+            } else if code.focused && n == caret_line {
+                c.text_base
+            } else {
+                c.text_faint
+            };
+            col()
+                .w_full()
+                .h(h)
+                .items_end()
+                .child(text(n.to_string()).font(style).color(color))
+        }))
 }
 
 /// The call the caret is in, with what it takes and gives, and the ways to finish what is typed.
