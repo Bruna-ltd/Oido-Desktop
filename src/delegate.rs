@@ -1102,6 +1102,7 @@ impl App {
             tools,
             limit: self.context_limit(&ModelRef::new(&prep.provider, &prep.model)),
             prep: crate::flows::Prep {
+                dry: None,
                 asker: self
                     .asker(at, &member.name)
                     .sending_to(member.approvals.on.then_some(member.approvals.to)),

@@ -26,18 +26,18 @@ pub const MAX_OPERATIONS: u64 = 10_000_000;
 /// Tool, model and workflow calls one run may make.
 pub const MAX_CALLS: usize = 500;
 /// The root of MCP calls: `mcp::server::tool(#{..})`.
-const MCP: &str = "mcp";
+pub(super) const MCP: &str = "mcp";
 /// Reaches a tool by its exact name, for one Rhai cannot spell.
-const TOOL: &str = "tool";
-const GENERATE: &str = "generate";
-const DECIDE: &str = "decide";
-const RUN_FLOW: &str = "run_flow";
+pub(super) const TOOL: &str = "tool";
+pub(super) const GENERATE: &str = "generate";
+pub(super) const DECIDE: &str = "decide";
+pub(super) const RUN_FLOW: &str = "run_flow";
 /// How much of a call's result its log line keeps.
 const LOG_OUTPUT: usize = 4000;
 const STOPPED: &str = "stopped";
 
 /// The tools a script calls by their plain name.
-fn plain_tools() -> impl Iterator<Item = &'static str> {
+pub(super) fn plain_tools() -> impl Iterator<Item = &'static str> {
     STEP_TOOLS.into_iter().chain([
         crate::tools::DELEGATE,
         crate::typesafe::YES_NO,
@@ -88,7 +88,7 @@ struct Request {
 /// The engine that parses scripts: nothing folded, so map literals stay as written for the check.
 /// Not strict about names, which would refuse `inputs` and the `mcp` module: an unknown name
 /// fails where it is used.
-static PARSER: LazyLock<Engine> = LazyLock::new(|| {
+pub(super) static PARSER: LazyLock<Engine> = LazyLock::new(|| {
     let mut e = super::expr::base();
     e.set_optimization_level(rhai::OptimizationLevel::None);
     e.set_strict_variables(false);
@@ -110,23 +110,9 @@ fn at(pos: Position) -> String {
     }
 }
 
-/// One problem the checker found, where it is.
-#[derive(Clone, PartialEq, Debug)]
-pub struct Problem {
-    pub line: usize,
-    pub column: usize,
-    pub message: String,
-}
-
-impl std::fmt::Display for Problem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "line {}: {}", self.line, self.message)
-    }
-}
-
 /// The real name of the tool a call names, if it names one: `shell` is `shell`,
 /// `mcp::github::list` is `mcp__github__list`.
-fn tool_of(call: &rhai::FnCallExpr) -> Option<String> {
+pub(super) fn tool_of(call: &rhai::FnCallExpr) -> Option<String> {
     let path: Vec<&str> = call
         .namespace
         .path
@@ -142,173 +128,9 @@ fn tool_of(call: &rhai::FnCallExpr) -> Option<String> {
     }
 }
 
-/// What is wrong with `src` that can be told without running it: what cannot be parsed, a module
-/// that is not `mcp`, a tool that is not there, and for a tool whose argument map is written out,
-/// keys it does not take, required ones left out and plain values of the wrong type. `schema`
-/// gives a tool's JSON schema by its real name, `None` when there is no such tool.
-pub fn check(src: &str, schema: &dyn Fn(&str) -> Option<Value>) -> Vec<Problem> {
-    let ast = match PARSER.compile(src) {
-        Ok(ast) => ast,
-        Err(e) => {
-            return vec![Problem {
-                line: e.position().line().unwrap_or(1),
-                column: e.position().position().unwrap_or(1),
-                message: e.err_type().to_string(),
-            }];
-        }
-    };
-    let mut found = Vec::new();
-    ast.walk(&mut |path: &[rhai::ASTNode]| {
-        if let Some(rhai::ASTNode::Expr(rhai::Expr::FnCall(call, pos))) = path.last() {
-            check_call(call, *pos, schema, &mut found);
-        }
-        true
-    });
-    found.sort_by_key(|p| (p.line, p.column));
-    found
-}
-
-fn check_call(
-    call: &rhai::FnCallExpr,
-    pos: Position,
-    schema: &dyn Fn(&str) -> Option<Value>,
-    found: &mut Vec<Problem>,
-) {
-    let mut say = |pos: Position, message: String| {
-        found.push(Problem {
-            line: pos.line().unwrap_or(1),
-            column: pos.position().unwrap_or(1),
-            message,
-        });
-    };
-    let path: Vec<&str> = call
-        .namespace
-        .path
-        .iter()
-        .map(|i| i.name.as_str())
-        .collect();
-    match path.as_slice() {
-        [] | [MCP, _] => {}
-        [MCP] => {
-            return say(
-                pos,
-                format!("write an MCP tool as mcp::server::{}", call.name),
-            );
-        }
-        _ => return say(pos, format!("there is no module {}", path.join("::"))),
-    }
-    if path.is_empty()
-        && matches!(call.name.as_str(), TOOL | RUN_FLOW)
-        && !matches!(call.args.first(), Some(rhai::Expr::StringConstant(..)))
-    {
-        return say(
-            pos,
-            format!(
-                "write the name {} takes out in quotes, so the run can have it ready",
-                call.name
-            ),
-        );
-    }
-    if path.is_empty() && call.name == TOOL {
-        if let Some(rhai::Expr::StringConstant(t, _)) = call.args.first()
-            && schema(t).is_none()
-        {
-            say(pos, format!("there is no tool {t}"));
-        }
-        return;
-    }
-    let Some(tool) = tool_of(call) else { return };
-    if tool == crate::tools::DELEGATE && arg_text(call, "agent").is_none() {
-        say(
-            pos,
-            "write the team member's name out in quotes: delegate(#{ agent: \"Name\", task: .. })"
-                .to_owned(),
-        );
-    }
-    let Some(schema) = schema(&tool) else {
-        return say(pos, format!("there is no tool {tool}"));
-    };
-    let Some(first) = call.args.first() else {
-        return say(
-            pos,
-            format!("{tool} takes a map of arguments: {}(#{{ .. }})", call.name),
-        );
-    };
-    if call.args.len() > 1 {
-        say(pos, format!("{tool} takes one map of arguments"));
-    }
-    let rhai::Expr::Map(map, map_pos) = first else {
-        // A map made elsewhere is checked when it runs.
-        return;
-    };
-    let props = schema.get("properties").and_then(Value::as_object);
-    let given: BTreeSet<&str> = map.0.iter().map(|(k, _)| k.name.as_str()).collect();
-    for (key, value) in map.0.iter() {
-        let Some(prop) = props.and_then(|p| p.get(key.name.as_str())) else {
-            let known = props
-                .map(|p| p.keys().cloned().collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
-            say(
-                key.pos,
-                format!(
-                    "{tool} has no argument {:?}; it takes: {known}",
-                    key.name.as_str()
-                ),
-            );
-            continue;
-        };
-        if let (Some(want), Some(got)) = (
-            prop.get("type").and_then(Value::as_str),
-            literal_type(value),
-        ) && !fits(want, got)
-        {
-            say(
-                value.position(),
-                format!("{} is {}, not {}", key.name, plain(want), plain(got)),
-            );
-        }
-    }
-    let required = schema.get("required").and_then(Value::as_array);
-    for r in required.into_iter().flatten().filter_map(Value::as_str) {
-        if !given.contains(r) {
-            say(*map_pos, format!("{tool} needs {r:?}"));
-        }
-    }
-}
-
-/// The JSON type of a plain value written out, if it is one.
-fn literal_type(e: &rhai::Expr) -> Option<&'static str> {
-    Some(match e {
-        rhai::Expr::StringConstant(..) | rhai::Expr::InterpolatedString(..) => "string",
-        rhai::Expr::IntegerConstant(..) => "integer",
-        rhai::Expr::FloatConstant(..) => "number",
-        rhai::Expr::BoolConstant(..) => "boolean",
-        rhai::Expr::Array(..) => "array",
-        rhai::Expr::Map(..) => "object",
-        _ => return None,
-    })
-}
-
-/// A JSON type in words.
-fn plain(kind: &str) -> &str {
-    match kind {
-        "string" => "text",
-        "integer" => "a whole number",
-        "number" => "a number",
-        "boolean" => "true or false",
-        "array" => "a list",
-        "object" => "a map",
-        other => other,
-    }
-}
-
-fn fits(want: &str, got: &str) -> bool {
-    want == got || (want == "number" && got == "integer")
-}
-
 /// What a script calls, as far as its code says: the tools, the workflows `run_flow` names and
 /// the team members `delegate` hands to, each once, so a run can have them ready. Names that are
-/// not written out cannot be known here; [`check`] asks for them to be.
+/// not written out cannot be known here; [`super::script_check::check`] asks for them to be.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Uses {
     pub tools: Vec<String>,
@@ -354,7 +176,7 @@ pub fn uses(src: &str) -> Uses {
 }
 
 /// The text written for `key` in a call's argument map, when it is written out.
-fn arg_text(call: &rhai::FnCallExpr, key: &str) -> Option<String> {
+pub(super) fn arg_text(call: &rhai::FnCallExpr, key: &str) -> Option<String> {
     let Some(rhai::Expr::Map(map, _)) = call.args.first() else {
         return None;
     };
@@ -574,6 +396,14 @@ impl Dispatch<'_, '_> {
                 if self.outside.is_none() {
                     self.outside = done.outside;
                 }
+                if done.error.is_none() {
+                    let seen = super::script_check::Ty::of_json(&done.value);
+                    let joined = match self.out.shapes.remove(name) {
+                        Some(old) => old.join(seen),
+                        None => seen,
+                    };
+                    self.out.shapes.insert(name.clone(), joined);
+                }
                 match done.error {
                     Some(why) => Err(why),
                     None => Ok(done.value),
@@ -645,6 +475,7 @@ impl Dispatch<'_, '_> {
         flows.push(id);
         let (done, value) = run_def(&sub, &inputs, self.env, flows);
         self.out.usage.add(done.usage);
+        self.out.shapes.extend(done.shapes);
         if self.outside.is_none() {
             self.outside = done.outside;
         }
@@ -701,6 +532,7 @@ fn empty() -> Outcome {
         snapshot: None,
         memos: Vec::new(),
         outside: None,
+        shapes: Default::default(),
     }
 }
 
@@ -877,6 +709,11 @@ mod tests {
         );
         assert_eq!(out.steps.len(), 2);
         assert_eq!(out.steps[0].id, "line 2");
+        use crate::workflow::script_check::Ty;
+        let Some(Ty::List(item)) = out.shapes.get("mcp__gh__list_issues") else {
+            panic!("{:?}", out.shapes)
+        };
+        assert!(matches!(&**item, Ty::Obj(f, false) if f.contains_key("title")));
         assert!(!out.steps[0].running);
     }
 
@@ -938,31 +775,6 @@ mod tests {
         let (out, seen) = go(r#"for i in 0..600 { shell(#{command: "x"}); }"#, json!({}));
         assert_eq!(seen.len(), MAX_CALLS);
         assert!(matches!(out.ending, Ending::Failed { .. }));
-    }
-
-    #[test]
-    fn the_check_finds_unknown_tools_and_arguments_missing_ones_and_wrong_types() {
-        let schema = |name: &str| match name {
-            "shell" => Some(json!({
-                "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}},
-                "required": ["command"]
-            })),
-            _ => None,
-        };
-        let src = "shell(#{ comand: \"ls\" });\nshell(#{ command: 1, timeout: 2 });\nmcp::gh::nope(#{});\nfoo::bar();\nlet ok = shell(#{ command: \"x\" });";
-        let found: Vec<String> = check(src, &schema)
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(found.len(), 5, "{found:#?}");
-        assert_eq!(found[0], "line 1: shell needs \"command\"");
-        assert!(found[1].starts_with("line 1: shell has no argument \"comand\""));
-        assert_eq!(found[2], "line 2: command is text, not a whole number");
-        assert_eq!(found[3], "line 3: there is no tool mcp__gh__nope");
-        assert_eq!(found[4], "line 4: there is no module foo");
-        assert_eq!(check("let x = ;", &schema)[0].line, 1);
-        let named = check("let w = \"x\"; run_flow(w); tool(\"gone\", #{})", &schema);
-        assert_eq!(named.len(), 2, "{named:?}");
     }
 
     #[test]

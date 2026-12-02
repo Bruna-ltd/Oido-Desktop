@@ -265,7 +265,7 @@ fn graph(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
                                 .min_h(0.0)
                                 .gap(12.0)
                                 .child(match &ed.script {
-                                    Some(code) => script_view(ed, code, k),
+                                    Some(code) => script_view(s, ed, code, k),
                                     None => workflow_graph::view(s, ed, k, layer),
                                 })
                                 .children(super::workflow_logs::panel(s, ed, k)),
@@ -278,47 +278,138 @@ fn graph(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// A script workflow's code: coloured as Rust (Rhai reads much the same), with what the checker
-/// found underlined (the list is with the settings). Checked again as it is typed.
-fn script_view(ed: &Editor, code: &TextEdit, k: &Kit) -> El {
+/// found underlined (the list is with the settings), and under it the call the caret is in and
+/// the ways to finish what is typed. Checked again as it is typed.
+fn script_view(s: &App, ed: &Editor, code: &TextEdit, k: &Kit) -> El {
     let c = &k.c;
     let src = code.text.as_str();
     let found = rune_kit::syntax::highlight(Some("rust"), src);
     let mut spans = rune_kit::syntax::SyntaxTheme::from_kit(k).spans(&found, 0);
-    for p in &ed.script_problems {
+    let caret = code.range().1;
+    for p in &ed.script_report.problems {
         let (start, end) = word_at(src, p.line, p.column);
+        // The word still being typed is not marked yet.
+        if code.focused && (start..=end).contains(&caret) {
+            continue;
+        }
         spans.push(rune::Span::new(start, end).underline(c.danger.icon));
     }
-    col().key("wfe-script").grow(1.0).min_h(0.0).gap(8.0).child(
-        col()
-            .grow(1.0)
-            .min_h(0.0)
-            .px(14.0)
-            .py(12.0)
-            .radius(k.radius.md)
-            .fill(c.layer_01)
-            .border(
-                1.0,
-                if code.focused {
-                    c.border_strong
-                } else {
-                    c.border_base
-                },
-            )
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
+    col()
+        .key("wfe-script")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(14.0)
+                .py(12.0)
+                .radius(k.radius.md)
+                .fill(c.layer_01)
+                .border(
+                    1.0,
+                    if code.focused {
+                        c.border_strong
+                    } else {
+                        c.border_base
+                    },
+                )
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text_input(code, k.ty.mono.lh(20.0))
+                        .key("wfe-script-code".to_owned())
+                        .w_full()
+                        .color(c.text_base)
+                        .caret(c.text_base, k.selection())
+                        .label("Script".to_owned())
+                        .spans(spans)
+                        .on_edit(|s: &mut App| s.editor_text(&Target::Script))
+                        .on_input_change(|s: &mut App, _| s.check_script())
+                        .on_input_key(|s: &mut App, key, _| s.script_key(key))
+                        .on_submit(|s: &mut App, _| s.script_newline()),
+                ),
+        )
+        .children(script_help(s, k))
+}
+
+/// The call the caret is in, with what it takes and gives, and the ways to finish what is typed.
+fn script_help(s: &App, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let sig = s.script_signature();
+    let found = s.script_completions();
+    if sig.is_none() && found.is_none() {
+        return None;
+    }
+    let mut out = col()
+        .key("wfe-script-help")
+        .w_full()
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(k.radius.md)
+        .border(1.0, c.border_muted);
+    if let Some(sig) = sig {
+        let params = sig
+            .params
+            .iter()
+            .map(|p| format!("{}{}: {}", p.name, if p.required { "" } else { "?" }, p.ty))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out = out
             .child(
-                text_input(code, k.ty.mono.lh(20.0))
-                    .key("wfe-script-code".to_owned())
-                    .w_full()
-                    .color(c.text_base)
-                    .caret(c.text_base, k.selection())
-                    .label("Script".to_owned())
-                    .spans(spans)
-                    .on_edit(|s: &mut App| s.editor_text(&Target::Script))
-                    .on_input_change(|s: &mut App, _| s.check_script()),
-            ),
-    )
+                text(format!("{}   → {}", sig.call, sig.gives))
+                    .font(k.ty.mono)
+                    .color(c.text_base),
+            )
+            .child(text(params).font(k.ty.mono).color(c.text_muted).wrap());
+        if !sig.description.is_empty() {
+            out = out.child(
+                text(sig.description)
+                    .font(k.ty.caption())
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
+    }
+    if let Some(found) = found {
+        let active = s.wf_suggest.active.min(found.items.len() - 1);
+        out = out.child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .children(found.items.iter().enumerate().map(|(i, item)| {
+                    let row_el = row()
+                        .key(format!("wfe-script-finish-{i}"))
+                        .w_full()
+                        .gap(12.0)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(k.radius.sm)
+                        .child(text(item.label.clone()).font(k.ty.mono).color(c.text_base))
+                        .child(el().grow(1.0))
+                        .child(
+                            text(item.detail.clone())
+                                .font(k.ty.caption())
+                                .color(c.text_muted),
+                        )
+                        .on_press(move |s: &mut App| s.script_complete(i));
+                    if i == active {
+                        row_el.fill(c.layer_02)
+                    } else {
+                        row_el
+                    }
+                })),
+        );
+        out = out.child(
+            text("↑↓ to move · Tab or Return to take · Esc to hide")
+                .font(k.ty.caption())
+                .color(c.text_faint),
+        );
+    }
+    Some(out)
 }
 
 /// The byte range of the word at 1-based `line` and `column` of `src`, at least one character, so
@@ -646,7 +737,19 @@ fn test_run(s: &App, ed: &Editor, k: &Kit) -> El {
             .build(k)
             .key("wfe-test-run")
     };
-    out = out.child(row().child(button));
+    let mut buttons = row().gap(8.0).child(button);
+    if ed.script.is_some() && !running {
+        buttons = buttons.child(
+            Button::new("Dry run")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Calls that only read run for real; each one that would change something asks first")
+                .on_press(|s: &mut App| s.dry_run_editor())
+                .build(k)
+                .key("wfe-test-dry"),
+        );
+    }
+    out = out.child(buttons).children(dry_question(s, k));
     let at = crate::guard::ask::Where::Workflow(
         ed.workflow
             .clone()
@@ -687,6 +790,59 @@ fn test_run(s: &App, ed: &Editor, k: &Kit) -> El {
             ));
     }
     out
+}
+
+/// A dry run's question about the call it is about to make: run it, or skip it with a result.
+fn dry_question(s: &App, k: &Kit) -> Option<El> {
+    let ask = s.wf_dry.as_ref()?;
+    let c = &k.c;
+    Some(
+        col()
+            .key("wfe-dry")
+            .w_full()
+            .gap(8.0)
+            .padding(10.0)
+            .radius(k.radius.md)
+            .border(1.0, c.warning.icon)
+            .child(
+                text(format!("The script wants to call {}", ask.tool))
+                    .font(k.ty.small)
+                    .color(c.text_base),
+            )
+            .child(
+                text(crate::runs::clip(&ask.args, 300).0)
+                    .font(k.ty.mono)
+                    .color(c.text_muted)
+                    .wrap()
+                    .selectable(true),
+            )
+            .child(field(
+                "If skipped, it gives back",
+                &ask.made_up,
+                "wfe-dry-made-up",
+                "JSON or text",
+                1,
+                None,
+                k,
+                |s: &mut App| s.dry_text(),
+            ))
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        small("Run it", ButtonVariant::Outline)
+                            .on_press(|s: &mut App| s.dry_answer(true))
+                            .build(k)
+                            .key("wfe-dry-run"),
+                    )
+                    .child(
+                        small("Skip", ButtonVariant::Ghost)
+                            .on_press(|s: &mut App| s.dry_answer(false))
+                            .build(k)
+                            .key("wfe-dry-skip"),
+                    ),
+            ),
+    )
 }
 
 fn small(label: &str, variant: ButtonVariant) -> Button {

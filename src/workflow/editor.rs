@@ -1143,8 +1143,9 @@ pub struct Editor {
     pub steps: Vec<Node>,
     /// A script workflow's code; `None` for a workflow of steps.
     pub script: Option<TextEdit>,
-    /// What the checker found in the code, as of the last check, to mark where it is.
-    pub script_problems: Vec<super::script::Problem>,
+    /// What the checker found in the code as of the last check: problems to mark, and the names
+    /// it binds, to finish.
+    pub script_report: super::script_check::Report,
     pub trigger: TriggerEdit,
     /// The live copy, kept so saving a draft does not lose it.
     published: Option<Published>,
@@ -1246,7 +1247,7 @@ impl Editor {
             inputs: Vec::new(),
             steps: Vec::new(),
             script: None,
-            script_problems: Vec::new(),
+            script_report: Default::default(),
             trigger: TriggerEdit::manual(),
             published: None,
             problems: Vec::new(),
@@ -1284,7 +1285,7 @@ impl Editor {
                 .collect(),
             steps: d.steps.iter().map(Node::from_step).collect(),
             script: d.is_script().then(|| TextEdit::new(d.script.clone())),
-            script_problems: Vec::new(),
+            script_report: Default::default(),
             trigger: TriggerEdit::of(&d.trigger),
             published: w.published.clone(),
             problems: Vec::new(),

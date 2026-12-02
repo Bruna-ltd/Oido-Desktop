@@ -74,9 +74,15 @@ pub fn trace_of(messages: &[Message]) -> (String, Vec<Trace>) {
 /// so it outranks the advice to write a script for a list of items.
 const WORKFLOWS_RULE: &str = "Your saved workflows are listed below. Check them first, before any other way of working, including writing a script or calling tools yourself: when the request matches what one of them does, even loosely or with a misspelt name, call `run_workflow` with its exact name straight away, without asking first, and answer from its result. Ask only if an input it needs is missing and cannot be worked out from the request. If none fits, carry on as usual.";
 
+/// See [`Prep::dry`].
+pub(crate) type Dry = Arc<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
+
 /// What a model call or a run needs, worked out before leaving the UI thread.
 #[derive(Clone)]
 pub(crate) struct Prep {
+    /// A dry run's question before a call that changes something: `None` makes the call, a value
+    /// skips it and is given back instead.
+    pub dry: Option<Dry>,
     pub endpoint: Endpoint,
     pub credential: Option<Credential>,
     pub model: String,
@@ -631,6 +637,15 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
     };
     // Where a result came from decides whether what is made of it is held, whatever the tool.
     let tool = |name: &str, args: &Value, outside: Option<&str>| -> ToolOutcome {
+        if let Some(dry) = &p.dry
+            && !crate::flow_editor::reads_only(name)
+            && let Some(made_up) = dry(name, args)
+        {
+            return ToolOutcome {
+                value: made_up,
+                ..ToolOutcome::default()
+            };
+        }
         let mut done = run_tool(name, args, outside);
         done.outside = done
             .outside
@@ -742,6 +757,7 @@ impl App {
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| ".".into());
         Ok(Prep {
+            dry: None,
             endpoint,
             credential,
             who: self.providers.label_of(&model.provider),

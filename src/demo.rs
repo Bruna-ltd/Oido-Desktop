@@ -1516,6 +1516,17 @@ pub static SCENES: &[Scene] = &[
         }
     }),
     ("workflow-graph", |s| graph_scene(s)),
+    // A script being typed: the call the caret is in, and the ways to finish the word.
+    ("workflow-script-help", |s| {
+        nested_workflow(s);
+        s.new_script();
+        if let Some(code) = s.wf_editor.as_mut().and_then(|e| e.script.as_mut()) {
+            code.text = "let files = shell(#{ command: \"ls\" });\nlet n = files.st".to_owned();
+            code.set_caret(code.text.len());
+            code.focused = true;
+        }
+        s.check_script();
+    }),
     // A script workflow in the editor, with one call the checker underlines.
     ("workflow-script", |s| {
         nested_workflow(s);
@@ -1633,6 +1644,7 @@ pub static SCENES: &[Scene] = &[
             snapshot: None,
             memos: Vec::new(),
             outside: None,
+            shapes: Default::default(),
         });
         s.select_step(None);
     }),
@@ -1791,6 +1803,7 @@ pub static SCENES: &[Scene] = &[
             snapshot: None,
             memos: Vec::new(),
             outside: None,
+            shapes: Default::default(),
         });
         if let Some(ed) = s.wf_editor.as_mut() {
             ed.problems = vec!["step 5.1 (\"send\"): a tool step needs a tool".into()];
@@ -1849,6 +1862,7 @@ pub static SCENES: &[Scene] = &[
             snapshot: None,
             memos: Vec::new(),
             outside: None,
+            shapes: Default::default(),
         });
     }),
     ("draft", |s| {

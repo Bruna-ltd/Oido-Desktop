@@ -2,6 +2,8 @@
 //! new one, changing what is in it, and saving. The state is [`crate::workflow::editor`]; the
 //! screen is `ui/workflow_editor.rs`.
 
+use crate::workflow::script_check::{self, Known, Report, ToolInfo, Ty};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +42,35 @@ pub struct Complete {
 pub struct Suggest {
     pub active: usize,
     pub dismissed: Option<String>,
+}
+
+/// A dry run's question: the call it is about to make, which changes something, and the result
+/// to give instead if it is skipped.
+pub struct DryAsk {
+    pub tool: String,
+    pub args: String,
+    /// What to give back if it is skipped: JSON, or else taken as text.
+    pub made_up: TextEdit,
+    reply: std::sync::mpsc::SyncSender<Option<Value>>,
+}
+
+/// Whether a dry run makes a call to `tool` without asking: it only reads. An MCP tool is taken to
+/// read when its name says so.
+// ponytail: MCP tools are judged by name (get_, list_, …); use readOnlyHint once servers' tool
+// annotations are kept.
+pub fn reads_only(tool: &str) -> bool {
+    const READS: [&str; 7] = ["get", "list", "search", "read", "fetch", "find", "query"];
+    if [crate::files::READ, crate::web::NAME].contains(&tool) || crate::typesafe::is_tool(tool) {
+        return true;
+    }
+    tool.strip_prefix(crate::mcp::PREFIX)
+        .and_then(|r| r.split_once("__"))
+        .is_some_and(|(_, t)| {
+            let t = t.to_lowercase();
+            READS.iter().any(|r| {
+                t == *r || t.starts_with(&format!("{r}_")) || t.starts_with(&format!("{r}-"))
+            })
+        })
 }
 
 /// The editor's test run of the workflow as it stands, saved or not.
@@ -265,12 +296,31 @@ impl App {
         if let Some(flag) = &self.wf_test.running {
             flag.store(true, Ordering::Relaxed);
         }
+        self.wf_dry = None;
     }
 
     /// Runs the workflow as it stands in the editor, for real, with the inputs given. Nothing is
     /// saved: not the workflow, and not the run.
     pub fn test_editor(&mut self) {
-        self.start_test(None);
+        self.start_test(None, false);
+    }
+
+    /// A test run that asks before each call that would change something: run it, or skip it
+    /// and go on with a made-up result. Calls that only read, and the model, run for real.
+    pub fn dry_run_editor(&mut self) {
+        self.start_test(None, true);
+    }
+
+    /// Answers the dry run's question: make the call, or skip it with what is typed as its result.
+    pub fn dry_answer(&mut self, run: bool) {
+        let Some(ask) = self.wf_dry.take() else {
+            return;
+        };
+        let answer = (!run).then(|| {
+            let typed = ask.made_up.text.trim();
+            serde_json::from_str(typed).unwrap_or_else(|_| Value::String(typed.to_owned()))
+        });
+        let _ = ask.reply.send(answer);
     }
 
     /// Runs the workflow as far as one step, with the real results of the ones before it, so its
@@ -278,14 +328,14 @@ impl App {
     /// holds it, cut off after this one. What comes after is not run, and not checked: a step
     /// not finished yet elsewhere cannot stop it.
     pub fn run_step(&mut self, at: &Loc) {
-        self.start_test(Some(at.clone()));
+        self.start_test(Some(at.clone()), false);
     }
 
     /// Runs what comes before a step, for real, so what it needs is there to see and use. The step
     /// itself is not run, so it can be unfinished.
     pub fn run_before(&mut self, at: &Loc) {
         match self.wf_editor.as_ref().and_then(|ed| ed.step_before(at)) {
-            Some(before) => self.start_test(Some(before)),
+            Some(before) => self.start_test(Some(before), false),
             None => {
                 self.wf_test.result = None;
                 self.wf_test.notice = Some("Nothing comes before this step.".to_owned());
@@ -301,7 +351,7 @@ impl App {
 
     /// `through` is the step to run as far as, or `None` for the whole workflow. The first steps
     /// are taken from what earlier tries made, if they are still the same.
-    fn start_test(&mut self, through: Option<Loc>) {
+    fn start_test(&mut self, through: Option<Loc>, dry: bool) {
         if self.wf_test.running.is_some() {
             return;
         }
@@ -372,7 +422,7 @@ impl App {
                 let prep = self.prep_run(&def, own.as_deref(), &agent_id, at, &name)?;
                 Ok((inputs, prep))
             });
-        let (inputs, prep) = match started {
+        let (inputs, mut prep) = match started {
             Ok(ok) => ok,
             Err(why) => {
                 self.wf_test.notice = Some(why);
@@ -394,6 +444,10 @@ impl App {
         let tried = (through.is_some()).then(|| (def.steps.clone(), inputs));
         let cancel = Arc::new(AtomicBool::new(false));
         self.wf_test.running = Some(Arc::clone(&cancel));
+        self.wf_dry = None;
+        if dry {
+            prep.dry = Some(dry_asker(Arc::clone(&cancel)));
+        }
         let model = ModelRef::new(&prep.provider, &prep.model);
         let agent_name = self
             .roster
@@ -446,6 +500,9 @@ impl App {
                         steps: steps.into_iter().zip(outcome.memos.clone()).collect(),
                     });
                 }
+                app.wf_dry = None;
+                app.learn_shapes(&outcome.shapes);
+                app.check_script();
                 app.wf_test.result = Some(outcome);
                 app.discover_after_run();
             }
@@ -673,29 +730,201 @@ impl App {
         self.wf_logs_open = true;
     }
 
-    /// Checks the editor's workflow, and for a script also its tool calls against the tools'
-    /// schemas, keeping where each problem is so the code can mark it.
+    /// The tools a script may call, with what they take, as the agent running it would see them.
+    pub(crate) fn script_tools(&self) -> Vec<ToolInfo> {
+        let mut names = self.step_tools("");
+        names.push(crate::tools::DELEGATE.to_owned());
+        let specs: Vec<_> = self
+            .all_tools()
+            .into_iter()
+            .chain(crate::typesafe::specs())
+            .collect();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let schema = self.step_tool_schema(&name).or_else(|| {
+                    specs
+                        .iter()
+                        .find(|t| t.name == name)
+                        .map(|t| t.schema.clone())
+                })?;
+                let description = specs
+                    .iter()
+                    .find(|t| t.name == name)
+                    .map(|t| t.description.clone())
+                    .unwrap_or_default();
+                Some(ToolInfo {
+                    name,
+                    description,
+                    schema,
+                })
+            })
+            .collect()
+    }
+
+    /// What a tool gives back, as far as is known: fixed for the built-in ones, else what it gave
+    /// in a run this session.
+    pub(crate) fn script_result(&self, tool: &str) -> Ty {
+        script_check::builtin_result(tool)
+            .or_else(|| self.wf_shapes.get(tool).cloned())
+            .unwrap_or(Ty::Any)
+    }
+
+    /// Keeps what each tool gave in a run, for the script editor.
+    pub(crate) fn learn_shapes(&mut self, shapes: &BTreeMap<String, Ty>) {
+        for (tool, ty) in shapes {
+            let joined = match self.wf_shapes.remove(tool) {
+                Some(old) => old.join(ty.clone()),
+                None => ty.clone(),
+            };
+            self.wf_shapes.insert(tool.clone(), joined);
+        }
+    }
+
+    /// The script's code box, while one is open.
+    fn script_code(&self) -> Option<&TextEdit> {
+        self.wf_editor.as_ref()?.script.as_ref()
+    }
+
+    /// The ways to finish what is typed in the script at the caret, while the box has it.
+    pub fn script_completions(&self) -> Option<script_check::Completions> {
+        let code = self.script_code()?;
+        let (anchor, caret) = code.range();
+        if !code.focused
+            || anchor != caret
+            || self.wf_suggest.dismissed.as_deref() == Some(code.text.as_str())
+        {
+            return None;
+        }
+        let report = &self.wf_editor.as_ref()?.script_report;
+        script_check::complete(&code.text, caret, report, &self.script_tools())
+    }
+
+    /// The call the caret is in, while the script's box has it.
+    pub fn script_signature(&self) -> Option<script_check::Signature> {
+        let code = self.script_code().filter(|c| c.focused)?;
+        let caret = code.range().1;
+        script_check::signature(&code.text, caret, &self.script_tools(), &|t| {
+            self.script_result(t)
+        })
+    }
+
+    /// A key in the script's box, before the box sees it: moving in and taking from the list of
+    /// ways to finish, and Tab putting in spaces when there is none. True when it was taken.
+    pub fn script_key(&mut self, key: &rune::KeyEvent) -> bool {
+        use rune::Key;
+        let m = key.mods;
+        if m.shift || m.cmd || m.ctrl || m.alt {
+            return false;
+        }
+        let Some(found) = self.script_completions() else {
+            if key.key == Key::Tab {
+                self.editor_text(&Target::Script).insert("    ");
+                return true;
+            }
+            return false;
+        };
+        let n = found.items.len();
+        let active = self.wf_suggest.active.min(n - 1);
+        match key.key {
+            Key::Escape => {
+                self.wf_suggest.dismissed = self.script_code().map(|c| c.text.clone());
+                true
+            }
+            Key::Up => {
+                self.wf_suggest.active = (active + n - 1) % n;
+                true
+            }
+            Key::Down => {
+                self.wf_suggest.active = (active + 1) % n;
+                true
+            }
+            Key::Enter | Key::Tab => {
+                self.script_complete(active);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Finishes the word at the caret with way `i` of the list.
+    pub fn script_complete(&mut self, i: usize) {
+        let Some(found) = self.script_completions() else {
+            return;
+        };
+        let Some(item) = found.items.get(i) else {
+            return;
+        };
+        let insert = item.insert.clone();
+        let edit = self.editor_text(&Target::Script);
+        let caret = edit.range().1;
+        edit.set_selection(found.from, caret);
+        edit.insert(&insert);
+        edit.focused = true;
+        self.wf_suggest.active = 0;
+        self.check_script();
+    }
+
+    /// Return in the script: a new line indented like the one it leaves.
+    pub fn script_newline(&mut self) {
+        let edit = self.editor_text(&Target::Script);
+        let caret = edit.range().0;
+        let line_start = edit.text[..caret].rfind('\n').map_or(0, |i| i + 1);
+        let indent: String = edit.text[line_start..]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let more = if edit.text[..caret].trim_end().ends_with(['{', '(', '[']) {
+            "    "
+        } else {
+            ""
+        };
+        edit.insert(&format!("\n{indent}{more}"));
+        self.check_script();
+    }
+
+    /// The box for a dry run's made-up result.
+    pub fn dry_text(&mut self) -> &mut TextEdit {
+        match &mut self.wf_dry {
+            Some(ask) => &mut ask.made_up,
+            None => &mut self.wf_stray,
+        }
+    }
+
+    /// Checks the editor's workflow, and for a script also what its code says, keeping the report
+    /// so the code can mark its problems and finish its names.
     pub(crate) fn check_script(&mut self) {
-        let found = match self.wf_editor.as_ref().and_then(|ed| ed.script.as_ref()) {
-            Some(code) => crate::workflow::script::check(&code.text, &|t| self.step_tool_schema(t)),
-            None => Vec::new(),
+        let report = match self
+            .wf_editor
+            .as_ref()
+            .and_then(|ed| ed.script.as_ref().map(|c| (ed, c)))
+        {
+            Some((ed, code)) => {
+                let tools = self.script_tools();
+                let result = |t: &str| self.script_result(t);
+                let known = Known {
+                    tools: &tools,
+                    result: &result,
+                    inputs: input_types(ed),
+                };
+                script_check::check(&code.text, &known)
+            }
+            None => Report::default(),
         };
         let Some(ed) = &mut self.wf_editor else {
             return;
         };
         ed.check();
         // A parse error is already among the problems, from the definition's own check.
-        let parsed = crate::workflow::script::parse_problems(
-            &ed.script
-                .as_ref()
-                .map(|c| c.text.clone())
-                .unwrap_or_default(),
-        )
-        .is_empty();
+        let parsed = ed
+            .script
+            .as_ref()
+            .is_none_or(|c| crate::workflow::script::parse_problems(&c.text).is_empty());
         if parsed {
-            ed.problems.extend(found.iter().map(ToString::to_string));
+            ed.problems
+                .extend(report.problems.iter().map(ToString::to_string));
         }
-        ed.script_problems = found;
+        ed.script_report = report;
     }
 
     pub fn toggle_menu(&mut self, menu: &Menu) {
@@ -1323,6 +1552,54 @@ impl App {
     }
 }
 
+/// Asks the editor, from the run's thread, whether to make a call; waits for the answer, and
+/// skips the call if the run is stopped or the question is gone (the editor closed).
+fn dry_asker(cancel: Arc<AtomicBool>) -> crate::flows::Dry {
+    Arc::new(move |tool: &str, args: &Value| {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let (tool, args) = (tool.to_owned(), args.to_string());
+        crate::app::on_ui_thread(move |app| {
+            app.wf_dry = Some(DryAsk {
+                tool,
+                args,
+                made_up: TextEdit::new(""),
+                reply,
+            });
+        });
+        let skipped = || Some(Value::String("(skipped in a dry run)".to_owned()));
+        // With no window to ask (a test, a headless run), what would change something is skipped.
+        if crate::app::handle().is_none() {
+            return skipped();
+        }
+        loop {
+            match answer.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(given) => return given,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if !cancel.load(Ordering::Relaxed) => {}
+                Err(_) => return skipped(),
+            }
+        }
+    })
+}
+
+/// The editor's inputs as the type of `inputs` in a script.
+fn input_types(ed: &Editor) -> Ty {
+    let fields = ed
+        .inputs
+        .iter()
+        .filter(|row| !row.name.text.trim().is_empty())
+        .map(|row| {
+            let ty = match row.kind {
+                "number" => Ty::Float,
+                "boolean" => Ty::Bool,
+                _ => Ty::Str,
+            };
+            (row.name.text.trim().to_owned(), ty)
+        })
+        .collect();
+    Ty::Obj(fields, true)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1456,7 +1733,8 @@ mod tests {
         app.check_editor();
         let ed = app.wf_editor.as_ref().unwrap();
         assert!(
-            ed.script_problems
+            ed.script_report
+                .problems
                 .iter()
                 .any(|p| p.message.contains("comand")),
             "{:?}",
@@ -1475,6 +1753,30 @@ mod tests {
         assert!(kept.is_script() && kept.steps.is_empty());
         assert_eq!(kept.script, "shell(#{ command: \"ls\" }).stdout");
         assert!(app.workflows[0].live().is_some());
+    }
+
+    #[test]
+    fn a_dry_run_skips_what_would_change_something_and_learns_what_tools_give() {
+        let db = TempDb::new();
+        let mut app = on_the_page(&db);
+        app.new_script();
+        pick_me(&mut app);
+        let dir = std::env::temp_dir().join(format!("oido-dry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = dir.join("made.txt");
+        let src = format!("shell(#{{ command: \"echo hi > {}\" }})", made.display());
+        set(&mut app, &Target::Script, &src);
+        app.dry_run_editor();
+        let done = app.wf_test.result.as_ref().expect("the dry run ended");
+        assert_eq!(done.output, "(skipped in a dry run)", "{:?}", done.ending);
+        assert!(!made.exists(), "a skipped call changed nothing");
+        // A real run makes the call, and what the tool gave is learned.
+        app.test_editor();
+        assert!(made.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(crate::flow_editor::reads_only("mcp__gh__list_issues"));
+        assert!(!crate::flow_editor::reads_only("mcp__gh__create_issue"));
+        assert!(!crate::flow_editor::reads_only("shell"));
     }
 
     #[test]

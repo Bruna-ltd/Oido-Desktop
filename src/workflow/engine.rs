@@ -188,6 +188,8 @@ pub struct Outcome {
     pub memos: Vec<Memo>,
     /// Why what the run made holds outside text, if it does: for a workflow run inside another.
     pub outside: Option<&'static str>,
+    /// What each tool gave back in a script run, as types, so the script editor learns them.
+    pub shapes: BTreeMap<String, super::script_check::Ty>,
 }
 
 /// The values a run starts with: what was given, else each input's default. A required input that
@@ -1497,6 +1499,7 @@ fn start<'a, 'e>(env: &'a Env<'e>) -> Run<'a, 'e> {
             snapshot: None,
             memos: Vec::new(),
             outside: None,
+            shapes: Default::default(),
         },
         taken: 0,
         rounds: Vec::new(),

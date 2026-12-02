@@ -174,6 +174,11 @@ pub struct App {
     /// The Logs panel under the graph is open, and which of its rows was pressed last.
     pub wf_logs_open: bool,
     pub wf_suggest: crate::flow_editor::Suggest,
+    /// What each tool was seen to give back in a run this session, so a script's editor can
+    /// offer its fields.
+    pub wf_shapes: std::collections::BTreeMap<String, crate::workflow::script_check::Ty>,
+    /// A dry run's question about a call it is about to make, while it waits for the answer.
+    pub wf_dry: Option<crate::flow_editor::DryAsk>,
     pub wf_log_pick: Option<usize>,
     /// Stands in for a box that is no longer there when something is typed into it.
     pub wf_stray: TextEdit,
@@ -435,6 +440,8 @@ impl App {
             wf_pick: rune::TextEdit::new(""),
             wf_logs_open: true,
             wf_suggest: Default::default(),
+            wf_shapes: Default::default(),
+            wf_dry: None,
             wf_log_pick: None,
             wf_stray: TextEdit::new(""),
             wf_stray_timing: crate::schedules::form::TimingForm::new(),

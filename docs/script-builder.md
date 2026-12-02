@@ -4,7 +4,7 @@ A workflow can be written as code: a Rhai script whose tool calls are typed, che
 before it runs, and gated like every other tool call. It is a second way to write a workflow, for
 people who would rather type than stack cards.
 
-Status: agreed 2026-12-02 (interview). **P1 built** on `feat/script-builder` (uncommitted); P2 next. Builds on
+Status: agreed 2026-12-02 (interview). **P1 and P2 built** on `feat/script-builder`; P3 next. Builds on
 `docs/workflow-builder.md`; read that and `src/workflow/mod.rs` first.
 
 ## What exists today
@@ -123,6 +123,18 @@ branches. Anything not known is `any` and never an error, so the checker never b
   result shapes.
 - **P3 Pause + AI.** `ask` / `wait` with the journal persisted, steps → script, chat → script,
   `script` tool takes Rhai, editor "ask AI to fix".
+
+## As built (P2)
+
+- Checker in `workflow/script_check.rs`: `Ty` (closed maps from shell / map literals / schemas with
+  `additionalProperties: false`; open from learned results), walk over the main body; the script's
+  own `fn` bodies get only the plain call check (Rhai does not expose them).
+- Completion and the call help dock in a strip under the code box, not at the caret: Rune cannot
+  anchor a popup to the caret. Keys: ↑↓, Tab/Return, Esc; Tab without a list indents, Return
+  keeps the indent.
+- Learned result shapes live for the session (`App::wf_shapes`), from test and dry runs.
+- Dry run: MCP tools count as reads by name (`get_`, `list_`, `search_`, …); everything else that
+  is not `read_file`, `web_fetch` or TypeSafe asks. With no window (tests, headless) it skips.
 
 ## Risks
 
