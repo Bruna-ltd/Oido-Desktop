@@ -258,6 +258,21 @@ impl App {
         if scopes.len() == 1 {
             return self.ext_notice("Turn an extension on first, then sign in.");
         }
+        // A client typed but not saved: signing in with the saved one would send Google an old,
+        // perhaps deleted, client ("Error 401: deleted_client"). Save a whole new client first.
+        let typed = self.ext.client_id.text.trim();
+        let saved = self
+            .store
+            .as_ref()
+            .and_then(|db| db.extension_account(google::PROVIDER).ok().flatten())
+            .map(|a| a.client_id)
+            .unwrap_or_default();
+        if !self.ext.client_secret.text.trim().is_empty() || (!typed.is_empty() && typed != saved) {
+            if !self.ext_can_save_client() {
+                return self.ext_notice("Paste the new client's secret too, then sign in.");
+            }
+            self.ext_save_client();
+        }
         let account = match self
             .store
             .as_ref()
@@ -574,6 +589,27 @@ mod tests {
             app.ext.client_secret.text.is_empty(),
             "the secret is not kept on screen"
         );
+    }
+
+    #[test]
+    fn signing_in_with_a_new_client_id_typed_but_not_saved_never_uses_the_old_client() {
+        let db = crate::testing::TempDb::new();
+        let mut app = signed_in_app(&db);
+        app.ext_toggle(gmail());
+        // The old client was deleted in Google; a new id is pasted, its secret not yet.
+        app.ext.client_id = TextEdit::new("new-id");
+        app.ext_sign_in();
+        assert!(
+            app.ext.signing_in.is_none(),
+            "no sign-in with the old client"
+        );
+        assert!(
+            app.ext
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("secret"))
+        );
+        assert_eq!(app.ext.account.client_id, "cid", "nothing saved half-typed");
     }
 
     #[test]
