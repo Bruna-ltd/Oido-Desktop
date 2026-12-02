@@ -293,6 +293,33 @@ fn ask(
     }
 }
 
+fn text_of(v: Dynamic) -> String {
+    v.into_string().unwrap_or_else(|v| v.to_string())
+}
+
+/// `text` for a shell command: outside quotes a plain word as it is, anything else in single
+/// quotes; inside `'…'` or `"…"` escaped for them.
+fn shell_quoted(text: &str, inside: Option<char>) -> String {
+    match inside {
+        Some('\'') => text.replace('\'', "'\\''"),
+        Some('"') => text
+            .chars()
+            .flat_map(|c| {
+                let esc = matches!(c, '\\' | '"' | '$' | '`').then_some('\\');
+                esc.into_iter().chain(std::iter::once(c))
+            })
+            .collect(),
+        _ if !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./:@%+=,-".contains(c)) =>
+        {
+            text.to_owned()
+        }
+        _ => format!("'{}'", text.replace('\'', "'\\''")),
+    }
+}
+
 fn json_of(v: &Dynamic) -> Result<Value, Box<EvalAltResult>> {
     rhai::serde::from_dynamic(v)
 }
@@ -312,6 +339,14 @@ fn engine_for(
     let halt = Arc::clone(halted);
     e.on_progress(move |_| {
         (stop.load(Ordering::Relaxed) || halt.load(Ordering::Relaxed)).then(|| STOPPED.into())
+    });
+    // A value put into a shell command, as a step's command quotes it: as one word, or escaped
+    // for the quotes it sits in.
+    e.register_fn("quoted", |v: Dynamic| -> String {
+        shell_quoted(&text_of(v), None)
+    });
+    e.register_fn("quoted", |v: Dynamic, inside: &str| -> String {
+        shell_quoted(&text_of(v), inside.chars().next())
     });
     let t = tx.clone();
     e.register_fn(ASK, move |ctx: NativeCallContext, prompt: &str| {

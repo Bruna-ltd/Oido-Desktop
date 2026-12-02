@@ -180,6 +180,52 @@ fn basics(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
         .children(unpublished(s, ed, k))
         .child(agent_row(s, ed, k, layer))
         .child(inputs(s, ed, k, layer))
+        .children(to_script_row(s, ed, k))
+}
+
+/// Turns a workflow of steps into a script that does the same. One way, so it asks first.
+fn to_script_row(s: &App, ed: &Editor, k: &Kit) -> Option<El> {
+    if ed.script.is_some() || ed.steps.is_empty() {
+        return None;
+    }
+    let c = &k.c;
+    let mut out = col().key("wfe-to-script").w_full().gap(6.0);
+    if s.wf_confirm_script {
+        out = out
+            .child(
+                text("The steps become code here, and cannot be steps again. The published copy stays as it is until you publish.")
+                    .font(k.ty.caption())
+                    .color(c.text_muted)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        small("Turn it into a script", ButtonVariant::Outline)
+                            .on_press(|s: &mut App| s.editor_to_script())
+                            .build(k)
+                            .key("wfe-to-script-yes"),
+                    )
+                    .child(
+                        small("Keep the steps", ButtonVariant::Ghost)
+                            .on_press(|s: &mut App| s.wf_confirm_script = false)
+                            .build(k)
+                            .key("wfe-to-script-no"),
+                    ),
+            );
+    } else {
+        out = out.child(
+            row().child(
+                small("Write it as a script…", ButtonVariant::Ghost)
+                    .help("The same workflow as code you can edit")
+                    .on_press(|s: &mut App| s.wf_confirm_script = true)
+                    .build(k)
+                    .key("wfe-to-script-ask"),
+            ),
+        );
+    }
+    Some(out)
 }
 
 /// What the saved draft changes from the published copy, when there is one and they differ: the

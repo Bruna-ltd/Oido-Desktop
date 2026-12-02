@@ -4,7 +4,7 @@ A workflow can be written as code: a Rhai script whose tool calls are typed, che
 before it runs, and gated like every other tool call. It is a second way to write a workflow, for
 people who would rather type than stack cards.
 
-Status: agreed 2026-12-02 (interview). **P1, P2 built**; P3 in progress (`ask` / `wait` built) on `feat/script-builder`. Builds on
+Status: agreed 2026-12-02 (interview). **P1, P2 built**; P3 in progress (`ask` / `wait`, steps → script built) on `feat/script-builder`. Builds on
 `docs/workflow-builder.md`; read that and `src/workflow/mod.rs` first.
 
 ## What exists today
@@ -145,6 +145,10 @@ branches. Anything not known is `any` and never an error, so the checker never b
   from the top; each call must match its entry or the run fails as changed. A pause ends the
   script through the progress hook, so `catch` cannot keep it.
 - A sub-workflow (`run_flow`, or a `flow` step into a script) that waits is still refused.
+- Steps → script (`workflow/to_script.rs`, "Write it as a script…" in the settings, asks twice):
+  each kind written as Rhai; shell values through `quoted(v)` / `quoted(v, "\"")`, matching the
+  step engine's quoting. Differences, said in the code: `parallel` branches run one after another,
+  `try` does not wait between attempts. Every bundled example converts to code that checks clean.
 
 ## Risks
 

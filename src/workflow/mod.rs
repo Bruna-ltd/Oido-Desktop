@@ -17,6 +17,7 @@ pub mod pause;
 pub mod script;
 pub mod script_check;
 pub mod template;
+pub mod to_script;
 pub mod trace;
 
 use definition::Definition;

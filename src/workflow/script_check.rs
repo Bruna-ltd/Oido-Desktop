@@ -382,6 +382,33 @@ impl Walk<'_, '_> {
                             Some(_) => {}
                         }
                     }
+                    // `m.field = …` or `m["field"] = …` gives a map a field it may not have had.
+                    Expr::Dot(bin, ..) | Expr::Index(bin, ..) if matches!(&bin.lhs, Expr::Variable(v, ..) if v.2.path.is_empty()) =>
+                    {
+                        let Expr::Variable(v, ..) = &bin.lhs else {
+                            unreachable!()
+                        };
+                        let field = match &bin.rhs {
+                            Expr::Property(p, _) => Some(p.2.to_string()),
+                            Expr::StringConstant(k, _) => Some(k.to_string()),
+                            other => {
+                                self.expr(other);
+                                None
+                            }
+                        };
+                        let name = v.1.to_string();
+                        if let Some(scope) =
+                            self.scopes.iter_mut().rev().find(|s| s.contains_key(&name))
+                            && let Some(Ty::Obj(fields, closed)) = scope.get_mut(&name)
+                        {
+                            match field {
+                                Some(f) => {
+                                    fields.insert(f, ty);
+                                }
+                                None => *closed = false,
+                            }
+                        }
+                    }
                     other => {
                         self.expr(other);
                     }
@@ -586,7 +613,9 @@ impl Walk<'_, '_> {
                 Some(Expr::StringConstant(t, _)) => (self.known.result)(t),
                 _ => Ty::Any,
             },
-            GENERATE | DECIDE | "to_json" | "trimmed" | "type_of" | "to_string" => Ty::Str,
+            GENERATE | DECIDE | "quoted" | "to_json" | "trimmed" | "type_of" | "to_string" => {
+                Ty::Str
+            }
             "lines" | "split" => Ty::List(Box::new(Ty::Str)),
             "len" => Ty::Int,
             ASK | "matches" | "contains" | "is_empty" => Ty::Bool,
@@ -662,10 +691,10 @@ impl Walk<'_, '_> {
             _ => BTreeMap::new(),
         };
         for (k, value) in map.0.iter() {
-            let Some(prop) = props.and_then(|p| p.get(k.name.as_str())) else {
-                let takes = props
-                    .map(|p| p.keys().cloned().collect::<Vec<_>>().join(", "))
-                    .unwrap_or_default();
+            // A schema that names no arguments says nothing about them.
+            let Some(props) = props else { break };
+            let Some(prop) = props.get(k.name.as_str()) else {
+                let takes = props.keys().cloned().collect::<Vec<_>>().join(", ");
                 self.say(
                     k.pos,
                     format!(
@@ -1461,5 +1490,11 @@ mod tests {
             "{:?}",
             began.elapsed()
         );
+    }
+
+    #[test]
+    fn a_field_given_to_a_map_later_can_be_read() {
+        assert!(messages("let m = #{};\nm[\"a\"] = 1;\nm.b = \"x\";\nm.a + m.b.len()").is_empty());
+        assert_eq!(messages("let m = #{};\nm.a = 1;\nm.c").len(), 1);
     }
 }

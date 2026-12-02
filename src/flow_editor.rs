@@ -204,6 +204,27 @@ impl App {
         self.refresh_script_tools();
     }
 
+    /// The editor's steps become a script that does the same (see
+    /// [`crate::workflow::to_script`]); kept as a draft like any change.
+    pub fn editor_to_script(&mut self) {
+        self.wf_confirm_script = false;
+        let Some(ed) = &mut self.wf_editor else {
+            return;
+        };
+        if ed.script.is_some() {
+            return;
+        }
+        let def = ed.draft("", 0).definition;
+        ed.script = Some(rune::TextEdit::new(crate::workflow::to_script::convert(
+            &def,
+        )));
+        ed.steps.clear();
+        self.wf_graph.selected = None;
+        self.refresh_script_tools();
+        self.check_script();
+        self.autosave();
+    }
+
     /// Opens the editor on a workflow copied as text (see [`crate::workflow::export`]), as a new
     /// one that is kept once it is changed. A name already in use gets a number; text that is not
     /// a workflow says why on the Workflows page.
@@ -290,6 +311,7 @@ impl App {
     /// Ends a test run still going and forgets the last one.
     fn reset_test(&mut self) {
         self.stop_test();
+        self.wf_confirm_script = false;
         self.wf_test = TestRun::default();
         // A workflow opened in the graph is fitted to the view and has nothing selected.
         self.wf_graph.selected = None;
@@ -1791,6 +1813,38 @@ mod tests {
         assert!(crate::flow_editor::reads_only("mcp__gh__list_issues"));
         assert!(!crate::flow_editor::reads_only("mcp__gh__create_issue"));
         assert!(!crate::flow_editor::reads_only("shell"));
+    }
+
+    #[test]
+    fn a_workflow_of_steps_can_become_a_script_that_runs_the_same() {
+        let db = TempDb::new();
+        let mut app = on_the_page(&db);
+        app.new_workflow();
+        pick_me(&mut app);
+        app.editor_add(&Vec::new(), "Tool");
+        set(
+            &mut app,
+            &Target::Param(top(0), "command".into(), ArgKind::Text),
+            "echo hi",
+        );
+        app.autosave();
+        app.test_editor();
+        let before = app.wf_test.result.as_ref().unwrap().output.clone();
+        app.editor_to_script();
+        let ed = app.wf_editor.as_ref().unwrap();
+        assert!(ed.steps.is_empty());
+        let code = ed.script.as_ref().unwrap().text.clone();
+        assert!(code.contains("shell(#{ command: \"echo hi\" })"), "{code}");
+        let kept = &app
+            .workflows
+            .iter()
+            .find(|w| Some(&w.id) == ed.workflow.as_ref())
+            .unwrap()
+            .definition;
+        assert!(kept.is_script() && kept.steps.is_empty());
+        app.test_editor();
+        let after = &app.wf_test.result.as_ref().unwrap();
+        assert_eq!(after.output, before, "{:?}", after.ending);
     }
 
     #[test]
