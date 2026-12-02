@@ -223,6 +223,24 @@ pub fn uses(src: &str) -> Uses {
     got
 }
 
+/// Whether `src` calls `ask` anywhere: a script an agent runs at once may not.
+pub fn calls_ask(src: &str) -> bool {
+    let Ok(ast) = PARSER.compile(src) else {
+        return false;
+    };
+    let mut found = false;
+    ast.walk(&mut |path: &[rhai::ASTNode]| {
+        if let Some(rhai::ASTNode::Expr(rhai::Expr::FnCall(call, _))) = path.last()
+            && call.namespace.path.is_empty()
+            && call.name == ASK
+        {
+            found = true;
+        }
+        !found
+    });
+    found
+}
+
 /// The text written for `key` in a call's argument map, when it is written out.
 pub(super) fn arg_text(call: &rhai::FnCallExpr, key: &str) -> Option<String> {
     let Some(rhai::Expr::Map(map, _)) = call.args.first() else {

@@ -149,13 +149,13 @@ const SCRIPT_RESULT: usize = 8_000;
 pub(crate) fn script_spec() -> crate::completion::ToolSpec {
     crate::completion::ToolSpec {
         name: crate::tools::SCRIPT.into(),
-        description: "Run steps on your own and get back only what the last one gives. Use it instead of calling tools one by one whenever you would fetch, read or list many things and then filter or judge them: what the steps read never enters your context. `steps` is a list of {\"id\", \"kind\", \"bind\"?, ...}. Kinds: `tool` {tool, args} calls a tool by name (shell, web_fetch, read_file, write_file, edit_file, delegate, an mcp__ tool, or while TypeSafe is connected typesafe_yes_no {content, question}, a quick yes/no with `yes_probability`); `code` {script} runs a Rhai script, its last value is the result; `generate` {instruction, reply?: [{name, kind: text|number|yes_no|list}]} asks the model one narrow thing; `decide` {question, options, input?}; `for_each` {over, as?, collect?, steps} (`collect` is an expression over the round's values for what each round gives instead of its last step's value); `parallel` {branches: [{name, steps}]}; `if` {cond, then, else}; `set` {values}; `try` {steps, retries?, catch?}. `bind` names a step's result (it is the step's `id` when you leave it out); later steps read it as {{name}} or {{name.field}} in text (`args` values such as \"id\": \"{{msg.id}}\", and `instruction`), and as plain `name` or `name.field` in Rhai fields (`over`, `cond`, `script`). Rhai is not JavaScript: declare with `let`, use `.len()` not `.length`, `.push(x)`, closures `|h| h.name == \"Subject\"` not `=>`, `if x != () {}` not `?.` or `||` defaults, and `for item in list { ... }`. In `for_each`, `item` is the current one. For a big list: `tool` to fetch, `code` to drop what plainly does not matter, `for_each` with a yes_no `generate` for what needs judgment, `code` to collect. End with a `code` step that returns a short result: the last step's value is all you get, cut at 8,000 characters. It cannot ask the person; a step a rule questions waits for them as usual.".into(),
+        description: "Run steps on your own and get back only what the last one gives. Use it instead of calling tools one by one whenever you would fetch, read or list many things and then filter or judge them: what the steps read never enters your context. `steps` is a list of {\"id\", \"kind\", \"bind\"?, ...}. Kinds: `tool` {tool, args} calls a tool by name (shell, web_fetch, read_file, write_file, edit_file, delegate, an mcp__ tool, or while TypeSafe is connected typesafe_yes_no {content, question}, a quick yes/no with `yes_probability`); `code` {script} runs a Rhai script, its last value is the result; `generate` {instruction, reply?: [{name, kind: text|number|yes_no|list}]} asks the model one narrow thing; `decide` {question, options, input?}; `for_each` {over, as?, collect?, steps} (`collect` is an expression over the round's values for what each round gives instead of its last step's value); `parallel` {branches: [{name, steps}]}; `if` {cond, then, else}; `set` {values}; `try` {steps, retries?, catch?}. `bind` names a step's result (it is the step's `id` when you leave it out); later steps read it as {{name}} or {{name.field}} in text (`args` values such as \"id\": \"{{msg.id}}\", and `instruction`), and as plain `name` or `name.field` in Rhai fields (`over`, `cond`, `script`). Rhai is not JavaScript: declare with `let`, use `.len()` not `.length`, `.push(x)`, closures `|h| h.name == \"Subject\"` not `=>`, `if x != () {}` not `?.` or `||` defaults, and `for item in list { ... }`. In `for_each`, `item` is the current one. For a big list: `tool` to fetch, `code` to drop what plainly does not matter, `for_each` with a yes_no `generate` for what needs judgment, `code` to collect. End with a `code` step that returns a short result: the last step's value is all you get, cut at 8,000 characters. It cannot ask the person; a step a rule questions waits for them as usual. Instead of `steps` you may send `code`: the same work as one Rhai script, where tools are functions taking a map (`let found = mcp::gmail::search(#{ query: \"is:unread\" });`, `shell(#{ command: \"ls\" })`), `generate(\"instruction\", data)` and `decide(\"question\", [\"a\", \"b\"], input)` reach the model, `tool(\"exact_name\", #{..})` a tool whose name has a dash, and the last value is the result. It cannot use `ask`.".into(),
         schema: json!({
             "type": "object",
             "properties": {
-                "steps": {"type": "array", "items": {"type": "object"}, "description": "The steps, run in order."}
-            },
-            "required": ["steps"]
+                "steps": {"type": "array", "items": {"type": "object"}, "description": "The steps, run in order."},
+                "code": {"type": "string", "description": "Or the work as one Rhai script, instead of steps."}
+            }
         }),
     }
 }
@@ -163,6 +163,9 @@ pub(crate) fn script_spec() -> crate::completion::ToolSpec {
 /// A line saying what a script is, for lists: its steps.
 pub(crate) fn script_summary(args: &str) -> String {
     let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+    if let Some(code) = v.get("code").and_then(Value::as_str) {
+        return format!("{} lines of code", code.lines().count());
+    }
     let steps = v.get("steps").and_then(Value::as_array);
     match steps {
         Some(steps) => format!("{} steps", steps.len()),
@@ -175,6 +178,23 @@ pub(crate) fn script_summary(args: &str) -> String {
 fn parse_script(args: &str) -> Result<Definition, String> {
     let v: Value =
         serde_json::from_str(args).map_err(|_| "the arguments were not JSON.".to_owned())?;
+    if let Some(code) = v
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|c| !c.trim().is_empty())
+    {
+        if crate::workflow::script::calls_ask(code) {
+            return Err(
+                "a script cannot use ask: it runs at once, with nobody to answer.".to_owned(),
+            );
+        }
+        let def = Definition {
+            script: code.to_owned(),
+            ..Definition::default()
+        };
+        crate::workflow::definition::validate(&def).map_err(|bad| bad.join(" "))?;
+        return Ok(def);
+    }
     // Some models send the list as text holding JSON; it is read as the list it holds.
     let mut steps = match v.get("steps") {
         Some(Value::String(text)) => serde_json::from_str(text).map_err(|e| bad_json(text, &e))?,
@@ -1549,7 +1569,29 @@ impl App {
         let Some(agent_id) = self.roster.owner_of(sid).map(|a| a.id.clone()) else {
             return;
         };
-        let def = parse_script(args);
+        let tools = self.build_script_tools();
+        let def = parse_script(args).and_then(|def| {
+            if !def.is_script() {
+                return Ok(def);
+            }
+            // What the check finds is said before anything runs, so the model can mend it.
+            let result = |t: &str| self.script_result(t);
+            let known = crate::workflow::script_check::Known {
+                tools: &tools,
+                result: &result,
+                inputs: crate::workflow::script_check::Ty::Obj(Default::default(), true),
+            };
+            let found = crate::workflow::script_check::check(&def.script, &known).problems;
+            if found.is_empty() {
+                Ok(def)
+            } else {
+                let lines: Vec<String> = found.iter().map(ToString::to_string).collect();
+                Err(format!(
+                    "the code has problems, nothing ran: {}",
+                    lines.join("; ")
+                ))
+            }
+        });
         let prepared = def.and_then(|def| {
             let mut prep = self.prep_run(
                 &def,
@@ -3158,6 +3200,61 @@ mod tests {
             "what the steps read stays out of the chat: {second}"
         );
         assert!(app.commands.is_empty() && !app.busy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_may_be_rhai_code_checked_before_it_runs() {
+        let db = TempDb::new();
+        let code = "let out = shell(#{ command: \"printf 'noi''se\\nkeep-two'\" });\nout.stdout.split(\"\\n\").filter(|l| l.starts_with(\"keep\"))";
+        let (mut app, seen) = app_with_server(
+            &db,
+            vec![
+                (200, EVENTS, call_stream("script", json!({ "code": code }))),
+                (200, EVENTS, text_stream("Done.")),
+            ],
+        );
+        app.composer.edit = TextEdit::new("filter it");
+        app.send();
+        let _ = seen
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a request");
+        let second = seen
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a request");
+        assert!(
+            second.contains("keep-two") && !second.contains("noise"),
+            "{second}"
+        );
+        // Code the check finds wrong is refused before anything runs, saying what is wrong.
+        let db = TempDb::new();
+        let (mut app, seen) = app_with_server(
+            &db,
+            vec![
+                (
+                    200,
+                    EVENTS,
+                    call_stream("script", json!({ "code": "shell(#{ comand: \"ls\" })" })),
+                ),
+                (200, EVENTS, text_stream("Sorry.")),
+            ],
+        );
+        app.composer.edit = TextEdit::new("go");
+        app.send();
+        let _ = seen
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a request");
+        let told = seen
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a request");
+        assert!(
+            told.contains("nothing ran") && told.contains("comand"),
+            "{told}"
+        );
+        assert_eq!(
+            parse_script(&json!({"code": "ask(\"ok?\")"}).to_string()).unwrap_err(),
+            "a script cannot use ask: it runs at once, with nobody to answer."
+        );
     }
 
     #[test]

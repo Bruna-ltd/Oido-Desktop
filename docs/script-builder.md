@@ -4,7 +4,7 @@ A workflow can be written as code: a Rhai script whose tool calls are typed, che
 before it runs, and gated like every other tool call. It is a second way to write a workflow, for
 people who would rather type than stack cards.
 
-Status: agreed 2026-12-02 (interview). **P1, P2 built**; P3 in progress (`ask` / `wait`, steps → script, Ask AI built) on `feat/script-builder`. Builds on
+Status: agreed 2026-12-02 (interview). **P1–P3 built** on `feat/script-builder` (no PR yet). Builds on
 `docs/workflow-builder.md`; read that and `src/workflow/mod.rs` first.
 
 ## What exists today
@@ -153,6 +153,10 @@ branches. Anything not known is `any` and never an error, so the checker never b
   one-line signatures (first 150), the inputs, the code, its problems and what was asked; its code
   is checked and asked for again (3 tries) while problems remain. It replaces the code as one
   edit, so one Undo takes it back. "Fix problems" asks with no instruction.
+- The agent's `script` tool takes `code` (Rhai) as well as `steps`. Code is checked against the
+  tools before it runs and refused with the problems ("nothing ran"); `ask` is refused. The
+  list-and-judge prompts still show the `steps` form, which they are tuned on.
+- Chat → script is a chat saved as a workflow (as before), then "Write it as a script…".
 
 ## Risks
 

@@ -851,7 +851,7 @@ impl App {
     /// The tools a script may call, with what they take, as the agent running it would see them.
     /// Built from one list of every tool; costly with many MCP tools, so the editor keeps it (see
     /// [`App::refresh_script_tools`]).
-    fn build_script_tools(&self) -> Vec<ToolInfo> {
+    pub(crate) fn build_script_tools(&self) -> Vec<ToolInfo> {
         let specs: Vec<_> = self
             .all_tools()
             .into_iter()
