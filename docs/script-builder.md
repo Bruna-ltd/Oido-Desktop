@@ -129,8 +129,8 @@ branches. Anything not known is `any` and never an error, so the checker never b
 - Checker in `workflow/script_check.rs`: `Ty` (closed maps from shell / map literals / schemas with
   `additionalProperties: false`; open from learned results), walk over the main body; the script's
   own `fn` bodies get only the plain call check (Rhai does not expose them).
-- Completion and the call help dock in a strip under the code box, not at the caret: Rune cannot
-  anchor a popup to the caret. Keys: ↑↓, Tab/Return, Esc; Tab without a list indents, Return
+- Completion and the call help hang in a card at the caret: an empty mark is placed where the caret
+  is drawn (lines measured as they wrap) and the card is anchored to it. Keys: ↑↓, Tab/Return, Esc; Tab without a list indents, Return
   keeps the indent.
 - Learned result shapes live for the session (`App::wf_shapes`), from test and dry runs.
 - Dry run: MCP tools count as reads by name (`get_`, `list_`, `search_`, …); everything else that

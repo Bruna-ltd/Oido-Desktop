@@ -265,7 +265,7 @@ fn graph(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
                                 .min_h(0.0)
                                 .gap(12.0)
                                 .child(match &ed.script {
-                                    Some(code) => script_view(s, ed, code, k),
+                                    Some(code) => script_view(s, ed, code, k, layer),
                                     None => workflow_graph::view(s, ed, k, layer),
                                 })
                                 .children(super::workflow_logs::panel(s, ed, k)),
@@ -277,10 +277,10 @@ fn graph(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
     page
 }
 
-/// A script workflow's code: coloured as Rust (Rhai reads much the same), with what the checker
-/// found underlined (the list is with the settings), and under it the call the caret is in and
-/// the ways to finish what is typed. Checked again as it is typed.
-fn script_view(s: &App, ed: &Editor, code: &TextEdit, k: &Kit) -> El {
+/// A script workflow's code: coloured as Rust (Rhai reads much the same), numbered, with what
+/// the checker found underlined (the list is with the settings). At the caret hangs a card with
+/// the call it is in and the ways to finish what is typed. Checked again as it is typed.
+fn script_view(s: &App, ed: &Editor, code: &TextEdit, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let style = k.ty.mono.lh(20.0);
     let src = code.text.as_str();
@@ -295,59 +295,110 @@ fn script_view(s: &App, ed: &Editor, code: &TextEdit, k: &Kit) -> El {
         }
         spans.push(rune::Span::new(start, end).underline(c.danger.icon));
     }
-    col()
-        .key("wfe-script")
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(8.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(14.0)
-                .py(12.0)
-                .radius(k.radius.md)
-                .fill(c.layer_01)
-                .border(
-                    1.0,
-                    if code.focused {
-                        c.border_strong
-                    } else {
-                        c.border_base
-                    },
-                )
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.0)
-                        .child(line_numbers(s, ed, code, style, k))
-                        .child(
-                            text_input(code, style)
-                                .key("wfe-script-code".to_owned())
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .on_layout_tx(|s: &mut App, [_, _, w, _], tx| {
-                                    if (s.wf_code_width - w).abs() > 0.5 {
-                                        s.wf_code_width = w;
-                                    } else {
-                                        tx.live_only();
-                                    }
-                                })
-                                .color(c.text_base)
-                                .caret(c.text_base, k.selection())
-                                .label("Script".to_owned())
-                                .spans(spans)
-                                .on_edit(|s: &mut App| s.editor_text(&Target::Script))
-                                .on_input_change(|s: &mut App, _| s.check_script())
-                                .on_input_key(|s: &mut App, key, _| s.script_key(key))
-                                .on_submit(|s: &mut App, _| s.script_newline()),
-                        ),
-                ),
-        )
-        .children(script_help(s, k))
+    let input = text_input(code, style)
+        .key("wfe-script-code".to_owned())
+        .w_full()
+        .on_layout_tx(|s: &mut App, [_, _, w, _], tx| {
+            if (s.wf_code_width - w).abs() > 0.5 {
+                s.wf_code_width = w;
+            } else {
+                tx.live_only();
+            }
+        })
+        .color(c.text_base)
+        .caret(c.text_base, k.selection())
+        .label("Script".to_owned())
+        .spans(spans)
+        .on_edit(|s: &mut App| s.editor_text(&Target::Script))
+        .on_input_change(|s: &mut App, _| s.check_script())
+        .on_input_key(|s: &mut App, key, _| s.script_key(key))
+        .on_submit(|s: &mut App, _| s.script_newline());
+    // The text and, over it, the mark at the caret the card hangs from.
+    let text_area =
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(input)
+            .child(caret_marker(code, style, s.wf_code_width));
+    let view = col().key("wfe-script").grow(1.0).min_h(0.0).child(
+        col()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(14.0)
+            .py(12.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(
+                1.0,
+                if code.focused {
+                    c.border_strong
+                } else {
+                    c.border_base
+                },
+            )
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .child(line_numbers(s, ed, code, style, k))
+                    .child(text_area),
+            ),
+    );
+    if let Some(help) = script_help(s, k) {
+        let card = rune_kit::popover::raised(k, help, k.radius.md);
+        layer.push(rune_kit::popover::anchored(
+            k,
+            card,
+            CARET,
+            rune_kit::Placement::BottomStart,
+            2.0,
+        ));
+    }
+    view
+}
+
+/// The key of the mark at the script's caret, which the help card hangs from.
+const CARET: &str = "wfe-script-caret";
+
+/// An empty mark where the caret is in the script, one line tall, for the help card to hang from.
+fn caret_marker(code: &TextEdit, style: rune::TextStyle, wide: f32) -> El {
+    let (x, y) = caret_at(&code.text, code.range().1, style, wide);
+    el().key(CARET).w(1.0).h(style.line_height).absolute(x, y)
+}
+
+/// Where byte `caret` of `src` is drawn, in points from the text's top left, when it is laid out
+/// `wide` points wide in `style`: the lines before it, each as tall as it wraps to, then its own
+/// line up to it.
+fn caret_at(src: &str, caret: usize, style: rune::TextStyle, wide: f32) -> (f32, f32) {
+    let row_h = style.line_height;
+    let height = |t: &str| {
+        if wide > 0.0 && !t.is_empty() {
+            rune::text::measure(t, &[], style, Some(wide)).1.max(row_h)
+        } else {
+            row_h
+        }
+    };
+    let head = &src[..caret.min(src.len())];
+    let line_start = head.rfind('\n').map_or(0, |i| i + 1);
+    let y: f32 = src[..line_start].split_terminator('\n').map(height).sum();
+    let mine = &head[line_start..];
+    let rows = height(mine);
+    // The caret's row starts after the last space that leaves the text before it on the rows
+    // above.
+    let mut row_start = 0;
+    if rows > row_h {
+        for (i, ch) in mine.char_indices().rev() {
+            if ch == ' ' && height(&mine[..i]) < rows {
+                row_start = i + 1;
+                break;
+            }
+        }
+    }
+    let x = rune::text::advance(&mine[row_start..], style);
+    (x, y + rows - row_h)
 }
 
 /// The script's line numbers, each as tall as its line is laid out (a long line wraps onto more
@@ -398,12 +449,10 @@ fn script_help(s: &App, k: &Kit) -> Option<El> {
     }
     let mut out = col()
         .key("wfe-script-help")
-        .w_full()
+        .w(360.0)
         .gap(6.0)
         .px(12.0)
-        .py(10.0)
-        .radius(k.radius.md)
-        .border(1.0, c.border_muted);
+        .py(10.0);
     if let Some(sig) = sig {
         let params = sig
             .params
