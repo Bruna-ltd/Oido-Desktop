@@ -1146,6 +1146,8 @@ pub struct Editor {
     /// What the checker found in the code as of the last check: problems to mark, and the names
     /// it binds, to finish.
     pub script_report: super::script_check::Report,
+    /// The tools the script may call, taken when it was opened or last checked.
+    pub script_tools: Vec<super::script_check::ToolInfo>,
     pub trigger: TriggerEdit,
     /// The live copy, kept so saving a draft does not lose it.
     published: Option<Published>,
@@ -1248,6 +1250,7 @@ impl Editor {
             steps: Vec::new(),
             script: None,
             script_report: Default::default(),
+            script_tools: Vec::new(),
             trigger: TriggerEdit::manual(),
             published: None,
             problems: Vec::new(),
@@ -1286,6 +1289,7 @@ impl Editor {
             steps: d.steps.iter().map(Node::from_step).collect(),
             script: d.is_script().then(|| TextEdit::new(d.script.clone())),
             script_report: Default::default(),
+            script_tools: Vec::new(),
             trigger: TriggerEdit::of(&d.trigger),
             published: w.published.clone(),
             problems: Vec::new(),

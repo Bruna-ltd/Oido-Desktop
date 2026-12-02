@@ -201,6 +201,7 @@ impl App {
         if let Some(ed) = &mut self.wf_editor {
             ed.script = Some(rune::TextEdit::new(crate::workflow::script::STARTER));
         }
+        self.refresh_script_tools();
     }
 
     /// Opens the editor on a workflow copied as text (see [`crate::workflow::export`]), as a new
@@ -232,6 +233,7 @@ impl App {
         self.wf_menu = None;
         self.reset_test();
         self.wf_editor = Some(ed);
+        self.refresh_script_tools();
     }
 
     /// The editor on saved workflow `w`, with the agents that list it, and the one last run
@@ -274,6 +276,8 @@ impl App {
         self.wf_menu = None;
         self.reset_test();
         self.wf_editor = Some(ed);
+        self.refresh_script_tools();
+        self.check_script();
     }
 
     pub fn cancel_editor(&mut self) {
@@ -682,6 +686,7 @@ impl App {
             Ok(()) => {
                 if let Some(w) = self.workflows.iter().find(|w| w.id == id) {
                     self.wf_editor = Some(self.editor_for(w));
+                    self.refresh_script_tools();
                 }
                 self.wf_graph.selected = None;
                 self.wf_notice = Some("Back to the published version.".to_owned());
@@ -716,6 +721,7 @@ impl App {
 
     /// Looks again at what is typed.
     pub fn check_editor(&mut self) {
+        self.refresh_script_tools();
         self.check_script();
         let Some(ed) = &mut self.wf_editor else {
             return;
@@ -731,35 +737,44 @@ impl App {
     }
 
     /// The tools a script may call, with what they take, as the agent running it would see them.
-    pub(crate) fn script_tools(&self) -> Vec<ToolInfo> {
-        let mut names = self.step_tools("");
-        names.push(crate::tools::DELEGATE.to_owned());
+    /// Built from one list of every tool; costly with many MCP tools, so the editor keeps it (see
+    /// [`App::refresh_script_tools`]).
+    fn build_script_tools(&self) -> Vec<ToolInfo> {
         let specs: Vec<_> = self
             .all_tools()
             .into_iter()
             .chain(crate::typesafe::specs())
             .collect();
+        let mut names = self.step_tools("");
+        names.push(crate::tools::DELEGATE.to_owned());
         names
             .into_iter()
             .filter_map(|name| {
-                let schema = self.step_tool_schema(&name).or_else(|| {
-                    specs
-                        .iter()
-                        .find(|t| t.name == name)
-                        .map(|t| t.schema.clone())
-                })?;
-                let description = specs
-                    .iter()
-                    .find(|t| t.name == name)
-                    .map(|t| t.description.clone())
-                    .unwrap_or_default();
+                let spec = specs.iter().find(|t| t.name == name);
+                let schema = if name == crate::tools::DELEGATE {
+                    self.step_tool_schema(&name)?
+                } else {
+                    spec?.schema.clone()
+                };
                 Some(ToolInfo {
+                    description: spec.map(|t| t.description.clone()).unwrap_or_default(),
                     name,
-                    description,
                     schema,
                 })
             })
             .collect()
+    }
+
+    /// Takes a fresh list of the tools a script may call into the editor: when a script is opened,
+    /// and on Check, in case servers changed since.
+    pub(crate) fn refresh_script_tools(&mut self) {
+        if self.wf_editor.as_ref().is_none_or(|ed| ed.script.is_none()) {
+            return;
+        }
+        let tools = self.build_script_tools();
+        if let Some(ed) = &mut self.wf_editor {
+            ed.script_tools = tools;
+        }
     }
 
     /// What a tool gives back, as far as is known: fixed for the built-in ones, else what it gave
@@ -797,16 +812,16 @@ impl App {
             return None;
         }
         let report = &self.wf_editor.as_ref()?.script_report;
-        script_check::complete(&code.text, caret, report, &self.script_tools())
+        let tools = &self.wf_editor.as_ref()?.script_tools;
+        script_check::complete(&code.text, caret, report, tools)
     }
 
     /// The call the caret is in, while the script's box has it.
     pub fn script_signature(&self) -> Option<script_check::Signature> {
         let code = self.script_code().filter(|c| c.focused)?;
         let caret = code.range().1;
-        script_check::signature(&code.text, caret, &self.script_tools(), &|t| {
-            self.script_result(t)
-        })
+        let tools = &self.wf_editor.as_ref()?.script_tools;
+        script_check::signature(&code.text, caret, tools, &|t| self.script_result(t))
     }
 
     /// A key in the script's box, before the box sees it: moving in and taking from the list of
@@ -900,10 +915,9 @@ impl App {
             .and_then(|ed| ed.script.as_ref().map(|c| (ed, c)))
         {
             Some((ed, code)) => {
-                let tools = self.script_tools();
                 let result = |t: &str| self.script_result(t);
                 let known = Known {
-                    tools: &tools,
+                    tools: &ed.script_tools,
                     result: &result,
                     inputs: input_types(ed),
                 };

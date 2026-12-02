@@ -1386,4 +1386,35 @@ mod tests {
         assert!(sig.call.starts_with("decide"));
         assert!(signature("let x = 1", 9, &tools(), &result).is_none());
     }
+
+    #[test]
+    fn a_keystroke_stays_cheap_with_many_tools_and_a_long_script() {
+        let mut many = tools();
+        for i in 0..500 {
+            many.push(ToolInfo {
+                name: format!("mcp__srv{}__tool_{i}", i % 20),
+                description: "A tool".into(),
+                schema: json!({"properties": {"q": {"type": "string"}}, "required": ["q"]}),
+            });
+        }
+        let line = "let r = shell(#{ command: \"ls\" }); let n = r.stdout.lines(); for f in n { f.len(); }\n";
+        let src = format!("{}let x = r.st", line.repeat(60));
+        let known = Known {
+            tools: &many,
+            result: &result,
+            inputs: Ty::Obj(BTreeMap::new(), true),
+        };
+        let began = std::time::Instant::now();
+        for _ in 0..10 {
+            let r = check(&src, &known);
+            let _ = complete(&src, src.len(), &r, &many);
+            let _ = signature(&src, src.len(), &many, &result);
+        }
+        // Ten keystrokes' work: generous, so only a blow-up fails it.
+        assert!(
+            began.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            began.elapsed()
+        );
+    }
 }
