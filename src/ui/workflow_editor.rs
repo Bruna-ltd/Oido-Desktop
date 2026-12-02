@@ -393,6 +393,7 @@ fn script_view(s: &App, ed: &Editor, code: &TextEdit, k: &Kit, layer: &mut Vec<E
                     .child(text_area),
             ),
     );
+    let view = view.child(ai_bar(s, ed, k));
     if let Some(help) = script_help(s, k) {
         let card = rune_kit::popover::raised(k, help, k.radius.md);
         layer.push(rune_kit::popover::anchored(
@@ -404,6 +405,83 @@ fn script_view(s: &App, ed: &Editor, code: &TextEdit, k: &Kit, layer: &mut Vec<E
         ));
     }
     view
+}
+
+/// "Ask AI" under the code: a box for what to write or change, and a button to fix what the check
+/// found, with what the AI last said.
+fn ai_bar(s: &App, ed: &Editor, k: &Kit) -> El {
+    let c = &k.c;
+    let ai = &s.wf_ai;
+    let mut buttons = row().gap(8.0).center_y();
+    if ai.running {
+        buttons = buttons.child(
+            text("The AI is writing…")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    } else {
+        buttons = buttons.child(
+            small("Ask AI", ButtonVariant::Outline)
+                .on_press(|s: &mut App| s.ask_script_ai(false))
+                .build(k)
+                .key("wfe-ai-ask"),
+        );
+        if !ed.script_report.problems.is_empty() {
+            buttons = buttons.child(
+                small("Fix problems", ButtonVariant::Ghost)
+                    .help("Have the AI fix what the check found")
+                    .on_press(|s: &mut App| s.ask_script_ai(true))
+                    .build(k)
+                    .key("wfe-ai-fix"),
+            );
+        }
+    }
+    let mut out = col().key("wfe-ai").w_full().gap(6.0).pt(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(k.radius.md)
+                    .border(
+                        1.0,
+                        if ai.asked.focused {
+                            c.border_strong
+                        } else {
+                            c.border_base
+                        },
+                    )
+                    .child(
+                        text_input(&ai.asked, crate::theme::ty::field(k))
+                            .key("wfe-ai-asked".to_owned())
+                            .w_full()
+                            .color(c.text_base)
+                            .placeholder(
+                                "Ask the AI to write or change the script".to_owned(),
+                                c.text_faint,
+                            )
+                            .caret(c.text_base, k.selection())
+                            .label("Ask the AI".to_owned())
+                            .on_edit(|s: &mut App| &mut s.wf_ai.asked)
+                            .on_submit(|s: &mut App, _| s.ask_script_ai(false)),
+                    ),
+            )
+            .child(buttons),
+    );
+    if let Some(note) = &ai.notice {
+        out = out.child(
+            text(note.clone())
+                .font(k.ty.caption())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    out
 }
 
 /// The key of the mark at the script's caret, which the help card hangs from.

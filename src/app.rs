@@ -183,6 +183,8 @@ pub struct App {
     pub wf_code_width: f32,
     /// "Write it as a script" was pressed and waits for the yes.
     pub wf_confirm_script: bool,
+    /// The script editor's "Ask AI".
+    pub wf_ai: crate::flow_editor::ScriptAi,
     pub wf_log_pick: Option<usize>,
     /// Stands in for a box that is no longer there when something is typed into it.
     pub wf_stray: TextEdit,
@@ -448,6 +450,7 @@ impl App {
             wf_dry: None,
             wf_code_width: 0.0,
             wf_confirm_script: false,
+            wf_ai: Default::default(),
             wf_log_pick: None,
             wf_stray: TextEdit::new(""),
             wf_stray_timing: crate::schedules::form::TimingForm::new(),

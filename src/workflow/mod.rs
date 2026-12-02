@@ -15,6 +15,7 @@ pub mod expr;
 pub mod layout;
 pub mod pause;
 pub mod script;
+pub mod script_ai;
 pub mod script_check;
 pub mod template;
 pub mod to_script;

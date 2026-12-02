@@ -73,6 +73,14 @@ pub fn reads_only(tool: &str) -> bool {
         })
 }
 
+/// The script editor's "Ask AI": what is asked, whether it is at work, and what it last said.
+#[derive(Default)]
+pub struct ScriptAi {
+    pub asked: TextEdit,
+    pub running: bool,
+    pub notice: Option<String>,
+}
+
 /// The editor's test run of the workflow as it stands, saved or not.
 #[derive(Default)]
 pub struct TestRun {
@@ -204,6 +212,87 @@ impl App {
         self.refresh_script_tools();
     }
 
+    /// Has the runner's model write or change the script: what is typed in the Ask AI box, or with
+    /// `fix` only the problems. Its code is checked, and asked for again while it has problems; it
+    /// replaces the code as one change, so Undo takes it back.
+    pub fn ask_script_ai(&mut self, fix: bool) {
+        if self.wf_ai.running {
+            return;
+        }
+        let Some(code) = self.script_code().map(|c| c.text.clone()) else {
+            return;
+        };
+        let asked = if fix {
+            String::new()
+        } else {
+            self.wf_ai.asked.text.trim().to_owned()
+        };
+        if asked.is_empty() && !fix {
+            self.wf_ai.notice = Some("Say what to write or change.".to_owned());
+            return;
+        }
+        let prep = match self.editor_runner().and_then(|id| self.prepare_model(&id)) {
+            Ok(p) => p,
+            Err(why) => {
+                self.wf_ai.notice = Some(why);
+                return;
+            }
+        };
+        let Some(ed) = &self.wf_editor else { return };
+        let tools = ed.script_tools.clone();
+        let inputs_ty = input_types(ed);
+        let inputs: Vec<String> = match &inputs_ty {
+            Ty::Obj(f, _) => f.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        let shapes = self.wf_shapes.clone();
+        self.wf_ai.running = true;
+        self.wf_ai.notice = None;
+        self.spawn(
+            move || {
+                let cancel = AtomicBool::new(false);
+                let model = |system: &str, message: &str| {
+                    crate::flows::ask(&prep, &cancel, system, message).map(|c| c.text)
+                };
+                let result = |t: &str| {
+                    script_check::builtin_result(t)
+                        .or_else(|| shapes.get(t).cloned())
+                        .unwrap_or(Ty::Any)
+                };
+                let known = Known {
+                    tools: &tools,
+                    result: &result,
+                    inputs: inputs_ty,
+                };
+                crate::workflow::script_ai::write(&model, &code, &asked, &known, &inputs)
+            },
+            move |app, written| {
+                app.wf_ai.running = false;
+                match written {
+                    Ok((code, left)) => {
+                        let edit = app.editor_text(&Target::Script);
+                        let end = edit.text.len();
+                        edit.set_selection(0, end);
+                        edit.insert(&code);
+                        app.wf_ai.asked = TextEdit::new("");
+                        app.wf_ai.notice = Some(if left.is_empty() {
+                            "The AI wrote the script. Undo takes it back.".to_owned()
+                        } else {
+                            format!(
+                                "The AI wrote the script, with {} problem{} left. Undo takes it back.",
+                                left.len(),
+                                if left.len() == 1 { "" } else { "s" }
+                            )
+                        });
+                        app.check_script();
+                        app.autosave();
+                    }
+                    Err(why) => app.wf_ai.notice = Some(why),
+                }
+            },
+        );
+    }
+
     /// The editor's steps become a script that does the same (see
     /// [`crate::workflow::to_script`]); kept as a draft like any change.
     pub fn editor_to_script(&mut self) {
@@ -312,6 +401,7 @@ impl App {
     fn reset_test(&mut self) {
         self.stop_test();
         self.wf_confirm_script = false;
+        self.wf_ai.notice = None;
         self.wf_test = TestRun::default();
         // A workflow opened in the graph is fitted to the view and has nothing selected.
         self.wf_graph.selected = None;
@@ -1845,6 +1935,65 @@ mod tests {
         app.test_editor();
         let after = &app.wf_test.result.as_ref().unwrap();
         assert_eq!(after.output, before, "{:?}", after.ending);
+    }
+
+    #[test]
+    fn the_ai_rewrites_the_script_as_one_change_that_undo_takes_back() {
+        use crate::testing::{EVENTS, text_stream};
+        let db = TempDb::new();
+        let (mut app, seen) = app_with_server(
+            &db,
+            vec![(
+                200,
+                EVENTS,
+                text_stream("```rhai\nshell(#{ command: \"pwd\" }).stdout\n```"),
+            )],
+        );
+        app.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
+        app.go(Route::Workflows);
+        app.new_script();
+        pick_me(&mut app);
+        app.ask_script_ai(false);
+        assert_eq!(
+            app.wf_ai.notice.as_deref(),
+            Some("Say what to write or change.")
+        );
+        app.wf_ai.asked = TextEdit::new("print the folder");
+        app.ask_script_ai(false);
+        let code = &app
+            .wf_editor
+            .as_ref()
+            .unwrap()
+            .script
+            .as_ref()
+            .unwrap()
+            .text;
+        assert_eq!(
+            code, "shell(#{ command: \"pwd\" }).stdout\n",
+            "{:?}",
+            app.wf_ai.notice
+        );
+        assert!(app.wf_ai.notice.as_deref().unwrap().contains("Undo"));
+        app.editor_text(&Target::Script).undo();
+        let back = &app
+            .wf_editor
+            .as_ref()
+            .unwrap()
+            .script
+            .as_ref()
+            .unwrap()
+            .text;
+        assert_eq!(
+            back,
+            crate::workflow::script::STARTER,
+            "one undo brings the old code back"
+        );
+        let sent: Vec<String> = seen.try_iter().collect();
+        assert!(
+            sent.iter()
+                .any(|r| r.contains("print the folder") && r.contains("tools:")),
+            "{sent:?}"
+        );
     }
 
     #[test]
