@@ -857,6 +857,13 @@ impl App {
         let mut names: Vec<String> = Vec::new();
         let defs = std::iter::once(def).chain(others.iter().map(|w| &w.definition));
         for d in defs {
+            if d.is_script() {
+                for who in crate::workflow::script::uses(&d.script).agents {
+                    if !names.iter().any(|n| n.eq_ignore_ascii_case(&who)) {
+                        names.push(who);
+                    }
+                }
+            }
             crate::workflow::definition::each_step(&d.steps, &mut |s| {
                 if s.tool.as_deref() == Some(crate::tools::DELEGATE)
                     && let Some(who) = s

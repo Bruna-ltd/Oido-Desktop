@@ -197,7 +197,34 @@ fn check_call(
         }
         _ => return say(pos, format!("there is no module {}", path.join("::"))),
     }
+    if path.is_empty()
+        && matches!(call.name.as_str(), TOOL | RUN_FLOW)
+        && !matches!(call.args.first(), Some(rhai::Expr::StringConstant(..)))
+    {
+        return say(
+            pos,
+            format!(
+                "write the name {} takes out in quotes, so the run can have it ready",
+                call.name
+            ),
+        );
+    }
+    if path.is_empty() && call.name == TOOL {
+        if let Some(rhai::Expr::StringConstant(t, _)) = call.args.first()
+            && schema(t).is_none()
+        {
+            say(pos, format!("there is no tool {t}"));
+        }
+        return;
+    }
     let Some(tool) = tool_of(call) else { return };
+    if tool == crate::tools::DELEGATE && arg_text(call, "agent").is_none() {
+        say(
+            pos,
+            "write the team member's name out in quotes: delegate(#{ agent: \"Name\", task: .. })"
+                .to_owned(),
+        );
+    }
     let Some(schema) = schema(&tool) else {
         return say(pos, format!("there is no tool {tool}"));
     };
@@ -277,6 +304,67 @@ fn plain(kind: &str) -> &str {
 
 fn fits(want: &str, got: &str) -> bool {
     want == got || (want == "number" && got == "integer")
+}
+
+/// What a script calls, as far as its code says: the tools, the workflows `run_flow` names and
+/// the team members `delegate` hands to, each once, so a run can have them ready. Names that are
+/// not written out cannot be known here; [`check`] asks for them to be.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Uses {
+    pub tools: Vec<String>,
+    pub flows: Vec<String>,
+    pub agents: Vec<String>,
+}
+
+pub fn uses(src: &str) -> Uses {
+    let mut got = Uses::default();
+    let Ok(ast) = PARSER.compile(src) else {
+        return got;
+    };
+    let add = |list: &mut Vec<String>, name: String| {
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+            list.push(name);
+        }
+    };
+    ast.walk(&mut |path: &[rhai::ASTNode]| {
+        let Some(rhai::ASTNode::Expr(rhai::Expr::FnCall(call, _))) = path.last() else {
+            return true;
+        };
+        let first_text = match call.args.first() {
+            Some(rhai::Expr::StringConstant(t, _)) => Some(t.trim().to_owned()),
+            _ => None,
+        };
+        if let Some(tool) = tool_of(call) {
+            if tool == crate::tools::DELEGATE
+                && let Some(who) = arg_text(call, "agent")
+            {
+                add(&mut got.agents, who);
+            }
+            add(&mut got.tools, tool);
+        } else if call.namespace.path.is_empty() {
+            match (call.name.as_str(), first_text) {
+                (TOOL, Some(t)) => add(&mut got.tools, t),
+                (RUN_FLOW, Some(w)) => add(&mut got.flows, w),
+                _ => {}
+            }
+        }
+        true
+    });
+    got
+}
+
+/// The text written for `key` in a call's argument map, when it is written out.
+fn arg_text(call: &rhai::FnCallExpr, key: &str) -> Option<String> {
+    let Some(rhai::Expr::Map(map, _)) = call.args.first() else {
+        return None;
+    };
+    map.0
+        .iter()
+        .find(|(k, _)| k.name == key)
+        .and_then(|(_, v)| match v {
+            rhai::Expr::StringConstant(t, _) => Some(t.trim().to_owned()),
+            _ => None,
+        })
 }
 
 /// The `mcp` module a script needs: one function for each `mcp::server::tool` it calls.
@@ -873,5 +961,25 @@ mod tests {
         assert_eq!(found[3], "line 3: there is no tool mcp__gh__nope");
         assert_eq!(found[4], "line 4: there is no module foo");
         assert_eq!(check("let x = ;", &schema)[0].line, 1);
+        let named = check("let w = \"x\"; run_flow(w); tool(\"gone\", #{})", &schema);
+        assert_eq!(named.len(), 2, "{named:?}");
+    }
+
+    #[test]
+    fn what_a_script_calls_is_read_from_its_code() {
+        let src = r#"
+            shell(#{ command: "ls" }); shell(#{ command: "pwd" });
+            mcp::gh::list(#{});
+            tool("mcp__x__get-one", #{});
+            delegate(#{ agent: "News Team", task: "rank" });
+            run_flow("Daily"); run_flow("daily");
+        "#;
+        let u = uses(src);
+        assert_eq!(
+            u.tools,
+            ["shell", "mcp__gh__list", "mcp__x__get-one", "delegate"]
+        );
+        assert_eq!(u.flows, ["Daily"]);
+        assert_eq!(u.agents, ["News Team"]);
     }
 }

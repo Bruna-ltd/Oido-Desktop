@@ -1006,6 +1006,9 @@ pub fn reads(s: &Step) -> BTreeSet<String> {
 
 /// The workflows a definition runs, by the name each step gives, without repeats.
 pub fn flows_used(def: &Definition) -> Vec<String> {
+    if def.is_script() {
+        return super::script::uses(&def.script).flows;
+    }
     let mut seen: Vec<String> = Vec::new();
     each_step(&def.steps, &mut |s| {
         if s.kind == FLOW
@@ -1024,6 +1027,9 @@ pub fn flows_used(def: &Definition) -> Vec<String> {
 
 /// The tools a definition calls, without repeats.
 pub fn tools_used(def: &Definition) -> Vec<String> {
+    if def.is_script() {
+        return super::script::uses(&def.script).tools;
+    }
     let mut seen = Vec::new();
     each_step(&def.steps, &mut |s| {
         if let Some(t) = &s.tool
