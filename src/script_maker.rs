@@ -231,7 +231,7 @@ impl App {
         };
         if !wrong.is_empty() {
             let why = format!("The code still has problems:\n{}", wrong.join("\n"));
-            return self.make_again(job, draft, why);
+            return self.make_again(job, draft, (why.clone(), why));
         }
         let def = Definition {
             script: draft.code.clone(),
@@ -254,7 +254,10 @@ impl App {
         })();
         let (prep, inputs) = match ready {
             Ok(r) => r,
-            Err(why) => return self.make_again(job, draft, format!("It cannot run: {why}")),
+            Err(why) => {
+                let why = format!("It cannot run: {why}");
+                return self.make_again(job, draft, (why.clone(), why));
+            }
         };
         let cancel = Arc::clone(&job.cancel);
         let round = job.round + 1;
@@ -296,9 +299,10 @@ impl App {
                 Finish::Stopped("Stopped while the script was tested.".into()),
             );
         }
-        let report = make_script::report(&job.goal, &o);
+        let full = make_script::report(&job.goal, &o, make_script::FOR_WRITER);
+        let report = make_script::report(&job.goal, &o, make_script::FOR_JUDGE);
         if o.ending != Ending::Succeeded {
-            return self.make_again(job, draft, report);
+            return self.make_again(job, draft, (full, report));
         }
         self.make_stage(&job, "Judging the test against the goal…".to_owned());
         self.spawn(
@@ -311,25 +315,31 @@ impl App {
                         .map(|r| make_script::yes(&r)),
                 };
                 job.usage.add(used.into_inner());
-                (job, draft, o, report, score)
+                (job, draft, o, full, report, score)
             },
-            |app, (job, draft, o, report, score)| match score {
+            |app, (job, draft, o, full, report, score)| match score {
                 Err(why) => app.make_failed(job, &format!("The test could not be judged: {why}")),
                 Ok(p) if p >= PASS => app.make_save(job, draft, &o, p),
-                Ok(p) => app.make_again(
-                    job,
-                    draft,
-                    format!("{report}\nJudged {p:.2} (it needs {PASS}): it does not do the goal well enough."),
-                ),
+                Ok(p) => {
+                    let verdict = format!(
+                        "Judged {p:.2} (it needs {PASS}): it does not do the goal well enough."
+                    );
+                    app.make_again(
+                        job,
+                        draft,
+                        (format!("{full}\n{verdict}"), format!("{report}\n{verdict}")),
+                    );
+                }
             },
         );
     }
 
-    /// Writes it again with what went wrong, while rounds are left.
-    fn make_again(&mut self, mut job: Making, draft: Draft, wrong: String) {
+    /// Writes it again with what went wrong, while rounds are left. `wrong` is said in full for
+    /// the writer and short for the agent, should it be the last.
+    fn make_again(&mut self, mut job: Making, draft: Draft, (wrong, short): (String, String)) {
         job.round += 1;
         if job.round >= ROUNDS {
-            let why = format!("after {ROUNDS} tries it still did not work. Last: {wrong}");
+            let why = format!("after {ROUNDS} tries it still did not work. Last: {short}");
             return self.make_failed(job, &why);
         }
         job.last = Some((draft, wrong));

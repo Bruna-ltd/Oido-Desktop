@@ -24,8 +24,12 @@ const TRIES: usize = 3;
 const AT_ONCE: usize = 8;
 /// What a faked call gives in the test, so the judge and the writer can tell it was not made.
 pub const FAKED: &str = "[test: not run, because it would change something]";
-/// The most of a run's result and of each call's output the judge and the writer are shown.
-const SHOWN: usize = 1500;
+/// The most of each call's output the writer is shown in a [`report`]: enough to see a page's shape.
+pub const FOR_WRITER: usize = 1500;
+/// The most the judge and the agent are shown: what came out matters to them, not the page.
+pub const FOR_JUDGE: usize = 300;
+/// The most of the run's result a report shows.
+const RESULT: usize = 3000;
 
 /// Asks TypeSafe a yes/no question about `content`: the probability of yes.
 pub type YesNo<'a> = &'a (dyn Fn(&str, &str) -> Result<f64, String> + Sync);
@@ -124,6 +128,8 @@ How scripts work:
 - Helpers: lines(), trimmed(), split(), parse_json(), to_json(), matches(pattern), quoted(value) for a value put into a shell command.
 - Rhai: declare with let; strings in backticks interpolate ${x}; use .len() not .length; closures are |x| x + 1; for x in list { }; try { } catch (e) { }; no ?. or ||-defaults.
 - Prefer web_fetch, read_file and MCP tools to shell; use shell only for what no other tool does.
+- Call only the functions above, tools listed, and Rhai's own string, array and map methods. There is no regex extraction and no HTML parser: to pick items out of a page (headlines, prices, links), give the page to generate with an exact instruction ("List the 10 newest headlines on this page, one per line, nothing else") and work on its lines.
+- The result must hold what the goal asks for (the items themselves, not only a sentence about them), short and readable.
 Write names of workflows, tools and team members out in quotes."#;
 
 /// What the writer starts from.
@@ -265,12 +271,15 @@ pub fn defaults(draft: &Draft) -> Value {
 }
 
 /// What a test run did, for the judge and the writer: the goal, its result or failure, and each
-/// call, the faked ones said to be.
-pub fn report(goal: &str, o: &Outcome) -> String {
-    let clip = |s: &str| crate::runs::clip(s.trim(), SHOWN).0;
+/// call, the faked ones said to be, with up to `per_call` characters of each one's output.
+pub fn report(goal: &str, o: &Outcome, per_call: usize) -> String {
+    let clip = |s: &str| crate::runs::clip(s.trim(), per_call).0;
     let mut r = format!("GOAL: {}\n", goal.trim());
     match &o.ending {
-        Ending::Succeeded => r.push_str(&format!("RESULT:\n{}\n", clip(&o.output))),
+        Ending::Succeeded => r.push_str(&format!(
+            "RESULT:\n{}\n",
+            crate::runs::clip(o.output.trim(), RESULT).0
+        )),
         Ending::Failed { step, error } => r.push_str(&format!("FAILED at {step}: {error}\n")),
         Ending::Waiting { step, .. } => r.push_str(&format!("STOPPED at {step}, which waits\n")),
         Ending::Stopped => r.push_str("STOPPED\n"),
@@ -401,7 +410,7 @@ mod tests {
             steps: vec![step("line 1", "<html>"), step("line 2", FAKED)],
             ..crate::workflow::script::empty()
         };
-        let r = report("news", &o);
+        let r = report("news", &o, FOR_JUDGE);
         assert!(r.contains("RESULT:\n3 stories"), "{r}");
         assert!(r.contains("line 2: call line 2 → faked in the test"), "{r}");
         assert_eq!((yes("Yes."), yes("no"), yes("**yes**")), (1.0, 0.0, 1.0));

@@ -232,6 +232,20 @@ told which calls were faked.
   validation and a trigger's schedule work as from the editor; if publishing fails the agent is told
   it was kept as a draft.
 
+### P4.3 first live run (Script Kitty, local model, 2026-12-03)
+
+The agent now calls `make_script` (3 times), each run all 3 rounds, nothing saved. Seen: a working
+script judged 0.64 (it gave one sentence, not the headlines); `regex_extract(...)`, a function that
+does not exist, failing only in the test; the judge and the agent shown pages of site menus. Fixed:
+
+- The checker flags calls to functions and methods that do not exist (`there is no function x`,
+  `there is no method .length()`), from the runner engine's own list (rhai `metadata` feature),
+  so the writer mends them in its tries instead of losing a round.
+- `report` takes how much of each call to show: 1500 characters for the writer, 300 for the judge
+  and for what the agent is told.
+- The writer is told there is no regex extraction or HTML parser (use `generate` to pick items out of
+  a page) and that the result must hold the items the goal asks for.
+
 ### P4 phases
 
 - **P4.1** pipeline end to end: tool, filter, writer, dry-run test, judge, save, result.

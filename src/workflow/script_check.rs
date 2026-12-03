@@ -9,6 +9,7 @@
 //! give `Any`, and the tool calls inside them get the plain check.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use rhai::{ASTNode, Expr, FnCallExpr, Position, Stmt};
 use serde_json::Value;
@@ -232,6 +233,39 @@ pub struct Report {
 /// Names a script may read without binding them.
 const GLOBALS: [&str; 1] = ["inputs"];
 
+/// Every function a script may call that is not its own: Rhai's library and the helpers (from the
+/// engine the runner builds on), Rhai's few built into its syntax, and the calls the runner adds.
+static FUNCTIONS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+    let engine = super::expr::base();
+    let mut names: BTreeSet<String> = engine
+        .gen_fn_signatures(true)
+        .iter()
+        .filter_map(|sig| sig.split('(').next())
+        .map(|n| n.rsplit(' ').next().unwrap_or(n).to_owned())
+        .collect();
+    let syntax = [
+        "print",
+        "debug",
+        "type_of",
+        "Fn",
+        "call",
+        "curry",
+        "is_def_var",
+        "is_def_fn",
+        "is_shared",
+        "eval",
+    ];
+    let runner = [TOOL, GENERATE, DECIDE, RUN_FLOW, ASK, WAIT, "quoted"];
+    names.extend(
+        syntax
+            .into_iter()
+            .chain(runner)
+            .chain(plain_tools())
+            .map(str::to_owned),
+    );
+    names
+});
+
 /// Checks `src`: what cannot be parsed, unknown names, modules and tools, a tool's argument keys
 /// and the types of what is given to it, and fields read from a map whose fields are all known.
 pub fn check(src: &str, known: &Known) -> Report {
@@ -254,6 +288,7 @@ pub fn check(src: &str, known: &Known) -> Report {
         ],
         report: Report::default(),
         seen: BTreeSet::new(),
+        own: ast.iter_functions().map(|f| f.name.to_owned()).collect(),
     };
     for s in ast.statements() {
         w.stmt(s);
@@ -324,6 +359,8 @@ struct Walk<'k, 'a> {
     report: Report,
     /// The calls the walk checked, by where they are.
     seen: BTreeSet<(usize, usize)>,
+    /// The script's own functions.
+    own: BTreeSet<String>,
 }
 
 impl Walk<'_, '_> {
@@ -538,6 +575,9 @@ impl Walk<'_, '_> {
                     self.expr(a);
                 }
                 self.seen.insert(key(*pos));
+                if !self.exists(&call.name) {
+                    self.say(*pos, format!("there is no method .{}()", call.name));
+                }
                 method(&base, &call.name)
             }
             Expr::Dot(bin, _, _) => {
@@ -626,6 +666,13 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Whether a script can call a function or method of this name.
+    fn exists(&self, name: &str) -> bool {
+        FUNCTIONS.contains(name)
+            || self.own.contains(name)
+            || self.known.tools.iter().any(|t| t.name == name)
+    }
+
     /// A call's module, tool and argument checks, given the types of its arguments.
     fn call_check(&mut self, call: &FnCallExpr, pos: Position, tys: &[Ty]) {
         let path: Vec<&str> = call
@@ -660,6 +707,15 @@ impl Walk<'_, '_> {
             return;
         }
         let Some(tool) = tool_of(call) else {
+            if path.is_empty() && !self.exists(&call.name) {
+                self.say(
+                    pos,
+                    format!(
+                        "there is no function {}; to pull things out of text use split, lines, contains, matches, or generate",
+                        call.name
+                    ),
+                );
+            }
             return;
         };
         let Some(schema) = self.known.schema(&tool).cloned() else {
@@ -1391,6 +1447,19 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:#?}");
         assert_eq!(found[0], "line 2: x is not bound here");
         assert!(found[1].starts_with("line 5: y is not bound"));
+    }
+
+    #[test]
+    fn a_function_or_method_that_does_not_exist_is_a_problem_before_it_runs() {
+        let src = "fn tidy(t) { t.trimmed() }\nlet page = shell(#{ command: \"ls\" }).stdout;\nlet heads = regex_extract(page, \"h2\", 5);\nlet n = page.length();\nlet ok = tidy(page).lines().filter(|l| l.contains(\"x\")).len() + parse_json(\"1\") + page.len();\nprint(type_of(ok));\nquoted(page)";
+        let found = messages(src);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found[0].starts_with("line 3: there is no function regex_extract"),
+            "{}",
+            found[0]
+        );
+        assert_eq!(found[1], "line 4: there is no method .length()");
     }
 
     #[test]
