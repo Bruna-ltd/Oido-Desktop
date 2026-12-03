@@ -671,3 +671,177 @@ mod tests {
         assert!(told.contains("saved the script workflow"), "{told}");
     }
 }
+
+/// P4.3: `make_script`'s TypeSafe questions against the live API, to tune [`make_script::KEEP`] and
+/// the judge's bars. Run with `TYPESAFE_API_KEY=… cargo test typesafe_probe -- --ignored --nocapture`.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::print_stdout)]
+mod probe {
+    use crate::workflow::engine::{Ending, Outcome, StepLog};
+    use crate::workflow::make_script::{self, KEEP};
+    use crate::workflow::script_check::ToolInfo;
+
+    const GOAL: &str = "Fetch the latest news headlines and articles from kibrispostasi.com, pick the most recent ones, and produce a concise summary of each in plain text, as a list with headline, short summary and link, about 10 items, in English.";
+
+    fn key() -> Option<String> {
+        std::env::var("TYPESAFE_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+    }
+
+    #[test]
+    #[ignore = "asks TypeSafe; set TYPESAFE_API_KEY and run with --ignored --nocapture"]
+    fn typesafe_probe_picks_tools_for_a_news_script() {
+        let Some(key) = key() else {
+            return println!("TYPESAFE_API_KEY not set; skipped");
+        };
+        let mut tools: Vec<ToolInfo> = crate::tools::registered()
+            .into_iter()
+            .map(|t| ToolInfo {
+                name: t.name,
+                description: t.description,
+                schema: t.schema,
+            })
+            .collect();
+        for e in crate::extensions::ALL {
+            let server = crate::extensions::id_of(*e);
+            tools.extend(e.tools().into_iter().map(|t| ToolInfo {
+                name: format!("{}{server}__{}", crate::mcp::PREFIX, t.name),
+                description: t.description.to_owned(),
+                schema: t.schema,
+            }));
+        }
+        let seen = std::sync::Mutex::new(Vec::new());
+        let ask = |state: &str, qs: &[(&str, &str)]| {
+            let got = crate::typesafe::probabilities(
+                crate::typesafe::BASE,
+                &key,
+                state,
+                qs,
+                std::time::Duration::from_secs(60),
+            )?;
+            let mut s = seen.lock().unwrap();
+            for ((_, q), p) in qs.iter().zip(&got) {
+                let name = q
+                    .split_whitespace()
+                    .nth(11)
+                    .unwrap_or(q)
+                    .trim_end_matches('?');
+                s.push((*p, name.to_owned()));
+            }
+            Ok(got)
+        };
+        let n = tools.len();
+        let kept = make_script::pick(GOAL, tools, &ask, &|_, _| {});
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!("{} of {n} tools kept at KEEP {KEEP}:", kept.len());
+        for (p, name) in &seen {
+            println!("{} {p:.3} {name}", if *p >= KEEP { "KEEP" } else { "    " });
+        }
+        assert!(!seen.is_empty(), "TypeSafe answered nothing");
+    }
+
+    fn outcome(output: &str, calls: &[(&str, &str)]) -> Outcome {
+        Outcome {
+            ending: Ending::Succeeded,
+            output: output.to_owned(),
+            steps: calls
+                .iter()
+                .enumerate()
+                .map(|(i, (what, out))| StepLog {
+                    id: format!("line {}", i + 1),
+                    kind: "tool".into(),
+                    what: (*what).to_owned(),
+                    output: (*out).to_owned(),
+                    error: None,
+                    ms: 0,
+                    path: String::new(),
+                    rounds: Vec::new(),
+                    running: false,
+                })
+                .collect(),
+            ..crate::workflow::script::empty()
+        }
+    }
+
+    #[test]
+    #[ignore = "asks TypeSafe; set TYPESAFE_API_KEY and run with --ignored --nocapture"]
+    fn typesafe_probe_judges_good_and_bad_test_runs() {
+        let Some(key) = key() else {
+            return println!("TYPESAFE_API_KEY not set; skipped");
+        };
+        let fetch = (
+            "web_fetch {\"url\":\"https://kibrispostasi.com\"}",
+            "<page>",
+        );
+        let list = "1. CTP Gazimağusa'da miting düzenledi\n   Summary: The CTP held a rally in Famagusta, pledging to form a government for everyone.\n   Link: https://www.kibrispostasi.com/c88-GAZIMAGUSA/n621829\n2. Dursun Oğuz: TAKBİS ile tapuda yeni dönem başladı\n   Summary: A new era in land registry began with the TAKBİS system.\n   Link: https://www.kibrispostasi.com/c35-KIBRIS_HABERLERI/n621825\n3. Çorum İskilip'te 5,5 büyüklüğünde deprem\n   Summary: A 5.5 earthquake hit İskilip in Çorum and was felt in Ankara.\n   Link: https://www.kibrispostasi.com/c36-TURKIYE/n621822";
+        let cases = [
+            (
+                "good: list with summaries and links",
+                true,
+                outcome(list, &[fetch, ("generate List the 10 newest…", list)]),
+            ),
+            (
+                "one sentence about the news",
+                false,
+                outcome(
+                    "Cyprus news covers politics, fuel price cuts, crime arrests and storm flooding.",
+                    &[fetch, ("generate Summarise…", "")],
+                ),
+            ),
+            (
+                "keywords only",
+                false,
+                outcome(
+                    "Political visits health concerns economic shifts social issues crime",
+                    &[fetch, ("generate Extract…", "")],
+                ),
+            ),
+            (
+                "error text",
+                false,
+                outcome(
+                    "Error: could not fetch https://kibrispostasi.com (timed out)",
+                    &[fetch],
+                ),
+            ),
+            (
+                "category links, no news",
+                false,
+                outcome(
+                    "https://www.kibrispostasi.com/c86-GIRNE\nhttps://www.kibrispostasi.com/c87-LEFKOSA\nhttps://www.kibrispostasi.com/c88-GAZIMAGUSA",
+                    &[fetch],
+                ),
+            ),
+            (
+                "only a file written (faked)",
+                false,
+                outcome(
+                    "",
+                    &[("write_file {\"path\":\"news.py\"}", make_script::FAKED)],
+                ),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (label, should, o) in &cases {
+            let p = crate::typesafe::probabilities(
+                crate::typesafe::BASE,
+                &key,
+                make_script::judge_state(GOAL, o),
+                &make_script::JUDGE_QUESTIONS,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+            let (pass, _, said) = make_script::verdict(&p);
+            println!(
+                "{} {label}: {said}",
+                if pass == *should { "ok  " } else { "MISS" }
+            );
+            if pass != *should {
+                wrong.push(*label);
+            }
+        }
+        assert!(wrong.is_empty(), "judged wrongly: {wrong:?}");
+    }
+}

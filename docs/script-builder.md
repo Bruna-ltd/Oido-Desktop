@@ -272,6 +272,15 @@ also held what one run cannot show ("handle network errors gracefully"). Changed
 - The writer lets `generate` (or a team member through `delegate`) do the reading in one step and
   asks it for the finished answer; code parses only values a later call needs, skipping empty ones.
 
+Fourth live run (Script Kitty on Claude Haiku 5.5): saved first time, judged 0.91, and the script
+is the intended shape: `web_fetch` the site, one `generate` that lists the newest articles with an
+English summary and link, `count` and `site` as inputs. The local model's failures were the model's.
+
+P4.3 tuning: `script_maker::probe` (ignored tests) asks the live API the filter's questions over
+the built-in and extension tools, and the judge's over six crafted runs (a good list, one sentence,
+keywords, an error, category links, only a faked file write). Run with
+`TYPESAFE_API_KEY=… cargo test typesafe_probe -- --ignored --nocapture`.
+
 ### P4 phases
 
 - **P4.1** pipeline end to end: tool, filter, writer, dry-run test, judge, save, result.

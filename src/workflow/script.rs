@@ -758,7 +758,7 @@ pub fn run(def: &Definition, inputs: &Value, env: &Env) -> Outcome {
     run_nested(&def.script, inputs, env, Vec::new()).0
 }
 
-pub(super) fn empty() -> Outcome {
+pub(crate) fn empty() -> Outcome {
     Outcome {
         ending: Ending::Succeeded,
         output: String::new(),
