@@ -859,6 +859,7 @@ impl App {
             .collect();
         let mut names = self.step_tools("");
         names.push(crate::tools::DELEGATE.to_owned());
+        names.push(crate::connector::NAME.to_owned());
         names
             .into_iter()
             .filter_map(|name| {

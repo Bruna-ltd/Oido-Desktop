@@ -117,6 +117,8 @@ pub(crate) struct Prep {
     pub outside: Option<String>,
     /// TypeSafe's key, when a step asks it.
     pub typesafe: Option<zeroize::Zeroizing<String>>,
+    /// The browser connector, when the workflow drives the browser.
+    pub browser: Option<crate::connector::Connector>,
     /// The hooks that look at its tool calls.
     pub hooks: crate::hooks::Worker,
 }
@@ -440,6 +442,8 @@ pub(crate) enum Go {
 fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Option<&Watch>) -> Ran {
     let renewed = std::sync::Mutex::new(Vec::new());
     let handed = std::sync::Mutex::new(Vec::new());
+    // What the browser remembers of pages it read (their refs) is this run's alone.
+    let tabs = format!("workflow-{}", crate::model::new_id());
     let cancel: &AtomicBool = stop;
     let place = crate::guard::Place {
         root: p.shell_dir.clone(),
@@ -598,6 +602,21 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
                     ..ToolOutcome::default()
                 };
             }
+            if name == crate::connector::NAME {
+                let Some(browser) = &p.browser else {
+                    return ToolOutcome {
+                        error: Some("The browser was not made ready for this run.".to_owned()),
+                        ..ToolOutcome::default()
+                    };
+                };
+                let text = browser.run(&tabs, &args.to_string());
+                let error = text.starts_with("Error:").then(|| text.clone());
+                return ToolOutcome {
+                    value: Value::String(text),
+                    error,
+                    ..ToolOutcome::default()
+                };
+            }
             if name == crate::tools::SHELL {
                 let Some(spec) = command::parse(&args.to_string()) else {
                     return ToolOutcome {
@@ -708,6 +727,9 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
         Go::Resume(snapshot, decision) => engine::resume(def, snapshot, decision, &env),
         Go::Through(inputs, last, done) => engine::execute_through(def, &inputs, last, &done, &env),
     };
+    if let Some(browser) = &p.browser {
+        browser.forget(&tabs);
+    }
     (
         outcome,
         renewed.into_inner().unwrap_or_default(),
@@ -796,6 +818,7 @@ impl App {
             crew: Vec::new(),
             outside: None,
             typesafe: None,
+            browser: None,
         })
     }
 
@@ -875,6 +898,9 @@ impl App {
                 format!("This workflow uses {name}, but TypeSafe is not connected. Connect it on the Providers page.")
             })?;
             prep.typesafe = Some(key);
+        }
+        if used.iter().any(|t| t == crate::connector::NAME) {
+            prep.browser = Some(self.connector.clone());
         }
         let team = self.team_named(def, &prep.flows);
         prep.crew = self.crew_for(agent_id, own.unwrap_or_default(), &team)?;
@@ -2755,6 +2781,34 @@ mod tests {
         );
         assert_eq!(done.output, "sent");
         assert_eq!(done.steps.len(), 3, "{:?}", done.steps);
+    }
+
+    #[test]
+    fn a_script_drives_the_browser_through_the_connector() {
+        let db = TempDb::new();
+        let (app, _seen) = app_with_server(&db, vec![]);
+        let def = Definition {
+            script: "try { browser(#{ action: \"read\" }); } catch {}".into(),
+            ..Definition::default()
+        };
+        let me = app.current().unwrap().id.clone();
+        let prep = app.prepare_flow(&me, None, &def).unwrap();
+        assert!(prep.browser.is_some());
+        let (outcome, ..) = work(
+            &def,
+            Go::Fresh(json!({})),
+            &prep,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        // No extension is listening in a test: the connector itself says so.
+        let said = outcome.steps[0].error.clone().unwrap_or_default();
+        assert!(
+            said.contains("no browser is connected"),
+            "{:?}",
+            outcome.steps
+        );
+        assert_eq!(outcome.steps[0].kind, "tool", "{:?}", outcome.steps);
     }
 
     #[cfg(unix)]

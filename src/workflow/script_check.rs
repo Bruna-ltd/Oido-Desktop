@@ -169,6 +169,7 @@ pub fn builtin_result(tool: &str) -> Option<Ty> {
         files::WRITE,
         files::EDIT,
         tools::DELEGATE,
+        crate::connector::NAME,
     ]
     .contains(&tool)
     .then_some(Ty::Str)

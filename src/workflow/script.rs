@@ -45,6 +45,7 @@ const STOPPED: &str = "stopped";
 pub(super) fn plain_tools() -> impl Iterator<Item = &'static str> {
     STEP_TOOLS.into_iter().chain([
         crate::tools::DELEGATE,
+        crate::connector::NAME,
         crate::typesafe::YES_NO,
         crate::typesafe::CHOOSE,
         crate::typesafe::SCORE,
