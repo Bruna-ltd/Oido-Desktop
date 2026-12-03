@@ -188,7 +188,15 @@ impl App {
             move || {
                 let mut job = job;
                 if first && let Some(key) = &job.typesafe {
-                    let ask = |c: &str, q: &str| yes_no(key, c, q);
+                    let ask = |state: &str, qs: &[(&str, &str)]| {
+                        crate::typesafe::probabilities(
+                            crate::typesafe::BASE,
+                            key,
+                            state,
+                            qs,
+                            std::time::Duration::from_secs(60),
+                        )
+                    };
                     let (sid, call) = (job.sid.clone(), job.call.clone());
                     let done = move |n: usize, of: usize| {
                         let (sid, call) = (sid.clone(), call.clone());

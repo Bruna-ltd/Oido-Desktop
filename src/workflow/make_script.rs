@@ -20,8 +20,11 @@ pub const PASS: f64 = 0.7;
 pub const ROUNDS: usize = 3;
 /// Tries within one round to get code the check finds nothing wrong with.
 const TRIES: usize = 3;
-/// TypeSafe calls at once while picking tools.
-const AT_ONCE: usize = 8;
+/// The most question text in one TypeSafe request while picking tools: the goal is read once and
+/// every tool is a question over it, so a few hundred fit (the request limit is 64k tokens).
+const BATCH_CHARS: usize = 60_000;
+/// The most of a tool's description put in its question.
+const ABOUT: usize = 300;
 /// What a faked call gives in the test, so the judge and the writer can tell it was not made.
 pub const FAKED: &str = "[test: not run, because it would change something]";
 /// The most of each call's output the writer is shown in a [`report`]: enough to see a page's shape.
@@ -31,40 +34,85 @@ pub const FOR_JUDGE: usize = 300;
 /// The most of the run's result a report shows.
 const RESULT: usize = 3000;
 
-/// Asks TypeSafe a yes/no question about `content`: the probability of yes.
-pub type YesNo<'a> = &'a (dyn Fn(&str, &str) -> Result<f64, String> + Sync);
+/// Asks TypeSafe several yes/no questions (by id) about one `content` in one request: the
+/// probability of yes for each, in the order asked.
+pub type YesNos<'a> = &'a (dyn Fn(&str, &[(&str, &str)]) -> Result<Vec<f64>, String> + Sync);
 
-/// The tools worth showing the writer for `goal`. The core built-ins always stay; a tool whose
-/// question failed stays too, since leaving out one that was needed is worse.
-/// `done` hears how many have been asked about, of how many, as they are.
+/// The tools worth showing the writer for `goal`, asked of TypeSafe a batch at a time: the goal
+/// once, one question per tool. The core built-ins always stay; the tools of a batch whose request
+/// failed stay too, since leaving out one that was needed is worse. `done` hears how many have
+/// been asked about, of how many, as batches come back.
 pub fn pick(
     goal: &str,
     tools: Vec<ToolInfo>,
-    yes_no: YesNo,
+    yes_nos: YesNos,
     done: &(dyn Fn(usize, usize) + Sync),
 ) -> Vec<ToolInfo> {
-    let question = "Would a script that does the goal need to call this tool?";
-    let keep: Vec<bool> = std::thread::scope(|s| {
-        let mut keep = Vec::with_capacity(tools.len());
-        for chunk in tools.chunks(AT_ONCE) {
-            let asked: Vec<_> = chunk
-                .iter()
-                .map(|t| {
-                    s.spawn(move || {
-                        if STEP_TOOLS.contains(&t.name.as_str()) {
-                            return true;
-                        }
-                        let what = t.description.lines().next().unwrap_or_default();
-                        let content = format!("GOAL: {goal}\nTOOL: {} — {what}", t.name);
-                        yes_no(&content, question).map_or(true, |p| p >= KEEP)
-                    })
-                })
-                .collect();
-            keep.extend(asked.into_iter().map(|h| h.join().unwrap_or(true)));
-            done(keep.len(), tools.len());
+    let questions: Vec<(usize, String)> = tools
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !STEP_TOOLS.contains(&t.name.as_str()))
+        .map(|(i, t)| {
+            let what = t.description.lines().next().unwrap_or_default();
+            let what = crate::runs::clip(what, ABOUT).0;
+            (
+                i,
+                format!(
+                    "Would a script that does the goal need to call the tool {}? The tool: {what}",
+                    t.name
+                ),
+            )
+        })
+        .collect();
+    let mut batches: Vec<Vec<(usize, String)>> = Vec::new();
+    let mut size = 0;
+    for q in questions {
+        match batches.last_mut() {
+            Some(b) if size + q.1.len() <= BATCH_CHARS => {
+                size += q.1.len();
+                b.push(q);
+            }
+            _ => {
+                size = q.1.len();
+                batches.push(vec![q]);
+            }
         }
-        keep
+    }
+    let state = format!("GOAL: {}", goal.trim());
+    let total: usize = batches.iter().map(Vec::len).sum();
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let mut keep = vec![true; tools.len()];
+    let answers: Vec<(Vec<usize>, Option<Vec<f64>>)> = std::thread::scope(|s| {
+        let running: Vec<_> = batches
+            .iter()
+            .map(|batch| {
+                let (state, asked) = (&state, &asked);
+                s.spawn(move || {
+                    let ids: Vec<String> = batch.iter().map(|(i, _)| format!("t{i}")).collect();
+                    let qs: Vec<(&str, &str)> = ids
+                        .iter()
+                        .zip(batch)
+                        .map(|(id, (_, q))| (id.as_str(), q.as_str()))
+                        .collect();
+                    let got = yes_nos(state, &qs).ok().filter(|p| p.len() == qs.len());
+                    let n = asked.fetch_add(batch.len(), std::sync::atomic::Ordering::Relaxed);
+                    done(n + batch.len(), total);
+                    (batch.iter().map(|(i, _)| *i).collect(), got)
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|h| h.join().unwrap_or((Vec::new(), None)))
+            .collect()
     });
+    for (at, got) in answers {
+        if let Some(ps) = got {
+            for (i, p) in at.into_iter().zip(ps) {
+                keep[i] = p >= KEEP;
+            }
+        }
+    }
     tools
         .into_iter()
         .zip(keep)
@@ -328,35 +376,59 @@ mod tests {
     }
 
     #[test]
-    fn tools_are_picked_by_typesafe_keeping_the_core_ones_and_those_it_could_not_judge() {
-        let tools = vec![
+    fn tools_are_picked_in_batches_with_the_goal_once_keeping_core_ones_and_failed_batches() {
+        let mut tools = vec![
             tool("web_fetch"),
             tool("mcp__gmail__send"),
             tool("mcp__news__latest"),
-            tool("mcp__broken__x"),
         ];
-        let yes_no = |content: &str, _: &str| -> Result<f64, String> {
+        tools.extend((0..400).map(|i| ToolInfo {
+            description: "Does one long described thing. ".repeat(8),
+            ..tool(&format!("mcp__big__t{i}"))
+        }));
+        tools[3].description = "x".repeat(10_000);
+        let calls = std::sync::Mutex::new(Vec::new());
+        let yes_nos = |state: &str, qs: &[(&str, &str)]| -> Result<Vec<f64>, String> {
+            assert_eq!(state, "GOAL: latest news");
             assert!(
-                !content.contains("web_fetch"),
+                qs.iter().all(|(_, q)| !q.contains("web_fetch")),
                 "core tools are not asked about"
             );
-            let tool = content.split("TOOL: ").nth(1).unwrap_or_default();
-            if tool.starts_with("mcp__news") {
-                Ok(0.9)
-            } else if tool.starts_with("mcp__broken") {
-                Err("down".into())
-            } else {
-                Ok(0.1)
+            assert!(
+                qs.iter().all(|(_, q)| q.len() < 500),
+                "descriptions are cut"
+            );
+            calls.lock().unwrap().push(qs.len());
+            if qs.iter().any(|(_, q)| q.contains("mcp__big__t399")) {
+                return Err("down".into());
             }
+            Ok(qs
+                .iter()
+                .map(|(_, q)| if q.contains("mcp__news") { 0.9 } else { 0.1 })
+                .collect())
         };
-        let asked = std::sync::Mutex::new(Vec::new());
-        let done = |n: usize, of: usize| asked.lock().unwrap().push((n, of));
-        let kept: Vec<String> = pick("latest news", tools, &yes_no, &done)
+        let progress = std::sync::Mutex::new(Vec::new());
+        let done = |n: usize, of: usize| progress.lock().unwrap().push((n, of));
+        let kept: Vec<String> = pick("latest news", tools, &yes_nos, &done)
             .into_iter()
             .map(|t| t.name)
             .collect();
-        assert_eq!(kept, ["web_fetch", "mcp__news__latest", "mcp__broken__x"]);
-        assert_eq!(asked.into_inner().unwrap(), [(4, 4)]);
+        let calls = calls.into_inner().unwrap();
+        assert!(calls.len() >= 2 && calls.len() < 10, "{calls:?}");
+        assert_eq!(calls.iter().sum::<usize>(), 402);
+        assert!(
+            kept.starts_with(&["web_fetch".to_owned(), "mcp__news__latest".to_owned()]),
+            "{kept:?}"
+        );
+        assert!(!kept.contains(&"mcp__gmail__send".to_owned()));
+        assert!(
+            kept.contains(&"mcp__big__t399".to_owned()),
+            "a failed batch keeps its tools"
+        );
+        assert_eq!(
+            progress.into_inner().unwrap().iter().map(|p| p.0).max(),
+            Some(402)
+        );
     }
 
     #[test]

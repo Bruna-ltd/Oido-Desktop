@@ -172,7 +172,7 @@ Python or bash for the person unless they ask for a file in a language.
 
 1. *Candidates*: every tool the person has (built-ins, connected MCP servers and extensions,
    TypeSafe, `browser`), as the script editor lists them, not only the calling agent's.
-2. *Filter*: TypeSafe `yes_no` per tool, "would it help a script do the goal?", in parallel; kept at
+2. *Filter*: TypeSafe, the goal once and one Noul per tool in batched requests, "would a script that does the goal need to call the tool?"; kept at
    ≥ `KEEP` (0.5). The five core built-ins always stay; a call that fails keeps its tool. No
    TypeSafe: no filter, the writer sees the list capped as Ask AI does.
 3. *Write*: one separate call to the agent's model with its own instruction (Rhai, how tools are
@@ -252,6 +252,12 @@ of three calls ended with the provider cutting the writer's reply ("connection e
 about 4 minutes (hundreds of tools to pick from first). Fixed: `goal` is said to be what to do, not
 how (no languages, libraries, files); the writer ignores a request for code in another language
 and never writes code into a file; a failed writer or judge call is tried once more.
+
+Tool picking is now batched: TypeSafe reads the goal once (`state`) and answers one Noul per tool
+in the same request (`typesafe::probabilities`), up to 60,000 characters of questions per request
+(the request limit is 64k tokens, and there is no cap on the number of questions). Batches run
+in parallel; a failed batch keeps its tools. A few hundred tools is one to three requests, not one
+call per tool.
 
 ### P4 phases
 
