@@ -61,6 +61,8 @@ pub struct Running {
     pub call: String,
     /// Asks the job to end; it ends by itself soon after, or at its time limit.
     pub cancel: Arc<AtomicBool>,
+    /// What it is doing now, in a line, for a job that goes through stages (`make_script`).
+    pub stage: Option<String>,
 }
 
 /// What a job's call is answered with when you stop it before it came back.
@@ -1539,6 +1541,7 @@ impl App {
             Running {
                 call: call.to_owned(),
                 cancel: Arc::clone(&cancel),
+                stage: None,
             },
         );
         cancel

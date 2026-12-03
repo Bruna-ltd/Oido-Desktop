@@ -17,9 +17,9 @@ use crate::store::Counted;
 use crate::usage::Source;
 use crate::workflow::definition::Definition;
 use crate::workflow::engine::{Ending, Outcome, Usage};
-use crate::workflow::make_script::{self, Draft, FAKED, PASS, ROUNDS};
+use crate::workflow::make_script::{self, Draft, FAKED, PASS, ROUNDS, Start};
 use crate::workflow::script_check::{self, ToolInfo, Ty};
-use crate::workflow::{Published, Saved, engine};
+use crate::workflow::{Saved, engine};
 
 pub const NAME: &str = "make_script";
 
@@ -31,7 +31,8 @@ pub fn spec() -> ToolSpec {
             "type": "object",
             "properties": {
                 "goal": {"type": "string", "description": "What the script should do, in full."},
-                "name": {"type": "string", "description": "A short name for it, if the person gave one."}
+                "name": {"type": "string", "description": "A short name for it, if the person gave one."},
+                "update": {"type": "string", "description": "The name of one of your script workflows to change instead of making a new one; `goal` then says what it should do now."}
             },
             "required": ["goal"]
         }),
@@ -63,6 +64,8 @@ struct Making {
     round: usize,
     /// The last draft and what was wrong with it, for the next round.
     last: Option<(Draft, String)>,
+    /// The saved script being changed (`update`): its workflow's id and what it is now.
+    base: Option<(String, Draft)>,
     usage: Usage,
 }
 
@@ -129,9 +132,13 @@ impl App {
                 .map(|a| a.id.clone())
                 .ok_or("this chat has no agent")?;
             let model = self.prepare_model(&agent_id)?;
-            Ok::<_, String>((goal, agent_id, model))
+            let base = match text("update") {
+                Some(name) => Some(self.script_to_change(&agent_id, &name)?),
+                None => None,
+            };
+            Ok::<_, String>((goal, agent_id, model, base))
         })();
-        let (goal, agent_id, model) = match started {
+        let (goal, agent_id, model, base) = match started {
             Ok(s) => s,
             Err(why) => {
                 self.resolve(sid, call, format!("Error: {why}"), true);
@@ -154,6 +161,7 @@ impl App {
             cancel: self.track(sid, call),
             round: 0,
             last: None,
+            base,
             usage: Usage::default(),
         };
         self.make_write(job, true);
@@ -161,18 +169,47 @@ impl App {
 
     /// Picks the tools, the first time, and has the model write the script.
     fn make_write(&mut self, job: Making, first: bool) {
+        let picking = first && job.typesafe.is_some();
+        self.make_stage(
+            &job,
+            if picking {
+                format!("Picking tools 0/{}…", job.tools.len())
+            } else {
+                format!("Writing the script (round {} of {ROUNDS})…", job.round + 1)
+            },
+        );
         self.spawn(
             move || {
                 let mut job = job;
                 if first && let Some(key) = &job.typesafe {
                     let ask = |c: &str, q: &str| yes_no(key, c, q);
-                    job.tools = make_script::pick(&job.goal, std::mem::take(&mut job.tools), &ask);
+                    let (sid, call) = (job.sid.clone(), job.call.clone());
+                    let done = move |n: usize, of: usize| {
+                        let (sid, call) = (sid.clone(), call.clone());
+                        crate::app::on_ui_thread(move |app| {
+                            app.set_stage(&sid, &call, format!("Picking tools {n}/{of}…"));
+                        });
+                    };
+                    job.tools =
+                        make_script::pick(&job.goal, std::mem::take(&mut job.tools), &ask, &done);
+                    let (sid, call, kept) = (job.sid.clone(), job.call.clone(), job.tools.len());
+                    crate::app::on_ui_thread(move |app| {
+                        app.set_stage(
+                            &sid,
+                            &call,
+                            format!("Writing the script with {kept} tools (round 1 of {ROUNDS})…"),
+                        );
+                    });
                 }
                 let used = RefCell::new(Usage::default());
                 let model = |s: &str, m: &str| job.ask(&used, s, m);
                 let result = |t: &str| script_check::builtin_result(t).unwrap_or(Ty::Any);
-                let again = job.last.as_ref().map(|(d, w)| (d, w.as_str()));
-                let written = make_script::write(&model, &job.goal, &job.tools, &result, again);
+                let start = match (&job.last, &job.base) {
+                    (Some((d, wrong)), _) => Start::Fix(d, wrong),
+                    (None, Some((_, d))) => Start::Change(d),
+                    (None, None) => Start::Scratch,
+                };
+                let written = make_script::write(&model, &job.goal, &job.tools, &result, start);
                 job.usage.add(used.into_inner());
                 (job, written)
             },
@@ -220,9 +257,34 @@ impl App {
             Err(why) => return self.make_again(job, draft, format!("It cannot run: {why}")),
         };
         let cancel = Arc::clone(&job.cancel);
-        self.spawn_flow(prep, def, Go::Fresh(inputs), cancel, None, move |app, o| {
-            app.make_judge(job, draft, o);
+        let round = job.round + 1;
+        self.make_stage(&job, format!("Testing, writes faked (round {round})…"));
+        let (sid, call) = (job.sid.clone(), job.call.clone());
+        let watch: crate::flows::Watch = Arc::new(move |steps| {
+            let (sid, call) = (sid.clone(), call.clone());
+            let last = steps.last().map(|s| s.what.clone()).unwrap_or_default();
+            let (last, _) = crate::runs::clip(&last, 80);
+            crate::app::on_ui_thread(move |app| {
+                app.set_stage(
+                    &sid,
+                    &call,
+                    format!(
+                        "Testing, writes faked (round {round}): {} calls, last {last}",
+                        steps.len()
+                    ),
+                );
+            });
         });
+        self.spawn_flow(
+            prep,
+            def,
+            Go::Fresh(inputs),
+            cancel,
+            Some(watch),
+            move |app, o| {
+                app.make_judge(job, draft, o);
+            },
+        );
     }
 
     /// Has TypeSafe, or else the model, judge the test run against the goal.
@@ -238,6 +300,7 @@ impl App {
         if o.ending != Ending::Succeeded {
             return self.make_again(job, draft, report);
         }
+        self.make_stage(&job, "Judging the test against the goal…".to_owned());
         self.spawn(
             move || {
                 let used = RefCell::new(Usage::default());
@@ -280,38 +343,58 @@ impl App {
 
     /// Saves the script among the agent's workflows and tells the agent about it.
     fn make_save(&mut self, job: Making, draft: Draft, o: &Outcome, score: f64) {
-        let wanted = job
-            .name
-            .clone()
-            .or_else(|| Some(draft.name.clone()).filter(|n| !n.is_empty()))
-            .unwrap_or_else(|| "Script".to_owned());
-        let mut name = wanted.clone();
-        let mut n = 2;
-        while self.workflow_name_taken(&name, None) {
-            name = format!("{wanted} {n}");
-            n += 1;
-        }
-        let definition = Definition {
-            script: draft.code.clone(),
-            inputs: draft.inputs.clone(),
-            ..Definition::default()
+        let changed = job.base.as_ref().and_then(|(id, _)| {
+            let w = self.workflows.iter_mut().find(|w| &w.id == id)?;
+            // Only the code, its inputs and what it says change: its trigger and the rest stay.
+            w.goal = draft.summary.clone();
+            w.definition.script = draft.code.clone();
+            w.definition.inputs = draft.inputs.clone();
+            Some(w.clone())
+        });
+        let (w, verb) = match changed {
+            Some(w) => {
+                self.save("make_script", |db| db.update_workflow(&w));
+                (w, "Changed")
+            }
+            None => {
+                let wanted = job
+                    .name
+                    .clone()
+                    .or_else(|| Some(draft.name.clone()).filter(|n| !n.is_empty()))
+                    .unwrap_or_else(|| "Script".to_owned());
+                let mut name = wanted.clone();
+                let mut n = 2;
+                while self.workflow_name_taken(&name, None) {
+                    name = format!("{wanted} {n}");
+                    n += 1;
+                }
+                let w = Saved {
+                    id: crate::model::new_id(),
+                    name,
+                    goal: draft.summary.clone(),
+                    definition: Definition {
+                        script: draft.code.clone(),
+                        inputs: draft.inputs.clone(),
+                        ..Definition::default()
+                    },
+                    created_at: now(),
+                    published: None,
+                };
+                self.save("make_script", |db| db.insert_workflow(&w));
+                self.workflows.push(w.clone());
+                self.list_workflow(&job.agent_id, &w.id, true);
+                (w, "Saved")
+            }
         };
+        let name = w.name.clone();
         // Published as made, so agents and schedules run it at once.
-        let w = Saved {
-            id: crate::model::new_id(),
-            name: name.clone(),
-            goal: draft.summary.clone(),
-            published: Some(Published {
-                definition: definition.clone(),
-                at: now(),
-            }),
-            definition,
-            created_at: now(),
-        };
-        self.save("make_script", |db| db.insert_workflow(&w));
-        self.workflows.push(w.clone());
-        self.list_workflow(&job.agent_id, &w.id, true);
-        let mut told = format!("Saved the script workflow {name:?}: {}", draft.summary);
+        if let Err(why) = self.publish_workflow(&w.id) {
+            let told = format!(
+                "{verb} the script workflow {name:?} as a draft, but it could not go live, so nothing runs it yet: {why}"
+            );
+            return self.make_finish(job, Finish::Done(told));
+        }
+        let mut told = format!("{verb} the script workflow {name:?}: {}", draft.summary);
         if !draft.inputs.is_empty() {
             let inputs: Vec<String> = draft
                 .inputs
@@ -335,6 +418,41 @@ impl App {
             "\nIts test (writes faked) passed, judged {score:.2}, and gave:\n{result}\nRun it with run_workflow."
         ));
         self.make_finish(job, Finish::Done(told));
+    }
+
+    /// Shows what call `call` in chat `sid` is doing now, while it runs.
+    pub(crate) fn set_stage(&mut self, sid: &str, call: &str, stage: String) {
+        if let Some(job) = self.commands.get_mut(sid).filter(|j| j.call == call) {
+            job.stage = Some(stage);
+        }
+    }
+
+    fn make_stage(&mut self, job: &Making, stage: String) {
+        self.set_stage(&job.sid, &job.call, stage);
+    }
+
+    /// The script workflow called `name` that agent `agent_id` may run, to change.
+    fn script_to_change(&self, agent_id: &str, name: &str) -> Result<(String, Draft), String> {
+        let w = self
+            .workflows_for(agent_id)
+            .into_iter()
+            .find(|w| w.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("you have no workflow called {name:?} to update"))?;
+        let def = w.live().unwrap_or(&w.definition);
+        if !def.is_script() {
+            return Err(format!(
+                "{name:?} is a workflow of steps, not a script; make a new script instead"
+            ));
+        }
+        Ok((
+            w.id.clone(),
+            Draft {
+                name: w.name.clone(),
+                summary: w.goal.clone(),
+                inputs: def.inputs.clone(),
+                code: def.script.clone(),
+            },
+        ))
     }
 
     /// The tools `code` calls that agent `agent_id` was not given.
@@ -444,5 +562,67 @@ mod tests {
         assert!(w.definition.is_script() && w.live().is_some());
         assert!(app.current().unwrap().workflows.contains(&w.id));
         assert!(app.commands.is_empty());
+    }
+
+    #[test]
+    fn update_changes_a_saved_script_in_place_starting_from_its_code() {
+        let db = TempDb::new();
+        let (mut app, seen) = app_with_server(
+            &db,
+            vec![
+                (
+                    200,
+                    EVENTS,
+                    call_stream(
+                        super::NAME,
+                        serde_json::json!({"goal": "say hi", "update": "hello"}),
+                    ),
+                ),
+                (200, EVENTS, text_stream(draft("hi"))),
+                (200, EVENTS, text_stream("yes")),
+                (200, EVENTS, text_stream("Changed it.")),
+            ],
+        );
+        let me = app.current().unwrap().id.clone();
+        let old = crate::workflow::Saved {
+            id: crate::model::new_id(),
+            name: "Hello".into(),
+            goal: "Says hello".into(),
+            definition: crate::workflow::definition::Definition {
+                script: "\"hello-from-before\"\n".into(),
+                ..Default::default()
+            },
+            created_at: 0,
+            published: None,
+        };
+        app.save("w", |db| db.insert_workflow(&old));
+        app.workflows.push(old.clone());
+        app.list_workflow(&me, &old.id, true);
+        app.composer.edit = TextEdit::new("make my hello script say hi");
+        app.send();
+        let next = || {
+            seen.recv_timeout(Duration::from_secs(5))
+                .expect("a request")
+        };
+        let _ = next();
+        let writer = next();
+        assert!(
+            writer.contains("the script now") && writer.contains("hello-from-before"),
+            "{writer}"
+        );
+        let _ = next();
+        let told = next();
+        assert!(
+            told.contains("changed the script workflow \\\"hello\\\""),
+            "{told}"
+        );
+        assert_eq!(app.workflows.len(), 1, "no second workflow");
+        let w = &app.workflows[0];
+        assert_eq!(w.id, old.id);
+        assert!(w.live().unwrap().script.contains("quoted(inputs.who)"));
+        let mut later = db.open();
+        later.load_workflows();
+        assert_eq!(later.workflows.len(), 1);
+        assert!(later.workflows[0].live().unwrap().script.contains("quoted"));
     }
 }

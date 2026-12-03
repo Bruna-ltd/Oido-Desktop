@@ -32,7 +32,13 @@ pub type YesNo<'a> = &'a (dyn Fn(&str, &str) -> Result<f64, String> + Sync);
 
 /// The tools worth showing the writer for `goal`. The core built-ins always stay; a tool whose
 /// question failed stays too, since leaving out one that was needed is worse.
-pub fn pick(goal: &str, tools: Vec<ToolInfo>, yes_no: YesNo) -> Vec<ToolInfo> {
+/// `done` hears how many have been asked about, of how many, as they are.
+pub fn pick(
+    goal: &str,
+    tools: Vec<ToolInfo>,
+    yes_no: YesNo,
+    done: &(dyn Fn(usize, usize) + Sync),
+) -> Vec<ToolInfo> {
     let question = "Would a script that does the goal need to call this tool?";
     let keep: Vec<bool> = std::thread::scope(|s| {
         let mut keep = Vec::with_capacity(tools.len());
@@ -51,6 +57,7 @@ pub fn pick(goal: &str, tools: Vec<ToolInfo>, yes_no: YesNo) -> Vec<ToolInfo> {
                 })
                 .collect();
             keep.extend(asked.into_iter().map(|h| h.join().unwrap_or(true)));
+            done(keep.len(), tools.len());
         }
         keep
     });
@@ -119,21 +126,43 @@ How scripts work:
 - Prefer web_fetch, read_file and MCP tools to shell; use shell only for what no other tool does.
 Write names of workflows, tools and team members out in quotes."#;
 
-/// The writer's message: the tools, the goal, and, after a round that failed, what it wrote and
-/// what went wrong.
-pub fn message(goal: &str, tools: &[ToolInfo], again: Option<(&Draft, &str)>) -> String {
+/// What the writer starts from.
+#[derive(Clone, Copy)]
+pub enum Start<'a> {
+    /// Nothing: a new script.
+    Scratch,
+    /// A saved script, to change so it does the goal.
+    Change(&'a Draft),
+    /// Its last draft, and what was wrong with it.
+    Fix(&'a Draft, &'a str),
+}
+
+fn blocks(draft: &Draft) -> String {
+    let head = json!({"name": draft.name, "summary": draft.summary, "inputs": draft.inputs});
+    format!(
+        "```json\n{head}\n```\n```rhai\n{}\n```",
+        draft.code.trim_end()
+    )
+}
+
+/// The writer's message: the tools, the goal, and what it starts from.
+pub fn message(goal: &str, tools: &[ToolInfo], start: Start) -> String {
     let mut m = String::from("TOOLS:\n");
     for t in tools.iter().take(script_ai::LISTED) {
         m.push_str(&script_ai::signature_line(t));
         m.push('\n');
     }
     m.push_str(&format!("\nGOAL: {}\n", goal.trim()));
-    if let Some((draft, wrong)) = again {
-        let head = json!({"name": draft.name, "summary": draft.summary, "inputs": draft.inputs});
-        m.push_str(&format!(
-            "\nYOUR LAST SCRIPT:\n```json\n{head}\n```\n```rhai\n{}\n```\nWHAT WENT WRONG:\n{wrong}\nWrite it again, fixed.\n",
-            draft.code.trim_end()
-        ));
+    match start {
+        Start::Scratch => {}
+        Start::Change(draft) => m.push_str(&format!(
+            "\nTHE SCRIPT NOW:\n{}\nChange it so it does the goal, keeping its name and what already works.\n",
+            blocks(draft)
+        )),
+        Start::Fix(draft, wrong) => m.push_str(&format!(
+            "\nYOUR LAST SCRIPT:\n{}\nWHAT WENT WRONG:\n{wrong}\nWrite it again, fixed.\n",
+            blocks(draft)
+        )),
     }
     m
 }
@@ -189,9 +218,9 @@ pub fn write(
     goal: &str,
     tools: &[ToolInfo],
     result: &dyn Fn(&str) -> Ty,
-    again: Option<(&Draft, &str)>,
+    start: Start,
 ) -> Result<(Draft, Vec<String>), String> {
-    let mut asked = message(goal, tools, again);
+    let mut asked = message(goal, tools, start);
     let mut best = None;
     for _ in 0..TRIES {
         let draft = match read(&model(SYSTEM, &asked)?) {
@@ -199,7 +228,7 @@ pub fn write(
             Err(why) => {
                 asked = format!(
                     "{}\nYour reply could not be used: {why}\n",
-                    message(goal, tools, again)
+                    message(goal, tools, start)
                 );
                 continue;
             }
@@ -219,7 +248,7 @@ pub fn write(
         if wrong.is_empty() {
             return Ok((draft, wrong));
         }
-        asked = message(goal, tools, Some((&draft, &wrong.join("\n"))));
+        asked = message(goal, tools, Start::Fix(&draft, &wrong.join("\n")));
         best = Some((draft, wrong));
     }
     best.ok_or_else(|| "The model gave back no usable script.".to_owned())
@@ -310,11 +339,14 @@ mod tests {
                 Ok(0.1)
             }
         };
-        let kept: Vec<String> = pick("latest news", tools, &yes_no)
+        let asked = std::sync::Mutex::new(Vec::new());
+        let done = |n: usize, of: usize| asked.lock().unwrap().push((n, of));
+        let kept: Vec<String> = pick("latest news", tools, &yes_no, &done)
             .into_iter()
             .map(|t| t.name)
             .collect();
         assert_eq!(kept, ["web_fetch", "mcp__news__latest", "mcp__broken__x"]);
+        assert_eq!(asked.into_inner().unwrap(), [(4, 4)]);
     }
 
     #[test]
@@ -341,7 +373,7 @@ mod tests {
             Ok(replies[asked.borrow().len() - 1].to_owned())
         };
         let result = |_: &str| Ty::Str;
-        let (d, wrong) = write(&model, "fetch a site", &tools, &result, None).unwrap();
+        let (d, wrong) = write(&model, "fetch a site", &tools, &result, Start::Scratch).unwrap();
         assert!(wrong.is_empty(), "{wrong:?}");
         assert_eq!(d.code, "web_fetch(#{ url: inputs.site })\n");
         let second = &asked.borrow()[1];

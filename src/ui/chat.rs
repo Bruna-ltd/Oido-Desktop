@@ -635,7 +635,12 @@ fn assistant(s: &App, r: &Reply, i: usize, k: &Kit) -> El {
                 let shown = if t.name == crate::tools::DELEGATE {
                     super::flow::delegation(s, t, writing, j, k)
                 } else {
-                    tool(t, writing, j, k)
+                    let stage = s
+                        .commands
+                        .get(&sid)
+                        .filter(|r| r.call == t.id)
+                        .and_then(|r| r.stage.as_deref());
+                    tool(t, writing, stage, j, k)
                 };
                 std::iter::once(shown).chain(tripped(j, t))
             }),
@@ -1598,7 +1603,7 @@ fn command_card(s: &App, t: &ToolCall, j: usize, k: &Kit) -> El {
         .key(format!("shell{j}"))
 }
 
-fn tool(t: &ToolCall, writing: bool, j: usize, k: &Kit) -> El {
+fn tool(t: &ToolCall, writing: bool, stage: Option<&str>, j: usize, k: &Kit) -> El {
     let c = &k.c;
     let state = super::flow::state_of(t, writing);
     let badge = super::flow::badge(state);
@@ -1627,6 +1632,9 @@ fn tool(t: &ToolCall, writing: bool, j: usize, k: &Kit) -> El {
                 .child(el().grow(1.0))
                 .child(badge.build(k)),
         );
+    if let (None, Some(stage)) = (&t.output, stage) {
+        r = r.child(text(stage).font(k.ty.caption()).color(c.text_muted).wrap());
+    }
     if let Some(out) = &t.output {
         // A file read can be long; the full text is in the run's record.
         let (shown, cut) = crate::runs::clip(out, 600);

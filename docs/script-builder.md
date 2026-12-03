@@ -4,7 +4,7 @@ A workflow can be written as code: a Rhai script whose tool calls are typed, che
 before it runs, and gated like every other tool call. It is a second way to write a workflow, for
 people who would rather type than stack cards.
 
-Status: agreed 2026-12-02 (interview). **P1–P3 built** on `feat/script-builder` (no PR yet). **P4 (`make_script`) agreed 2026-12-03**, being built. Builds on
+Status: agreed 2026-12-02 (interview). **P1–P3 built** on `feat/script-builder` (no PR yet). **P4 (`make_script`) agreed 2026-12-03**, P4.1–P4.2 built. Builds on
 `docs/workflow-builder.md`; read that and `src/workflow/mod.rs` first.
 
 ## What exists today
@@ -219,6 +219,18 @@ told which calls were faked.
   prepared (tool unreachable, no account) counts as a failed round, said to the writer.
 - Saved published as made, listed for the calling agent; usage counted as a workflow's.
 - The `script` tool's description points to `make_script` for something to run again.
+
+### As built (P4.2)
+
+- `Running.stage`: a line the chat shows under a running tool call. `make_script` sets it at each
+  stage: "Picking tools n/N" (TypeSafe's progress, by batch), "Writing the script (round n of 3)",
+  "Testing, writes faked (round n): k calls, last …" (from the run's watch), "Judging…".
+- `make_script {update: "<name>"}`: one of the agent's script workflows; the writer starts from its
+  code ("THE SCRIPT NOW … change it"). Saved in place: only the code, inputs and summary change, its
+  trigger stays. A steps workflow is refused.
+- Both new and changed scripts are saved as a draft and then go live through `publish_workflow`, so
+  validation and a trigger's schedule work as from the editor; if publishing fails the agent is told
+  it was kept as a draft.
 
 ### P4 phases
 

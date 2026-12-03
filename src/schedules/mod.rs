@@ -1106,6 +1106,7 @@ mod tests {
             crate::run::Running {
                 call: "c1".into(),
                 cancel: Arc::new(AtomicBool::new(true)),
+                stage: None,
             },
         );
 
