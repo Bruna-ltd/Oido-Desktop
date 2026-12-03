@@ -307,12 +307,13 @@ pub fn probability(
         .ok_or_else(|| "the answer had no probability.".to_owned())
 }
 
-/// How likely each of several yes/no `questions` (by id) is true of `content`, in one request, in
-/// the order asked. Blocks on the network, so call it from a worker thread.
+/// How likely each of several yes/no `questions` (by id) is true of `state` (text, or an object of
+/// named fields the questions name in backticks), in one request, in the order asked. Blocks on the
+/// network, so call it from a worker thread.
 pub fn probabilities(
     base: &str,
     key: &str,
-    content: &str,
+    state: impl Into<Value>,
     questions: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Vec<f64>, String> {
@@ -320,7 +321,7 @@ pub fn probabilities(
         .iter()
         .map(|(id, q)| ((*id).to_owned(), json!({"type": "noul", "instructions": q})))
         .collect();
-    let request = json!({"model": MODEL, "state": content, "questions": asked});
+    let request = json!({"model": MODEL, "state": state.into(), "questions": asked});
     let body = systemone(base, key, &request, false, timeout)?;
     let v: Value = serde_json::from_str(&body).map_err(|_| "the reply was not JSON.")?;
     questions

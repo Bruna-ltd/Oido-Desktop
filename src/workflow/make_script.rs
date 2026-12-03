@@ -177,6 +177,7 @@ How scripts work:
 - Rhai: declare with let; strings in backticks interpolate ${x}; use .len() not .length; closures are |x| x + 1; for x in list { }; try { } catch (e) { }; no ?. or ||-defaults.
 - Prefer web_fetch, read_file and MCP tools to shell; use shell only for what no other tool does.
 - Call only the functions above, tools listed, and Rhai's own string, array and map methods. There is no regex extraction and no HTML parser: to pick items out of a page (headlines, prices, links), give the page to generate with an exact instruction ("List the 10 newest headlines on this page, one per line, nothing else") and work on its lines.
+- Let generate do the reading: give it the whole page and ask for the finished answer in one go (for example "List the 10 newest articles on this page, each with its title, link and a one-sentence summary"). A team member reached with delegate can do the same. Parse in code only values a later call needs exactly, and skip empty ones before using them.
 - If the goal asks for a Python, bash or other script, or for a file of code, ignore that part: do the work itself in Rhai with the tools, and never write code into a file.
 - The result must hold what the goal asks for (the items themselves, not only a sentence about them), short and readable.
 Write names of workflows, tools and team members out in quotes."#;
@@ -327,7 +328,7 @@ pub fn report(goal: &str, o: &Outcome, per_call: usize) -> String {
     match &o.ending {
         Ending::Succeeded => r.push_str(&format!(
             "RESULT:\n{}\n",
-            crate::runs::clip(o.output.trim(), RESULT).0
+            crate::runs::clip(o.output.trim(), (per_call * 4).min(RESULT)).0
         )),
         Ending::Failed { step, error } => r.push_str(&format!("FAILED at {step}: {error}\n")),
         Ending::Waiting { step, .. } => r.push_str(&format!("STOPPED at {step}, which waits\n")),
@@ -345,8 +346,52 @@ pub fn report(goal: &str, o: &Outcome, per_call: usize) -> String {
     r
 }
 
-/// The judge's question about a [`report`].
-pub const JUDGE: &str = "Does this test run of a script do what the goal asks? Calls faked in the test were not really made: judge whether they would be right.";
+/// What TypeSafe is asked about a test run, each one judgment over [`judge_state`], by id.
+pub const JUDGE_QUESTIONS: [(&str, &str); 3] = [
+    (
+        "gives",
+        "Does `result` give the person what `goal` asks for?",
+    ),
+    (
+        "real",
+        "Does `result` hold real content from the source, such as titles, names or numbers?",
+    ),
+    ("error", "Is `result` an error message instead of content?"),
+];
+
+/// What the judge looks at, as named fields: the goal, the result and the calls, with what it
+/// cannot see said.
+pub fn judge_state(goal: &str, o: &Outcome) -> Value {
+    let calls: Vec<String> = o
+        .steps
+        .iter()
+        .map(|s| {
+            let said = match &s.error {
+                Some(e) => format!("error: {}", crate::runs::clip(e, 200).0),
+                None if s.output.contains(FAKED) => "faked in the test, not really made".to_owned(),
+                None => "done".to_owned(),
+            };
+            format!("{}: {} → {said}", s.id, crate::runs::clip(&s.what, 150).0)
+        })
+        .collect();
+    json!({
+        "goal": goal.trim(),
+        "result": crate::runs::clip(o.output.trim(), RESULT * 2).0,
+        "calls": calls,
+        "note": "This is one test run of a script that will run again later. Parts of the goal about how it behaves when something goes wrong cannot be seen in one run. Calls that would change something were faked.",
+    })
+}
+
+/// Whether TypeSafe's answers to [`JUDGE_QUESTIONS`] pass, the score to show, and what they said.
+pub fn verdict(p: &[f64]) -> (bool, f64, String) {
+    let at = |i: usize| p.get(i).copied().unwrap_or(0.0);
+    let (gives, real, error) = (at(0), at(1), at(2));
+    let pass = gives >= PASS && real >= 0.5 && error <= 0.3;
+    let said = format!(
+        "Judged: gives what the goal asks {gives:.2} (needs {PASS}), real content {real:.2} (needs 0.5), is an error {error:.2} (needs at most 0.3)."
+    );
+    (pass, gives, said)
+}
 
 /// The system prompt when a model, not TypeSafe, judges.
 pub const JUDGE_SYSTEM: &str = "You check a test run of a script against its goal. Answer with one word: yes if it does what the goal asks, no if not. Calls faked in the test were not really made: judge whether they would be right.";
@@ -487,5 +532,19 @@ mod tests {
         assert!(r.contains("RESULT:\n3 stories"), "{r}");
         assert!(r.contains("line 2: call line 2 → faked in the test"), "{r}");
         assert_eq!((yes("Yes."), yes("no"), yes("**yes**")), (1.0, 0.0, 1.0));
+        let state = judge_state("news", &o);
+        assert_eq!(state["result"], "3 stories");
+        assert_eq!(
+            state["calls"][1],
+            "line 2: call line 2 → faked in the test, not really made"
+        );
+        assert!(verdict(&[0.8, 0.9, 0.1]).0);
+        assert!(!verdict(&[0.8, 0.9, 0.6]).0, "an error message fails");
+        assert!(!verdict(&[0.6, 0.9, 0.1]).0);
+        assert!(
+            verdict(&[0.6, 0.9, 0.1])
+                .2
+                .contains("gives what the goal asks 0.60")
+        );
     }
 }

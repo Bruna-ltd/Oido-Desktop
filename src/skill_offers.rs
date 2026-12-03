@@ -174,7 +174,7 @@ impl App {
                 crate::typesafe::probabilities(
                     crate::typesafe::BASE,
                     &key,
-                    &text,
+                    text.as_str(),
                     &QUESTIONS[..asked],
                     SCORE_WAIT,
                 )

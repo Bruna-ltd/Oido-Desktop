@@ -94,22 +94,6 @@ impl Making {
     }
 }
 
-/// TypeSafe's probability of yes for `question` about `content`.
-fn yes_no(key: &str, content: &str, question: &str) -> Result<f64, String> {
-    let args = json!({"content": content, "question": question}).to_string();
-    let text = crate::typesafe::run(
-        crate::typesafe::BASE,
-        key,
-        None,
-        crate::typesafe::YES_NO,
-        &args,
-    );
-    serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|v| v.get("yes_probability").and_then(Value::as_f64))
-        .ok_or(text)
-}
-
 /// The test run's stand-in for a call that would change something: reads and commands are made,
 /// the rest is faked.
 fn dry(name: &str, args: &Value) -> Option<Value> {
@@ -323,25 +307,32 @@ impl App {
             move || {
                 let used = RefCell::new(Usage::default());
                 let score = match &job.typesafe {
-                    Some(key) => yes_no(key, &report, make_script::JUDGE),
+                    Some(key) => crate::typesafe::probabilities(
+                        crate::typesafe::BASE,
+                        key,
+                        make_script::judge_state(&job.goal, &o),
+                        &make_script::JUDGE_QUESTIONS,
+                        std::time::Duration::from_secs(60),
+                    )
+                    .map(|p| make_script::verdict(&p)),
                     None => job
                         .ask(&used, make_script::JUDGE_SYSTEM, &report)
-                        .map(|r| make_script::yes(&r)),
+                        .map(|r| make_script::yes(&r))
+                        .map(|p| (p >= PASS, p, format!("Judged {p:.2} (needs {PASS})."))),
                 };
                 job.usage.add(used.into_inner());
                 (job, draft, o, full, report, score)
             },
             |app, (job, draft, o, full, report, score)| match score {
                 Err(why) => app.make_failed(job, &format!("The test could not be judged: {why}")),
-                Ok(p) if p >= PASS => app.make_save(job, draft, &o, p),
-                Ok(p) => {
-                    let verdict = format!(
-                        "Judged {p:.2} (it needs {PASS}): it does not do the goal well enough."
-                    );
+                Ok((true, p, _)) => app.make_save(job, draft, &o, p),
+                Ok((false, _, said)) => {
+                    let verdict = format!("{said} It does not do the goal well enough.");
+                    // The verdict first, so it is never what a cut leaves out.
                     app.make_again(
                         job,
                         draft,
-                        (format!("{full}\n{verdict}"), format!("{report}\n{verdict}")),
+                        (format!("{verdict}\n{full}"), format!("{verdict}\n{report}")),
                     );
                 }
             },

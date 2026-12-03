@@ -259,6 +259,19 @@ in the same request (`typesafe::probabilities`), up to 60,000 characters of ques
 in parallel; a failed batch keeps its tools. A few hundred tools is one to three requests, not one
 call per tool.
 
+Third live run: the first call's script was good (9 articles, title, link and summary each) and
+was still not saved; the verdict sat at the end of the failure message and was cut off. The goal
+also held what one run cannot show ("handle network errors gracefully"). Changed:
+
+- The judge asks TypeSafe three judgments in one request over named fields (`goal`, `result`,
+  `calls`, and a `note` that error handling cannot be seen in one run): does `result` give what
+  `goal` asks for, does it hold real content, is it an error message. Code decides: passes at
+  ≥ 0.7, ≥ 0.5 and ≤ 0.3. No TypeSafe: the model's yes/no as before.
+- The verdict comes first in what the writer and the agent are told; the agent sees up to 1200
+  characters of the result.
+- The writer lets `generate` (or a team member through `delegate`) do the reading in one step and
+  asks it for the finished answer; code parses only values a later call needs, skipping empty ones.
+
 ### P4 phases
 
 - **P4.1** pipeline end to end: tool, filter, writer, dry-run test, judge, save, result.
