@@ -246,6 +246,13 @@ does not exist, failing only in the test; the judge and the agent shown pages of
 - The writer is told there is no regex extraction or HTML parser (use `generate` to pick items out of
   a page) and that the result must hold the items the goal asks for.
 
+Second live run: the agent wrote "a Python file using requests and beautifulsoup" into `goal`; the
+writer obeyed with Rhai that wrote that file (faked in the test, empty result, judged 0.12). Two
+of three calls ended with the provider cutting the writer's reply ("connection ended"), each after
+about 4 minutes (hundreds of tools to pick from first). Fixed: `goal` is said to be what to do, not
+how (no languages, libraries, files); the writer ignores a request for code in another language
+and never writes code into a file; a failed writer or judge call is tried once more.
+
 ### P4 phases
 
 - **P4.1** pipeline end to end: tool, filter, writer, dry-run test, judge, save, result.

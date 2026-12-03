@@ -129,6 +129,7 @@ How scripts work:
 - Rhai: declare with let; strings in backticks interpolate ${x}; use .len() not .length; closures are |x| x + 1; for x in list { }; try { } catch (e) { }; no ?. or ||-defaults.
 - Prefer web_fetch, read_file and MCP tools to shell; use shell only for what no other tool does.
 - Call only the functions above, tools listed, and Rhai's own string, array and map methods. There is no regex extraction and no HTML parser: to pick items out of a page (headlines, prices, links), give the page to generate with an exact instruction ("List the 10 newest headlines on this page, one per line, nothing else") and work on its lines.
+- If the goal asks for a Python, bash or other script, or for a file of code, ignore that part: do the work itself in Rhai with the tools, and never write code into a file.
 - The result must hold what the goal asks for (the items themselves, not only a sentence about them), short and readable.
 Write names of workflows, tools and team members out in quotes."#;
 

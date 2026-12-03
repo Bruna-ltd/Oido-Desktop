@@ -26,7 +26,7 @@ pub const NAME: &str = "make_script";
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME.into(),
-        description: "Build a script the person can run again later, and save it as one of your workflows. Use it whenever they ask for a script, an automation, or something to run again or on a schedule; do not write Python, bash or other code for them yourself unless they ask for a file in a specific language. Say in `goal` everything that matters (sites, accounts, what to keep, how the result should look): the script is written from `goal` alone, tested and checked before it is saved, which takes a minute. You get back its name, what it takes and what its test gave; run it later with run_workflow.".into(),
+        description: "Build a script the person can run again later, and save it as one of your workflows. Use it whenever they ask for a script, an automation, or something to run again or on a schedule; do not write Python, bash or other code for them yourself unless they ask for a file in a specific language. Say in `goal` what the script should do and give back, and everything that matters (sites, accounts, what to keep, how the result should look), but not how to build it: no languages, libraries, commands or files, since the app writes and runs the script itself. the script is written from `goal` alone, tested and checked before it is saved, which takes a minute. You get back its name, what it takes and what its test gave; run it later with run_workflow.".into(),
         schema: json!({
             "type": "object",
             "properties": {
@@ -74,9 +74,15 @@ impl Making {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    /// A model call that counts what it used.
+    /// A model call that counts what it used, tried once more when it fails (a provider that cuts
+    /// a long reply off often answers the next time).
     fn ask(&self, used: &RefCell<Usage>, system: &str, message: &str) -> Result<String, String> {
-        let c = crate::flows::ask(&self.model, &self.cancel, system, message)?;
+        let c = crate::flows::ask(&self.model, &self.cancel, system, message).or_else(|_| {
+            if self.stopped() {
+                return Err("Stopped.".to_owned());
+            }
+            crate::flows::ask(&self.model, &self.cancel, system, message)
+        })?;
         used.borrow_mut().add(Usage {
             calls: 1,
             input: c.tokens.input.unwrap_or(0),
@@ -634,5 +640,35 @@ mod tests {
         later.load_workflows();
         assert_eq!(later.workflows.len(), 1);
         assert!(later.workflows[0].live().unwrap().script.contains("quoted"));
+    }
+
+    #[test]
+    fn a_model_call_that_fails_is_tried_once_more() {
+        let db = TempDb::new();
+        let (mut app, seen) = app_with_server(
+            &db,
+            vec![
+                (
+                    200,
+                    EVENTS,
+                    call_stream(super::NAME, serde_json::json!({"goal": "say hello"})),
+                ),
+                (500, "application/json", "{}"),
+                (200, EVENTS, text_stream(draft("hello"))),
+                (200, EVENTS, text_stream("yes")),
+                (200, EVENTS, text_stream("Saved it.")),
+            ],
+        );
+        app.composer.edit = TextEdit::new("make me a script that says hello");
+        app.send();
+        for _ in 0..4 {
+            let _ = seen
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a request");
+        }
+        let told = seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a request");
+        assert!(told.contains("saved the script workflow"), "{told}");
     }
 }
