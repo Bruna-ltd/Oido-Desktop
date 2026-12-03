@@ -1578,6 +1578,10 @@ impl App {
             self.start_script_call(&sid, &id, &args);
             return true;
         }
+        if name == crate::script_maker::NAME {
+            self.start_make_script(&sid, &id, &args);
+            return true;
+        }
         if name == crate::connector::jev::NAME {
             self.start_jev_call(&sid, &id, &args);
             return true;

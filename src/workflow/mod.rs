@@ -13,6 +13,7 @@ pub mod engine;
 pub mod examples;
 pub mod expr;
 pub mod layout;
+pub mod make_script;
 pub mod pause;
 pub mod script;
 pub mod script_ai;

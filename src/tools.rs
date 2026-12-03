@@ -45,6 +45,7 @@ pub fn registered() -> Vec<ToolSpec> {
             }),
         },
         crate::flows::script_spec(),
+        crate::script_maker::spec(),
         crate::recall::spec(),
         crate::notes::spec(),
         crate::schedule::tool::spec(),
@@ -252,6 +253,7 @@ pub fn is_job(name: &str) -> bool {
     name == SHELL
         || name == RUN_WORKFLOW
         || name == SCRIPT
+        || name == crate::script_maker::NAME
         || name == crate::web::NAME
         || crate::connector::is_tool(name)
         || needs_typesafe(name)
@@ -282,6 +284,7 @@ pub fn summary(name: &str, args: &str) -> String {
             .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_else(|| args.to_owned()),
         SCRIPT => crate::flows::script_summary(args),
+        crate::script_maker::NAME => crate::script_maker::summary(args),
         TEACH => "Save this as a workflow".to_owned(),
         crate::notes::REMEMBER => crate::notes::summary(args),
         crate::schedule::tool::NAME => crate::schedule::tool::summary(args),
@@ -400,6 +403,10 @@ fn own(name: &str) -> Option<(&'static str, &'static str)> {
         SCRIPT => (
             "Run a script of steps",
             "Fetches, filters and judges data in steps that run on their own, and brings back only the result.",
+        ),
+        crate::script_maker::NAME => (
+            "Make a script to rerun",
+            "Writes a script workflow for a task, tests it with writes faked, and saves it when it works.",
         ),
         crate::schedule::tool::NAME => (
             "Schedule itself",

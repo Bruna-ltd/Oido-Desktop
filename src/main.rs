@@ -52,6 +52,7 @@ mod run;
 mod runs;
 mod schedule;
 mod schedules;
+mod script_maker;
 mod skill_draft;
 mod skill_offers;
 mod skills;

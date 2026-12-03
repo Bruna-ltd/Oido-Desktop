@@ -1,0 +1,377 @@
+//! `make_script`: a model writes a script workflow to run again from what the person wants done,
+//! with only the tools that matter, and it is tested and judged before it is saved (see
+//! `docs/script-builder.md`, P4). What is here needs no app: the app's side hands it its model,
+//! TypeSafe and the test run.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+use super::definition::{Input, STEP_TOOLS};
+use super::engine::{Ending, Outcome};
+use super::script_ai;
+use super::script_check::{self, Known, Problem, ToolInfo, Ty};
+
+/// A tool is kept for the writer when TypeSafe thinks it helps at least this much.
+pub const KEEP: f64 = 0.5;
+/// A test run passes when the judge thinks it does the goal at least this much.
+pub const PASS: f64 = 0.7;
+/// Times a script is written, tested and judged before giving up.
+pub const ROUNDS: usize = 3;
+/// Tries within one round to get code the check finds nothing wrong with.
+const TRIES: usize = 3;
+/// TypeSafe calls at once while picking tools.
+const AT_ONCE: usize = 8;
+/// What a faked call gives in the test, so the judge and the writer can tell it was not made.
+pub const FAKED: &str = "[test: not run, because it would change something]";
+/// The most of a run's result and of each call's output the judge and the writer are shown.
+const SHOWN: usize = 1500;
+
+/// Asks TypeSafe a yes/no question about `content`: the probability of yes.
+pub type YesNo<'a> = &'a (dyn Fn(&str, &str) -> Result<f64, String> + Sync);
+
+/// The tools worth showing the writer for `goal`. The core built-ins always stay; a tool whose
+/// question failed stays too, since leaving out one that was needed is worse.
+pub fn pick(goal: &str, tools: Vec<ToolInfo>, yes_no: YesNo) -> Vec<ToolInfo> {
+    let question = "Would a script that does the goal need to call this tool?";
+    let keep: Vec<bool> = std::thread::scope(|s| {
+        let mut keep = Vec::with_capacity(tools.len());
+        for chunk in tools.chunks(AT_ONCE) {
+            let asked: Vec<_> = chunk
+                .iter()
+                .map(|t| {
+                    s.spawn(move || {
+                        if STEP_TOOLS.contains(&t.name.as_str()) {
+                            return true;
+                        }
+                        let what = t.description.lines().next().unwrap_or_default();
+                        let content = format!("GOAL: {goal}\nTOOL: {} — {what}", t.name);
+                        yes_no(&content, question).map_or(true, |p| p >= KEEP)
+                    })
+                })
+                .collect();
+            keep.extend(asked.into_iter().map(|h| h.join().unwrap_or(true)));
+        }
+        keep
+    });
+    tools
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(t, k)| k.then_some(t))
+        .collect()
+}
+
+/// What the writer gave: the script and what it is called, says and takes.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Draft {
+    pub name: String,
+    pub summary: String,
+    pub inputs: BTreeMap<String, Input>,
+    pub code: String,
+}
+
+impl Draft {
+    /// The type of `inputs` in its code, for the check.
+    pub fn input_types(&self) -> Ty {
+        let fields = self
+            .inputs
+            .iter()
+            .map(|(k, i)| {
+                let ty = match i.kind.as_str() {
+                    "number" => Ty::Float,
+                    "boolean" => Ty::Bool,
+                    _ => Ty::Str,
+                };
+                (k.clone(), ty)
+            })
+            .collect();
+        Ty::Obj(fields, true)
+    }
+
+    /// What is wrong with its inputs: every one needs a default, so the test can run.
+    fn input_problems(&self) -> Vec<String> {
+        self.inputs
+            .iter()
+            .filter(|(_, i)| i.default.is_none())
+            .map(|(k, _)| format!("input {k:?} has no default; give every input one"))
+            .collect()
+    }
+}
+
+pub const SYSTEM: &str = r#"You write a script that an app saves and runs again later, in Rhai (not JavaScript, not Python). It runs on its own, with no person watching, using only the tools listed. Never write Python, bash or any other language: the app runs only Rhai.
+
+Reply with exactly two code blocks and nothing else:
+```json
+{"name": "<short name, a few words>", "summary": "<what it does, one sentence>", "inputs": {"<name>": {"type": "string|number|boolean", "description": "<what it is>", "default": <value from the goal>}}}
+```
+```rhai
+<the script>
+```
+Make values that someone may want to change on a later run (a site, a count, a folder, a topic) inputs, each with a default taken from the goal; read them as inputs.name. "inputs" may be {}.
+
+How scripts work:
+- Tools are functions that take one map: web_fetch(#{ url: "https://…" }). An MCP tool is mcp::server::tool(#{ .. }). tool("exact_name", #{ .. }) reaches one whose name has a dash.
+- A tool's result is a value: shell gives #{ exit_code, stdout, stderr } and throws when the command fails; read_file, write_file, edit_file, web_fetch, browser and delegate give text.
+- generate("instruction", data) has the model write text from data (summarise, translate, extract); data is kept apart from the instruction. decide("question", ["a", "b"], input) picks one option.
+- run_flow("Name", #{ .. }) runs another workflow. The script's last value is its result: make it short and readable.
+- Helpers: lines(), trimmed(), split(), parse_json(), to_json(), matches(pattern), quoted(value) for a value put into a shell command.
+- Rhai: declare with let; strings in backticks interpolate ${x}; use .len() not .length; closures are |x| x + 1; for x in list { }; try { } catch (e) { }; no ?. or ||-defaults.
+- Prefer web_fetch, read_file and MCP tools to shell; use shell only for what no other tool does.
+Write names of workflows, tools and team members out in quotes."#;
+
+/// The writer's message: the tools, the goal, and, after a round that failed, what it wrote and
+/// what went wrong.
+pub fn message(goal: &str, tools: &[ToolInfo], again: Option<(&Draft, &str)>) -> String {
+    let mut m = String::from("TOOLS:\n");
+    for t in tools.iter().take(script_ai::LISTED) {
+        m.push_str(&script_ai::signature_line(t));
+        m.push('\n');
+    }
+    m.push_str(&format!("\nGOAL: {}\n", goal.trim()));
+    if let Some((draft, wrong)) = again {
+        let head = json!({"name": draft.name, "summary": draft.summary, "inputs": draft.inputs});
+        m.push_str(&format!(
+            "\nYOUR LAST SCRIPT:\n```json\n{head}\n```\n```rhai\n{}\n```\nWHAT WENT WRONG:\n{wrong}\nWrite it again, fixed.\n",
+            draft.code.trim_end()
+        ));
+    }
+    m
+}
+
+/// The draft in a reply: its `json` block, if any, and its code.
+pub fn read(reply: &str) -> Result<Draft, String> {
+    let mut draft = Draft::default();
+    let mut code = None;
+    let mut rest = reply;
+    while let Some((_, after)) = rest.split_once("```") {
+        let (lang, body) = after.split_once('\n').unwrap_or((after, ""));
+        let Some((block, next)) = body.split_once("```") else {
+            code.get_or_insert(body);
+            break;
+        };
+        match lang.trim() {
+            "json" => {
+                let head: Value = serde_json::from_str(block.trim())
+                    .map_err(|e| format!("the json block is not JSON: {e}"))?;
+                draft.name = text(&head, "name");
+                draft.summary = text(&head, "summary");
+                if let Some(inputs) = head.get("inputs").filter(|v| !v.is_null()) {
+                    draft.inputs = serde_json::from_value(inputs.clone())
+                        .map_err(|e| format!("the inputs are not right: {e}"))?;
+                }
+            }
+            _ => {
+                code.get_or_insert(block);
+            }
+        }
+        rest = next;
+    }
+    let code = code.unwrap_or_default().trim_end();
+    if code.trim().is_empty() {
+        return Err("The reply had no rhai code block.".to_owned());
+    }
+    draft.code = format!("{code}\n");
+    Ok(draft)
+}
+
+fn text(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// Asks `model` for a script for `goal`, asking again while the check finds problems. The draft,
+/// and what the check still finds wrong with it, if anything.
+pub fn write(
+    model: &dyn Fn(&str, &str) -> Result<String, String>,
+    goal: &str,
+    tools: &[ToolInfo],
+    result: &dyn Fn(&str) -> Ty,
+    again: Option<(&Draft, &str)>,
+) -> Result<(Draft, Vec<String>), String> {
+    let mut asked = message(goal, tools, again);
+    let mut best = None;
+    for _ in 0..TRIES {
+        let draft = match read(&model(SYSTEM, &asked)?) {
+            Ok(d) => d,
+            Err(why) => {
+                asked = format!(
+                    "{}\nYour reply could not be used: {why}\n",
+                    message(goal, tools, again)
+                );
+                continue;
+            }
+        };
+        let known = Known {
+            tools,
+            result,
+            inputs: draft.input_types(),
+        };
+        let mut wrong: Vec<String> = draft.input_problems();
+        wrong.extend(
+            script_check::check(&draft.code, &known)
+                .problems
+                .iter()
+                .map(Problem::to_string),
+        );
+        if wrong.is_empty() {
+            return Ok((draft, wrong));
+        }
+        asked = message(goal, tools, Some((&draft, &wrong.join("\n"))));
+        best = Some((draft, wrong));
+    }
+    best.ok_or_else(|| "The model gave back no usable script.".to_owned())
+}
+
+/// The inputs a test run gets: each one's default.
+pub fn defaults(draft: &Draft) -> Value {
+    let map: Map<String, Value> = draft
+        .inputs
+        .iter()
+        .filter_map(|(k, i)| Some((k.clone(), i.default.clone()?)))
+        .collect();
+    Value::Object(map)
+}
+
+/// What a test run did, for the judge and the writer: the goal, its result or failure, and each
+/// call, the faked ones said to be.
+pub fn report(goal: &str, o: &Outcome) -> String {
+    let clip = |s: &str| crate::runs::clip(s.trim(), SHOWN).0;
+    let mut r = format!("GOAL: {}\n", goal.trim());
+    match &o.ending {
+        Ending::Succeeded => r.push_str(&format!("RESULT:\n{}\n", clip(&o.output))),
+        Ending::Failed { step, error } => r.push_str(&format!("FAILED at {step}: {error}\n")),
+        Ending::Waiting { step, .. } => r.push_str(&format!("STOPPED at {step}, which waits\n")),
+        Ending::Stopped => r.push_str("STOPPED\n"),
+    }
+    r.push_str("CALLS:\n");
+    for s in &o.steps {
+        let said = match &s.error {
+            Some(e) => format!("error: {}", clip(e)),
+            None if s.output.contains(FAKED) => "faked in the test, not really made".to_owned(),
+            None => clip(&s.output),
+        };
+        r.push_str(&format!("- {}: {} → {said}\n", s.id, s.what));
+    }
+    r
+}
+
+/// The judge's question about a [`report`].
+pub const JUDGE: &str = "Does this test run of a script do what the goal asks? Calls faked in the test were not really made: judge whether they would be right.";
+
+/// The system prompt when a model, not TypeSafe, judges.
+pub const JUDGE_SYSTEM: &str = "You check a test run of a script against its goal. Answer with one word: yes if it does what the goal asks, no if not. Calls faked in the test were not really made: judge whether they would be right.";
+
+/// A model's yes or no, as a probability.
+pub fn yes(reply: &str) -> f64 {
+    let first = reply
+        .trim()
+        .trim_start_matches(|c: char| !c.is_alphabetic())
+        .to_lowercase();
+    if first.starts_with("yes") { 1.0 } else { 0.0 }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::workflow::engine::StepLog;
+    use std::cell::RefCell;
+
+    fn tool(name: &str) -> ToolInfo {
+        ToolInfo {
+            name: name.into(),
+            description: format!("does {name}"),
+            schema: json!({"properties": {"url": {"type": "string"}}, "required": ["url"]}),
+        }
+    }
+
+    #[test]
+    fn tools_are_picked_by_typesafe_keeping_the_core_ones_and_those_it_could_not_judge() {
+        let tools = vec![
+            tool("web_fetch"),
+            tool("mcp__gmail__send"),
+            tool("mcp__news__latest"),
+            tool("mcp__broken__x"),
+        ];
+        let yes_no = |content: &str, _: &str| -> Result<f64, String> {
+            assert!(
+                !content.contains("web_fetch"),
+                "core tools are not asked about"
+            );
+            let tool = content.split("TOOL: ").nth(1).unwrap_or_default();
+            if tool.starts_with("mcp__news") {
+                Ok(0.9)
+            } else if tool.starts_with("mcp__broken") {
+                Err("down".into())
+            } else {
+                Ok(0.1)
+            }
+        };
+        let kept: Vec<String> = pick("latest news", tools, &yes_no)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(kept, ["web_fetch", "mcp__news__latest", "mcp__broken__x"]);
+    }
+
+    #[test]
+    fn a_reply_gives_its_head_and_code_in_either_order() {
+        let d = read("Here:\n```rhai\nlet n = inputs.count;\nn\n```\n```json\n{\"name\": \"Count\", \"summary\": \"Counts\", \"inputs\": {\"count\": {\"type\": \"number\", \"default\": 5}}}\n```").unwrap();
+        assert_eq!((d.name.as_str(), d.summary.as_str()), ("Count", "Counts"));
+        assert_eq!(d.code, "let n = inputs.count;\nn\n");
+        assert_eq!(defaults(&d), json!({"count": 5}));
+        assert!(read("```json\n{}\n```").is_err());
+        assert!(read("```json\nnot json\n```\n```rhai\n1\n```").is_err());
+    }
+
+    #[test]
+    fn the_writer_is_asked_again_with_what_the_check_found() {
+        let tools = vec![tool("web_fetch")];
+        let replies = [
+            "```json\n{\"name\": \"N\", \"inputs\": {\"site\": {\"type\": \"string\"}}}\n```\n```rhai\nweb_fetch(#{ link: inputs.site })\n```",
+            "```json\n{\"name\": \"N\", \"inputs\": {\"site\": {\"type\": \"string\", \"default\": \"https://a.b\"}}}\n```\n```rhai\nweb_fetch(#{ url: inputs.site })\n```",
+        ];
+        let asked = RefCell::new(Vec::new());
+        let model = |system: &str, m: &str| {
+            assert!(system.contains("Never write Python"));
+            asked.borrow_mut().push(m.to_owned());
+            Ok(replies[asked.borrow().len() - 1].to_owned())
+        };
+        let result = |_: &str| Ty::Str;
+        let (d, wrong) = write(&model, "fetch a site", &tools, &result, None).unwrap();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(d.code, "web_fetch(#{ url: inputs.site })\n");
+        let second = &asked.borrow()[1];
+        assert!(
+            second.contains("has no default") && second.contains("link"),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn the_report_shows_the_result_and_says_which_calls_were_faked() {
+        let step = |id: &str, output: &str| StepLog {
+            id: id.into(),
+            kind: "tool".into(),
+            what: format!("call {id}"),
+            output: output.into(),
+            error: None,
+            ms: 0,
+            path: String::new(),
+            rounds: Vec::new(),
+            running: false,
+        };
+        let o = Outcome {
+            output: "3 stories".into(),
+            steps: vec![step("line 1", "<html>"), step("line 2", FAKED)],
+            ..crate::workflow::script::empty()
+        };
+        let r = report("news", &o);
+        assert!(r.contains("RESULT:\n3 stories"), "{r}");
+        assert!(r.contains("line 2: call line 2 → faked in the test"), "{r}");
+        assert_eq!((yes("Yes."), yes("no"), yes("**yes**")), (1.0, 0.0, 1.0));
+    }
+}

@@ -1,0 +1,448 @@
+//! The `make_script` tool on the app's side: it hands [`crate::workflow::make_script`] the agent's
+//! model, TypeSafe and a test run, one stage at a time (pick and write on a worker, the test run as
+//! a workflow run, the judge on a worker), and saves what passes (see `docs/script-builder.md`, P4).
+
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Map, Value, json};
+
+use crate::app::{App, now};
+use crate::command::Finish;
+use crate::completion::ToolSpec;
+use crate::flows::{Go, Prep};
+use crate::models::ModelRef;
+use crate::store::Counted;
+use crate::usage::Source;
+use crate::workflow::definition::Definition;
+use crate::workflow::engine::{Ending, Outcome, Usage};
+use crate::workflow::make_script::{self, Draft, FAKED, PASS, ROUNDS};
+use crate::workflow::script_check::{self, ToolInfo, Ty};
+use crate::workflow::{Published, Saved, engine};
+
+pub const NAME: &str = "make_script";
+
+pub fn spec() -> ToolSpec {
+    ToolSpec {
+        name: NAME.into(),
+        description: "Build a script the person can run again later, and save it as one of your workflows. Use it whenever they ask for a script, an automation, or something to run again or on a schedule; do not write Python, bash or other code for them yourself unless they ask for a file in a specific language. Say in `goal` everything that matters (sites, accounts, what to keep, how the result should look): the script is written from `goal` alone, tested and checked before it is saved, which takes a minute. You get back its name, what it takes and what its test gave; run it later with run_workflow.".into(),
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "What the script should do, in full."},
+                "name": {"type": "string", "description": "A short name for it, if the person gave one."}
+            },
+            "required": ["goal"]
+        }),
+    }
+}
+
+/// A line saying what a call is, for lists: its goal.
+pub fn summary(args: &str) -> String {
+    serde_json::from_str::<Value>(args)
+        .ok()
+        .and_then(|v| v.get("goal").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| args.to_owned())
+}
+
+/// One `make_script` call on its way through.
+struct Making {
+    sid: String,
+    call: String,
+    agent_id: String,
+    goal: String,
+    name: Option<String>,
+    /// The tools the writer is shown: all the person's, then those TypeSafe picked.
+    tools: Vec<ToolInfo>,
+    /// For the writer's and the judge's calls: the agent's model.
+    model: Prep,
+    typesafe: Option<zeroize::Zeroizing<String>>,
+    cancel: Arc<AtomicBool>,
+    /// Rounds of write, test and judge done.
+    round: usize,
+    /// The last draft and what was wrong with it, for the next round.
+    last: Option<(Draft, String)>,
+    usage: Usage,
+}
+
+impl Making {
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// A model call that counts what it used.
+    fn ask(&self, used: &RefCell<Usage>, system: &str, message: &str) -> Result<String, String> {
+        let c = crate::flows::ask(&self.model, &self.cancel, system, message)?;
+        used.borrow_mut().add(Usage {
+            calls: 1,
+            input: c.tokens.input.unwrap_or(0),
+            output: c.tokens.output.unwrap_or(0),
+            cache_read: c.tokens.cache_read.unwrap_or(0),
+            cache_write: c.tokens.cache_write.unwrap_or(0),
+        });
+        Ok(c.text)
+    }
+}
+
+/// TypeSafe's probability of yes for `question` about `content`.
+fn yes_no(key: &str, content: &str, question: &str) -> Result<f64, String> {
+    let args = json!({"content": content, "question": question}).to_string();
+    let text = crate::typesafe::run(
+        crate::typesafe::BASE,
+        key,
+        None,
+        crate::typesafe::YES_NO,
+        &args,
+    );
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("yes_probability").and_then(Value::as_f64))
+        .ok_or(text)
+}
+
+/// The test run's stand-in for a call that would change something: reads and commands are made,
+/// the rest is faked.
+fn dry(name: &str, args: &Value) -> Option<Value> {
+    let reads = name == crate::tools::SHELL
+        || (name == crate::connector::NAME
+            && crate::connector::kind(name, &args.to_string())
+                == Some(crate::connector::approvals::Kind::Read));
+    (!reads).then(|| Value::String(FAKED.to_owned()))
+}
+
+impl App {
+    pub(crate) fn start_make_script(&mut self, sid: &str, call: &str, args: &str) {
+        let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let started = (|| {
+            let goal = text("goal").ok_or("say in `goal` what the script should do")?;
+            let agent_id = self
+                .roster
+                .owner_of(sid)
+                .map(|a| a.id.clone())
+                .ok_or("this chat has no agent")?;
+            let model = self.prepare_model(&agent_id)?;
+            Ok::<_, String>((goal, agent_id, model))
+        })();
+        let (goal, agent_id, model) = match started {
+            Ok(s) => s,
+            Err(why) => {
+                self.resolve(sid, call, format!("Error: {why}"), true);
+                self.start_next_command(sid);
+                return;
+            }
+        };
+        let job = Making {
+            sid: sid.to_owned(),
+            call: call.to_owned(),
+            agent_id,
+            goal,
+            name: text("name"),
+            tools: self.build_script_tools(),
+            model,
+            typesafe: self
+                .typesafe_connected()
+                .then(|| self.typesafe_key().ok())
+                .flatten(),
+            cancel: self.track(sid, call),
+            round: 0,
+            last: None,
+            usage: Usage::default(),
+        };
+        self.make_write(job, true);
+    }
+
+    /// Picks the tools, the first time, and has the model write the script.
+    fn make_write(&mut self, job: Making, first: bool) {
+        self.spawn(
+            move || {
+                let mut job = job;
+                if first && let Some(key) = &job.typesafe {
+                    let ask = |c: &str, q: &str| yes_no(key, c, q);
+                    job.tools = make_script::pick(&job.goal, std::mem::take(&mut job.tools), &ask);
+                }
+                let used = RefCell::new(Usage::default());
+                let model = |s: &str, m: &str| job.ask(&used, s, m);
+                let result = |t: &str| script_check::builtin_result(t).unwrap_or(Ty::Any);
+                let again = job.last.as_ref().map(|(d, w)| (d, w.as_str()));
+                let written = make_script::write(&model, &job.goal, &job.tools, &result, again);
+                job.usage.add(used.into_inner());
+                (job, written)
+            },
+            |app, (job, written)| app.make_test(job, written),
+        );
+    }
+
+    /// Runs what was written as a dry run with its default inputs.
+    fn make_test(&mut self, job: Making, written: Result<(Draft, Vec<String>), String>) {
+        if job.stopped() {
+            return self.make_finish(
+                job,
+                Finish::Stopped("Stopped before the script was made.".into()),
+            );
+        }
+        let (draft, wrong) = match written {
+            Ok(w) => w,
+            Err(why) => return self.make_failed(job, &why),
+        };
+        if !wrong.is_empty() {
+            let why = format!("The code still has problems:\n{}", wrong.join("\n"));
+            return self.make_again(job, draft, why);
+        }
+        let def = Definition {
+            script: draft.code.clone(),
+            inputs: draft.inputs.clone(),
+            ..Definition::default()
+        };
+        let ready = (|| {
+            let mut prep = self.prep_run(
+                &def,
+                None,
+                &job.agent_id,
+                crate::guard::ask::Where::Chat(job.sid.clone()),
+                NAME,
+            )?;
+            prep.dry = Some(Arc::new(dry));
+            prep.outside = self.tainted.get(&job.sid).cloned();
+            let given = make_script::defaults(&draft);
+            let inputs = engine::bind_inputs(&def, given.as_object().unwrap_or(&Map::new()))?;
+            Ok::<_, String>((prep, inputs))
+        })();
+        let (prep, inputs) = match ready {
+            Ok(r) => r,
+            Err(why) => return self.make_again(job, draft, format!("It cannot run: {why}")),
+        };
+        let cancel = Arc::clone(&job.cancel);
+        self.spawn_flow(prep, def, Go::Fresh(inputs), cancel, None, move |app, o| {
+            app.make_judge(job, draft, o);
+        });
+    }
+
+    /// Has TypeSafe, or else the model, judge the test run against the goal.
+    fn make_judge(&mut self, mut job: Making, draft: Draft, o: Outcome) {
+        job.usage.add(o.usage);
+        if job.stopped() || o.ending == Ending::Stopped {
+            return self.make_finish(
+                job,
+                Finish::Stopped("Stopped while the script was tested.".into()),
+            );
+        }
+        let report = make_script::report(&job.goal, &o);
+        if o.ending != Ending::Succeeded {
+            return self.make_again(job, draft, report);
+        }
+        self.spawn(
+            move || {
+                let used = RefCell::new(Usage::default());
+                let score = match &job.typesafe {
+                    Some(key) => yes_no(key, &report, make_script::JUDGE),
+                    None => job
+                        .ask(&used, make_script::JUDGE_SYSTEM, &report)
+                        .map(|r| make_script::yes(&r)),
+                };
+                job.usage.add(used.into_inner());
+                (job, draft, o, report, score)
+            },
+            |app, (job, draft, o, report, score)| match score {
+                Err(why) => app.make_failed(job, &format!("The test could not be judged: {why}")),
+                Ok(p) if p >= PASS => app.make_save(job, draft, &o, p),
+                Ok(p) => app.make_again(
+                    job,
+                    draft,
+                    format!("{report}\nJudged {p:.2} (it needs {PASS}): it does not do the goal well enough."),
+                ),
+            },
+        );
+    }
+
+    /// Writes it again with what went wrong, while rounds are left.
+    fn make_again(&mut self, mut job: Making, draft: Draft, wrong: String) {
+        job.round += 1;
+        if job.round >= ROUNDS {
+            let why = format!("after {ROUNDS} tries it still did not work. Last: {wrong}");
+            return self.make_failed(job, &why);
+        }
+        job.last = Some((draft, wrong));
+        self.make_write(job, false);
+    }
+
+    fn make_failed(&mut self, job: Making, why: &str) {
+        let (why, _) = crate::runs::clip(why, 3000);
+        self.make_finish(job, Finish::Done(format!("No script was saved: {why}")));
+    }
+
+    /// Saves the script among the agent's workflows and tells the agent about it.
+    fn make_save(&mut self, job: Making, draft: Draft, o: &Outcome, score: f64) {
+        let wanted = job
+            .name
+            .clone()
+            .or_else(|| Some(draft.name.clone()).filter(|n| !n.is_empty()))
+            .unwrap_or_else(|| "Script".to_owned());
+        let mut name = wanted.clone();
+        let mut n = 2;
+        while self.workflow_name_taken(&name, None) {
+            name = format!("{wanted} {n}");
+            n += 1;
+        }
+        let definition = Definition {
+            script: draft.code.clone(),
+            inputs: draft.inputs.clone(),
+            ..Definition::default()
+        };
+        // Published as made, so agents and schedules run it at once.
+        let w = Saved {
+            id: crate::model::new_id(),
+            name: name.clone(),
+            goal: draft.summary.clone(),
+            published: Some(Published {
+                definition: definition.clone(),
+                at: now(),
+            }),
+            definition,
+            created_at: now(),
+        };
+        self.save("make_script", |db| db.insert_workflow(&w));
+        self.workflows.push(w.clone());
+        self.list_workflow(&job.agent_id, &w.id, true);
+        let mut told = format!("Saved the script workflow {name:?}: {}", draft.summary);
+        if !draft.inputs.is_empty() {
+            let inputs: Vec<String> = draft
+                .inputs
+                .iter()
+                .map(|(k, i)| match &i.default {
+                    Some(d) => format!("{k} (default {d})"),
+                    None => k.clone(),
+                })
+                .collect();
+            told.push_str(&format!("\nInputs: {}", inputs.join(", ")));
+        }
+        let beyond = self.tools_beyond(&job.agent_id, &draft.code);
+        if !beyond.is_empty() {
+            told.push_str(&format!(
+                "\nIt uses tools you were not given: {}",
+                beyond.join(", ")
+            ));
+        }
+        let (result, _) = crate::runs::clip(o.output.trim(), 2000);
+        told.push_str(&format!(
+            "\nIts test (writes faked) passed, judged {score:.2}, and gave:\n{result}\nRun it with run_workflow."
+        ));
+        self.make_finish(job, Finish::Done(told));
+    }
+
+    /// The tools `code` calls that agent `agent_id` was not given.
+    fn tools_beyond(&self, agent_id: &str, code: &str) -> Vec<String> {
+        let Some(agent) = self.roster.agent_ref(agent_id) else {
+            return Vec::new();
+        };
+        let offered = crate::tools::offered(
+            &agent.tools,
+            self.typesafe_connected(),
+            &crate::mcp::specs(&self.mcp.servers),
+        );
+        crate::workflow::script::uses(code)
+            .tools
+            .into_iter()
+            .filter(|t| !offered.iter().any(|o| &o.name == t))
+            .collect()
+    }
+
+    fn make_finish(&mut self, job: Making, finish: Finish) {
+        let model = ModelRef::new(&job.model.provider, &job.model.model);
+        let agent_name = self
+            .roster
+            .agent_ref(&job.agent_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        let who = Counted {
+            model: &model,
+            agent_id: &job.agent_id,
+            agent_name: &agent_name,
+            source: Source::Workflow,
+        };
+        self.count_flow_usage(now(), job.usage, &who);
+        self.command_done(&job.sid, &job.call, finish);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::time::Duration;
+
+    use rune::TextEdit;
+
+    use crate::testing::{EVENTS, TempDb, app_with_server, call_stream, text_stream};
+
+    fn draft(word: &str) -> &'static str {
+        Box::leak(
+            format!(
+                "```json\n{{\"name\": \"Hello\", \"summary\": \"Says hello\", \"inputs\": {{\"who\": {{\"type\": \"string\", \"default\": \"{word}\"}}}}}}\n```\n```rhai\nshell(#{{ command: `echo ${{quoted(inputs.who)}}` }}).stdout.trimmed()\n```"
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    #[test]
+    fn a_script_is_written_tested_judged_written_again_and_saved_for_the_agent() {
+        let db = TempDb::new();
+        let (mut app, seen) = app_with_server(
+            &db,
+            vec![
+                (
+                    200,
+                    EVENTS,
+                    call_stream(super::NAME, serde_json::json!({"goal": "say hello"})),
+                ),
+                (200, EVENTS, text_stream(draft("nope"))),
+                (200, EVENTS, text_stream("No.")),
+                (200, EVENTS, text_stream(draft("hello"))),
+                (200, EVENTS, text_stream("Yes")),
+                (200, EVENTS, text_stream("Saved it.")),
+            ],
+        );
+        app.composer.edit = TextEdit::new("make me a script that says hello");
+        app.send();
+        let next = || {
+            seen.recv_timeout(Duration::from_secs(5))
+                .expect("a request")
+        };
+        let chat = next();
+        assert!(chat.contains(super::NAME), "every agent has the tool");
+        let writer = next();
+        assert!(
+            writer.contains("never write python") && writer.contains("goal: say hello"),
+            "{writer}"
+        );
+        assert!(
+            !writer.contains("make me a script"),
+            "the writer sees the goal alone"
+        );
+        let judge = next();
+        assert!(judge.contains("result:\\nnope"), "{judge}");
+        let again = next();
+        assert!(
+            again.contains("judged 0.00") && again.contains("your last script"),
+            "{again}"
+        );
+        let _ = next();
+        let told = next();
+        assert!(
+            told.contains("saved the script workflow \\\"hello\\\""),
+            "{told}"
+        );
+        assert!(told.contains("who (default \\\"hello\\\")"), "{told}");
+
+        let w = app.workflows.iter().find(|w| w.name == "Hello").unwrap();
+        assert!(w.definition.is_script() && w.live().is_some());
+        assert!(app.current().unwrap().workflows.contains(&w.id));
+        assert!(app.commands.is_empty());
+    }
+}

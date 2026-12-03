@@ -4,7 +4,7 @@ A workflow can be written as code: a Rhai script whose tool calls are typed, che
 before it runs, and gated like every other tool call. It is a second way to write a workflow, for
 people who would rather type than stack cards.
 
-Status: agreed 2026-12-02 (interview). **P1–P3 built** on `feat/script-builder` (no PR yet). Builds on
+Status: agreed 2026-12-02 (interview). **P1–P3 built** on `feat/script-builder` (no PR yet). **P4 (`make_script`) agreed 2026-12-03**, being built. Builds on
 `docs/workflow-builder.md`; read that and `src/workflow/mod.rs` first.
 
 ## What exists today
@@ -157,6 +157,75 @@ branches. Anything not known is `any` and never an error, so the checker never b
   tools before it runs and refused with the problems ("nothing ran"); `ask` is refused. The
   list-and-judge prompts still show the `steps` form, which they are tuned on.
 - Chat → script is a chat saved as a workflow (as before), then "Write it as a script…".
+
+## P4: `make_script`, an AI that builds a script to rerun
+
+Agreed 2026-12-03 (interview). Asked for "a script I can rerun", a local model wrote Python: the
+agent had `script` (runs Rhai once, saves nothing) and `teach_workflow` (saves the chat's past calls
+as steps), and nothing for "make me something to rerun". `make_script` is that tool.
+
+**Tool.** `make_script {goal, name?}` (P2 adds `update?`). Every agent has it. Its description says
+to use it whenever asked for a script, an automation or something to run again, and not to write
+Python or bash for the person unless they ask for a file in a language.
+
+**Pipeline** (the agent waits; Stop cancels between stages):
+
+1. *Candidates*: every tool the person has (built-ins, connected MCP servers and extensions,
+   TypeSafe, `browser`), as the script editor lists them, not only the calling agent's.
+2. *Filter*: TypeSafe `yes_no` per tool, "would it help a script do the goal?", in parallel; kept at
+   ≥ `KEEP` (0.5). The five core built-ins always stay; a call that fails keeps its tool. No
+   TypeSafe: no filter, the writer sees the list capped as Ask AI does.
+3. *Write*: one separate call to the agent's model with its own instruction (Rhai, how tools are
+   called, the kept tools' signatures, inputs with defaults from the goal, no Python). Reply: a
+   `json` block (name, summary, inputs) and a `rhai` block. The checker's problems go back for up
+   to 3 tries, as in Ask AI.
+4. *Test*: the script runs with its default inputs as a dry run: reads and `shell` are real (the
+   guard asks on risky commands in the chat), writes, sends, MCP tools that are not reads by name
+   and browser actions that change a page are faked with a marked placeholder.
+5. *Judge*: TypeSafe `yes_no` over goal + result + call log (faked calls marked), "does this run do
+   the goal?"; passes at ≥ `PASS` (0.7). No TypeSafe: the agent's model answers yes or no. Failed,
+   errored or unrunnable (a tool it cannot reach), the writer gets the code, the result, the error
+   and the score, and writes again: `ROUNDS` (3) in all, then nothing is saved and the agent is told
+   why.
+6. *Save*: a script workflow, added to the calling agent's workflows; a taken name gets " 2". The
+   agent hears the name, summary, inputs, test result and score, and the tools the script uses that
+   the agent was not given.
+
+### ADR-8: A separate, single-purpose call writes the script
+Accepted. The writer is its own call with its own instruction and only the tools that matter, not
+the chat agent's context. A chat model given 100 tool schemas and a long chat writes worse code
+than one call that only writes Rhai. Cost: the chat's context does not reach the writer; the agent
+puts what matters in `goal`.
+
+### ADR-9: All the person's tools, shown in the result
+Accepted. Candidates are all the person's tools, so a script may use one its agent was never
+given. The guard and approvals still apply when it runs, and the result names such tools, so it is
+seen. Alternative (agent's tools only) was safer but made scripts weaker than the editor.
+
+### ADR-10: Test is a dry run with real shell
+Accepted. Reads and shell are real so the judge sees real data; writes and sends are faked so a
+test cannot email or overwrite. Cost: output after a faked write is placeholder text; the judge is
+told which calls were faked.
+
+### As built (P4.1)
+
+- `workflow/make_script.rs` (no app): `pick` (TypeSafe per tool, 8 at once, core built-ins kept,
+  failures kept), `SYSTEM` / `message` / `read` (a `json` head and a `rhai` block, either order) /
+  `write` (check + inputs-need-defaults, 3 tries), `defaults`, `report` (result, calls, faked
+  ones said), `JUDGE` / `JUDGE_SYSTEM` / `yes`.
+- `script_maker.rs` (app): stages hop between worker and UI thread: pick + write on a worker →
+  `prep_run` for the written script with `Prep.dry` (shell and browser reads real, the rest gives
+  `FAKED`) → `spawn_flow` test → judge on a worker → save or write again. A script that cannot be
+  prepared (tool unreachable, no account) counts as a failed round, said to the writer.
+- Saved published as made, listed for the calling agent; usage counted as a workflow's.
+- The `script` tool's description points to `make_script` for something to run again.
+
+### P4 phases
+
+- **P4.1** pipeline end to end: tool, filter, writer, dry-run test, judge, save, result.
+- **P4.2** live stage card in the chat (picking tools n/N → writing → testing → judging → saved),
+  `update: <name>` starting from that script's code.
+- **P4.3** live check on a local model (Script Kitty), tune `KEEP` / `PASS`.
 
 ## Risks
 

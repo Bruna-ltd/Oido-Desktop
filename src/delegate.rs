@@ -996,7 +996,7 @@ impl App {
         }
     }
 
-    fn typesafe_key(&self) -> Result<zeroize::Zeroizing<String>, String> {
+    pub(crate) fn typesafe_key(&self) -> Result<zeroize::Zeroizing<String>, String> {
         let db = self
             .store
             .as_ref()

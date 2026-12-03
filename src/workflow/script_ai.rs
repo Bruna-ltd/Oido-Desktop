@@ -10,7 +10,7 @@ use super::script_check::{self, Known, Problem, ToolInfo, Ty};
 const ATTEMPTS: usize = 3;
 /// The most tools listed for the model, so many MCP tools do not crowd out the task.
 // ponytail: the first ones listed; pick by relevance to the ask if lists this long matter.
-const LISTED: usize = 150;
+pub(super) const LISTED: usize = 150;
 
 pub const SYSTEM: &str = r#"You write scripts for an automated workflow, in Rhai (not JavaScript). Reply with only the whole script in one ```rhai code block, and nothing else.
 
@@ -27,7 +27,7 @@ Keep what already works; change only what is asked or wrong."#;
 
 /// A tool in a line: how a script calls it, its arguments (a `?` after one that may be left out)
 /// and what it is for.
-fn signature_line(t: &ToolInfo) -> String {
+pub(super) fn signature_line(t: &ToolInfo) -> String {
     let call = match t
         .name
         .strip_prefix(crate::mcp::PREFIX)
