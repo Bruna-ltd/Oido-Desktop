@@ -695,8 +695,14 @@ mod probe {
         let Some(key) = key() else {
             return println!("TYPESAFE_API_KEY not set; skipped");
         };
+        // What the app offers a script (see `build_script_tools`), less MCP servers and delegate.
         let mut tools: Vec<ToolInfo> = crate::tools::registered()
             .into_iter()
+            .filter(|t| {
+                crate::workflow::definition::STEP_TOOLS.contains(&t.name.as_str())
+                    || crate::typesafe::is_tool(&t.name)
+                    || t.name == crate::connector::NAME
+            })
             .map(|t| ToolInfo {
                 name: t.name,
                 description: t.description,
@@ -724,7 +730,7 @@ mod probe {
             for ((_, q), p) in qs.iter().zip(&got) {
                 let name = q
                     .split_whitespace()
-                    .nth(11)
+                    .nth(12)
                     .unwrap_or(q)
                     .trim_end_matches('?');
                 s.push((*p, name.to_owned()));
@@ -776,10 +782,59 @@ mod probe {
             "<page>",
         );
         let list = "1. CTP Gazimağusa'da miting düzenledi\n   Summary: The CTP held a rally in Famagusta, pledging to form a government for everyone.\n   Link: https://www.kibrispostasi.com/c88-GAZIMAGUSA/n621829\n2. Dursun Oğuz: TAKBİS ile tapuda yeni dönem başladı\n   Summary: A new era in land registry began with the TAKBİS system.\n   Link: https://www.kibrispostasi.com/c35-KIBRIS_HABERLERI/n621825\n3. Çorum İskilip'te 5,5 büyüklüğünde deprem\n   Summary: A 5.5 earthquake hit İskilip in Çorum and was felt in Ankara.\n   Link: https://www.kibrispostasi.com/c36-TURKIYE/n621822";
+        let more = [
+            (
+                "Lefkoşa'da su kesintisi yarın sürecek",
+                "Water cuts in Nicosia will continue tomorrow while pipes are repaired.",
+                "c87-LEFKOSA/n621820",
+            ),
+            (
+                "Akaryakıt fiyatlarında indirim",
+                "Fuel prices were cut by up to 2 lira a litre from midnight.",
+                "c35-KIBRIS_HABERLERI/n621818",
+            ),
+            (
+                "Girne'de trafik kazası: 2 yaralı",
+                "Two people were injured in a car crash on the Kyrenia ring road.",
+                "c86-GIRNE/n621815",
+            ),
+            (
+                "Meclis bütçe görüşmelerine başladı",
+                "Parliament began debating next year's budget.",
+                "c35-KIBRIS_HABERLERI/n621811",
+            ),
+            (
+                "Fırtına uyarısı: kuzey sahillerinde dalga",
+                "Forecasters warned of storms and high waves on the north coast.",
+                "c35-KIBRIS_HABERLERI/n621808",
+            ),
+            (
+                "Doğu Akdeniz Üniversitesi'ne yeni rektör",
+                "Eastern Mediterranean University named a new rector.",
+                "c88-GAZIMAGUSA/n621804",
+            ),
+            (
+                "Hellim ihracatı yüzde 12 arttı",
+                "Halloumi exports rose 12 percent this year.",
+                "c35-KIBRIS_HABERLERI/n621801",
+            ),
+        ];
+        let mut ten = list.to_owned();
+        for (i, (title, summary, path)) in more.iter().enumerate() {
+            ten.push_str(&format!(
+                "\n{}. {title}\n   Summary: {summary}\n   Link: https://www.kibrispostasi.com/{path}",
+                i + 4
+            ));
+        }
         let cases = [
             (
-                "good: list with summaries and links",
+                "good: 10 items with summaries and links",
                 true,
+                outcome(&ten, &[fetch, ("generate List the 10 newest…", &ten)]),
+            ),
+            (
+                "3 items when about 10 asked",
+                false,
                 outcome(list, &[fetch, ("generate List the 10 newest…", list)]),
             ),
             (
