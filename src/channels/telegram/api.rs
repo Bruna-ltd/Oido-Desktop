@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::format;
-use crate::channels::{Button, Out, Place};
+use crate::channels::{Button, Out, Place, Quote};
 use crate::update::VERSION;
 
 pub const API: &str = "https://api.telegram.org";
@@ -347,6 +347,7 @@ pub fn upload(
     name: &str,
     bytes: &[u8],
     caption: Option<&str>,
+    quote: Option<&Quote>,
 ) -> Result<(), Error> {
     let agent = agent(Duration::from_secs(300));
     if is_photo(name) && bytes.len() <= MAX_PHOTO {
@@ -359,6 +360,7 @@ pub fn upload(
             name,
             bytes,
             caption,
+            quote,
         ) {
             Err(Error::Refused(_)) => {}
             other => return other,
@@ -373,6 +375,7 @@ pub fn upload(
         name,
         bytes,
         caption,
+        quote,
     )
 }
 
@@ -389,6 +392,7 @@ fn send_part(
     name: &str,
     bytes: &[u8],
     caption: Option<&str>,
+    quote: Option<&Quote>,
 ) -> Result<(), Error> {
     let boundary = format!("oido-{}", uuid::Uuid::new_v4().simple());
     let mut body = Vec::with_capacity(bytes.len() + 512);
@@ -404,6 +408,9 @@ fn send_part(
     if let Some(caption) = caption.filter(|c| !c.trim().is_empty()) {
         // Telegram takes captions up to 1024 characters.
         text("caption", &caption.chars().take(1024).collect::<String>());
+    }
+    if let Some(q) = quote {
+        text("reply_parameters", &replying(q).to_string());
     }
     // A file name cannot break out of its quotes or its line.
     let safe: String = name
@@ -482,6 +489,11 @@ pub(super) fn send(agent: &ureq::Agent, base: &str, token: &Token, out: &Out) ->
     }
 }
 
+/// What makes a message a reply to `quote`'s. It still goes if that one was deleted.
+fn replying(quote: &Quote) -> Value {
+    json!({"message_id": id(&quote.id), "allow_sending_without_reply": true})
+}
+
 /// A chat or message id as Telegram takes it: a number where it is one.
 fn id(s: &str) -> Value {
     s.parse::<i64>().map_or_else(|_| json!(s), |n| json!(n))
@@ -503,6 +515,7 @@ fn send_once(agent: &ureq::Agent, base: &str, token: &Token, out: &Out) -> Resul
                 to: to.clone(),
                 text: text.clone(),
                 buttons: Vec::new(),
+                quote: None,
             };
             reply.answer(send(agent, base, token, &say).map_err(|e| e.to_string()));
             Ok(())
@@ -530,7 +543,12 @@ fn send_once(agent: &ureq::Agent, base: &str, token: &Token, out: &Out) -> Resul
             }
             call::<bool>(agent, base, token, "answerCallbackQuery", &body).map(drop)
         }
-        Out::Say { to, text, buttons } => {
+        Out::Say {
+            to,
+            text,
+            buttons,
+            quote,
+        } => {
             let parts = format::render(text);
             let last = parts.html.len().saturating_sub(1);
             for (i, part) in parts.html.iter().enumerate() {
@@ -542,6 +560,9 @@ fn send_once(agent: &ureq::Agent, base: &str, token: &Token, out: &Out) -> Resul
                 });
                 if i == last && !buttons.is_empty() {
                     body["reply_markup"] = keyboard(buttons);
+                }
+                if let Some(q) = quote {
+                    body["reply_parameters"] = replying(q);
                 }
                 match call::<Value>(agent, base, token, "sendMessage", &body) {
                     // Formatting Telegram cannot read: the same words, unformatted.
@@ -660,6 +681,7 @@ mod tests {
                 label: "Yes".into(),
                 data: "a:1".into(),
             }],
+            quote: None,
         };
         send(&agent(Duration::from_secs(5)), &base, &token, &out).unwrap();
         let first = seen.recv().unwrap();
@@ -712,6 +734,10 @@ mod tests {
             "chart\"x.png",
             b"not really",
             Some("Here"),
+            Some(&Quote {
+                id: "9".into(),
+                line: "chart?".into(),
+            }),
         )
         .unwrap();
         let photo = seen.recv().unwrap();
@@ -723,6 +749,10 @@ mod tests {
         assert!(doc.contains("/senddocument "), "{doc}");
         assert!(doc.contains("filename=\"chart_x.png\"") && doc.contains("not really"));
         assert!(doc.contains("name=\"caption\"\r\n\r\nhere"));
+        assert!(
+            doc.contains(r#"{"allow_sending_without_reply":true,"message_id":9}"#),
+            "a reply to their message: {doc}"
+        );
         upload(
             &base,
             &token,
@@ -730,11 +760,14 @@ mod tests {
             "notes.txt",
             b"hi",
             None,
+            None,
         )
         .unwrap();
         let txt = seen.recv().unwrap();
         assert!(
-            txt.contains("/senddocument ") && !txt.contains("caption"),
+            txt.contains("/senddocument ")
+                && !txt.contains("caption")
+                && !txt.contains("reply_parameters"),
             "{txt}"
         );
     }

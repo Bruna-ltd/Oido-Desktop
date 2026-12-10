@@ -195,14 +195,44 @@ pub struct Button {
     pub data: String,
 }
 
+/// A message of theirs that what goes back answers, shown with it: its id, for channels that
+/// reply to a message (Telegram, WhatsApp), and its first line, for one that quotes in words
+/// (Slack).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quote {
+    pub id: String,
+    pub line: String,
+}
+
+/// The longest first line a [`Quote`] keeps, in characters.
+const QUOTE_CHARS: usize = 100;
+
+impl Quote {
+    /// Message `id`, which says `text` (or, with no words, sends file `file`).
+    fn of(id: Option<String>, text: &str, file: Option<&str>) -> Option<Quote> {
+        let first = text.trim().lines().next().unwrap_or_default().trim();
+        let first = if first.is_empty() {
+            file.unwrap_or_default()
+        } else {
+            first
+        };
+        let mut line: String = first.chars().take(QUOTE_CHARS).collect();
+        if first.chars().count() > QUOTE_CHARS || text.trim().lines().nth(1).is_some() {
+            line.push('…');
+        }
+        Some(Quote { id: id?, line })
+    }
+}
+
 /// Something to send, in order, from the channel's own thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Out {
-    /// A message, written in Markdown, with buttons under it.
+    /// A message, written in Markdown, with buttons under it, answering `quote` if it is set.
     Say {
         to: Place,
         text: String,
         buttons: Vec<Button>,
+        quote: Option<Quote>,
     },
     /// A message an agent sends with a channel tool, written in Markdown: how it went is answered
     /// on `reply`, so the agent is told.
@@ -238,6 +268,7 @@ pub enum Out {
         name: String,
         caption: Option<String>,
         reply: Reply,
+        quote: Option<Quote>,
     },
 }
 
@@ -413,6 +444,10 @@ pub struct Channel {
     delivered: HashMap<String, usize>,
     /// Where each chat's person last wrote from, where its replies go.
     places: HashMap<String, Place>,
+    /// The message each chat's turn answers, which all it sends back shows (see [`Quote`]).
+    answering: HashMap<String, Quote>,
+    /// The last message waiting in each chat's queue: what the turn answers once the queue goes.
+    answers_next: HashMap<String, Quote>,
     /// The messages each chat's agent has taken up and not yet answered, marked as worked on.
     working: HashMap<String, Vec<(Place, String)>>,
     /// What each live button does, by the data it sends back.
@@ -461,6 +496,17 @@ impl Channel {
 
     /// Sends `markdown` to `to`, with `buttons` under it.
     fn say_with(&mut self, to: &Place, markdown: &str, buttons: Vec<Button>) {
+        self.say_quoting(to, markdown, buttons, None);
+    }
+
+    /// Sends `markdown` to `to`, with `buttons` under it, answering `quote`.
+    fn say_quoting(
+        &mut self,
+        to: &Place,
+        markdown: &str,
+        buttons: Vec<Button>,
+        quote: Option<Quote>,
+    ) {
         if markdown.trim().is_empty() {
             return;
         }
@@ -468,7 +514,14 @@ impl Channel {
             to: to.clone(),
             text: markdown.to_owned(),
             buttons,
+            quote,
         });
+    }
+
+    /// Sends `markdown` to `to` from chat `sid`'s turn, answering the message it answers.
+    fn reply(&mut self, sid: &str, to: &Place, markdown: &str, buttons: Vec<Button>) {
+        let quote = self.answering.get(sid).cloned();
+        self.say_quoting(to, markdown, buttons, quote);
     }
 
     /// Sends `markdown` to `user` privately.
@@ -581,6 +634,31 @@ impl Channels {
         Kind::ALL.into_iter().find(|k| self.get(*k).binds(sid))
     }
 
+    /// Chat `sid`'s queue went as one message: its turn answers the last that waited.
+    pub(crate) fn queue_went(&mut self, sid: &str) {
+        if let Some(kind) = self.kind_of(sid) {
+            let c = self.get_mut(kind);
+            match c.answers_next.remove(sid) {
+                Some(q) => c.answering.insert(sid.to_owned(), q),
+                None => c.answering.remove(sid),
+            };
+        }
+    }
+
+    /// You wrote in chat `sid` in the app (`queued`: it waits for the turn going on): what goes
+    /// back answers no message of theirs.
+    pub(crate) fn typed_in_app(&mut self, sid: &str, queued: bool) {
+        if let Some(kind) = self.kind_of(sid) {
+            let c = self.get_mut(kind);
+            if queued {
+                &mut c.answers_next
+            } else {
+                &mut c.answering
+            }
+            .remove(sid);
+        }
+    }
+
     /// The channel chat `sid` can send files on: one whose person last wrote privately (a file
     /// never goes into a group's thread) on a channel that takes files from agents.
     pub fn files_go(&self, sid: &str) -> Option<Kind> {
@@ -589,6 +667,14 @@ impl Channels {
         let user = c.user_of(sid)?;
         (send::takes_files(kind) && c.place_of(sid, &user).thread.is_none()).then_some(kind)
     }
+}
+
+/// Puts `quote` in `map` for chat `sid`, or takes out what was there when there is none.
+fn set(map: &mut HashMap<String, Quote>, sid: &str, quote: Option<Quote>) {
+    match quote {
+        Some(q) => map.insert(sid.to_owned(), q),
+        None => map.remove(sid),
+    };
 }
 
 /// An invite's token: 80 random bits, in hex; empty when there is no randomness.
@@ -1017,10 +1103,20 @@ impl App {
                 ..
             } => {
                 let text = text.trim();
+                let quote = Quote::of(id, text, picture.as_ref().map(|p| p.name.as_str()));
+                // What is said back answers their message.
+                let tell = |s: &mut App, said: &str| {
+                    s.channels.get_mut(kind).say_quoting(
+                        &Place::private(&from.id),
+                        said,
+                        Vec::new(),
+                        quote.clone(),
+                    );
+                };
                 if picture.is_none()
                     && let Some(said) = self.answer_by_code(kind, &from.id, text)
                 {
-                    self.channels.get_mut(kind).say(&from.id, &said);
+                    tell(self, &said);
                     return;
                 }
                 let mut prompt = Prompt::from(text);
@@ -1032,8 +1128,8 @@ impl App {
                     match file {
                         Ok(file) => prompt.attachments.push(file),
                         Err(why) => {
-                            self.channels.get_mut(kind).say(
-                                &from.id,
+                            tell(
+                                self,
                                 &format!("⚠️ {} was not sent to the agent: {why}", p.name),
                             );
                             return;
@@ -1041,14 +1137,14 @@ impl App {
                     }
                 }
                 if prompt.is_empty() {
-                    self.channels.get_mut(kind).say(&from.id, READABLE);
+                    tell(self, READABLE);
                     return;
                 }
                 if let Some(why) = self.intake_refusal(kind, &from.id, text, at) {
-                    self.channels.get_mut(kind).say(&from.id, &why);
+                    tell(self, &why);
                     return;
                 }
-                self.channel_ask(kind, &from.id, &place, id, prompt);
+                self.channel_ask(kind, &from.id, &place, quote, prompt);
             }
             Heard::Overheard(_) => {}
         }
@@ -1157,6 +1253,7 @@ impl App {
                     return;
                 };
                 self.queued.remove(&sid);
+                self.channels.get_mut(kind).answers_next.remove(&sid);
                 // A reply being written ends as stopped, and that goes back like any reply.
                 let writing = self.live.contains_key(&sid);
                 self.cancel_session(&sid);
@@ -1314,7 +1411,7 @@ impl App {
         kind: Kind,
         user: &str,
         place: &Place,
-        id: Option<String>,
+        quote: Option<Quote>,
         prompt: Prompt,
     ) {
         let Some((agent, name)) = self.agent_for(kind, user) else {
@@ -1330,7 +1427,9 @@ impl App {
             _ => Some(format!("⚠️ {name} has no model to answer with.")),
         };
         if let Some(why) = refused.or_else(|| self.off_topic(kind, user, &agent, &prompt.text)) {
-            self.channels.get_mut(kind).say(user, &why);
+            self.channels
+                .get_mut(kind)
+                .say_quoting(&Place::private(user), &why, Vec::new(), quote);
             return;
         }
         let Some(sid) = self.channel_chat(kind, user, &agent) else {
@@ -1339,7 +1438,7 @@ impl App {
         let c = self.channels.get_mut(kind);
         c.places.insert(sid.clone(), place.clone());
         // Taken up, whichever way it goes on: marked until the agent is done.
-        if let Some(message) = id {
+        if let Some(message) = quote.as_ref().map(|q| q.id.clone()) {
             c.working
                 .entry(sid.clone())
                 .or_default()
@@ -1361,7 +1460,9 @@ impl App {
                 .question_of(&sid, &call)
                 .and_then(|q| press::picked(&q, text))
                 .unwrap_or_else(|| text.to_owned());
-            self.channels.get_mut(kind).forget_answers(&sid);
+            let c = self.channels.get_mut(kind);
+            c.forget_answers(&sid);
+            set(&mut c.answering, &sid, quote);
             self.resolve(&sid, &call, answer, true);
             return;
         }
@@ -1376,12 +1477,13 @@ impl App {
             } else {
                 format!("{name} waits for your answer first. This goes after it.")
             };
-            self.queued.entry(sid).or_default().push(prompt);
-            self.channels
-                .get_mut(kind)
-                .say_with(place, &waits, Vec::new());
+            self.queued.entry(sid.clone()).or_default().push(prompt);
+            let c = self.channels.get_mut(kind);
+            c.say_quoting(place, &waits, Vec::new(), quote.clone());
+            set(&mut c.answers_next, &sid, quote);
             return;
         }
+        set(&mut self.channels.get_mut(kind).answering, &sid, quote);
         self.post(&sid, prompt);
     }
 
@@ -1510,14 +1612,14 @@ impl App {
         let c = self.channels.get_mut(kind);
         if !said.is_empty() {
             let to = c.place_of(sid, &user);
-            c.say_with(&to, &said.join("\n\n"), Vec::new());
+            c.reply(sid, &to, &said.join("\n\n"), Vec::new());
         }
         if let Some((call, q)) = asked {
             self.offer_question(kind, &user, sid, &call, &q);
         }
         let c = self.channels.get_mut(kind);
         for (text, buttons) in offers {
-            c.say_with(&Place::private(&user), &text, buttons);
+            c.reply(sid, &Place::private(&user), &text, buttons);
         }
         true
     }
@@ -1753,6 +1855,7 @@ mod tests {
                 to: Place::private(ADA),
                 text: "Hello **Ada**".into(),
                 buttons: Vec::new(),
+                quote: None,
             }),
             "{sent:?}"
         );
@@ -1909,6 +2012,61 @@ mod tests {
         app.composer.edit = TextEdit::new("from the desk");
         app.send();
         assert_eq!(said(&mut app), vec!["two".to_owned()]);
+    }
+
+    #[test]
+    fn what_goes_back_answers_the_message_it_answers_and_not_one_typed_in_the_app() {
+        let db = TempDb::new();
+        let (mut app, _) = paired(
+            &db,
+            vec![text_stream("one"), text_stream("two"), text_stream("three")],
+        );
+        let write_as = |app: &mut App, id: &str, text: &str| {
+            let at = now();
+            let mut h = heard(ADA, text, at);
+            if let Heard::Message { id: own, .. } = &mut h {
+                *own = Some(id.into());
+            }
+            app.hear(T, h, at);
+        };
+        let quoted = |app: &mut App| -> Vec<(String, Option<Quote>)> {
+            std::mem::take(&mut app.channels.telegram.sent)
+                .into_iter()
+                .filter_map(|o| match o {
+                    Out::Say { text, quote, .. } => Some((text, quote)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let q = |id: &str, line: &str| {
+            Some(Quote {
+                id: id.into(),
+                line: line.into(),
+            })
+        };
+        write_as(&mut app, "1", "hi there\nand more");
+        assert_eq!(quoted(&mut app), vec![("one".into(), q("1", "hi there…"))]);
+
+        // Two wait while it works: each is told so, answering it; they go as one, and what
+        // goes back answers the last.
+        let sid = bound(&app);
+        app.track(&sid, "running");
+        write_as(&mut app, "2", "second");
+        write_as(&mut app, "3", "third");
+        let waits = quoted(&mut app);
+        assert_eq!(
+            waits.iter().map(|(_, q)| q.clone()).collect::<Vec<_>>(),
+            vec![q("2", "second"), q("3", "third")],
+            "{waits:?}"
+        );
+        app.commands.clear();
+        app.send_queued(&sid);
+        assert_eq!(quoted(&mut app), vec![("two".into(), q("3", "third"))]);
+
+        app.open_chat(&sid);
+        app.composer.edit = TextEdit::new("from the desk");
+        app.send();
+        assert_eq!(quoted(&mut app), vec![("three".into(), None)]);
     }
 
     #[test]
@@ -2628,7 +2786,9 @@ mod tests {
         let card = std::mem::take(&mut app.channels.telegram.sent)
             .into_iter()
             .find_map(|o| match o {
-                Out::Say { to, text, buttons } if !buttons.is_empty() => Some((to, text, buttons)),
+                Out::Say {
+                    to, text, buttons, ..
+                } if !buttons.is_empty() => Some((to, text, buttons)),
                 _ => None,
             })
             .unwrap();
@@ -2935,9 +3095,9 @@ mod tests {
             on: true
         }));
         let asked = sent.iter().find_map(|o| match o {
-            Out::Say { to, text, buttons } if text.contains("Which colour?") => {
-                Some((to.clone(), buttons.len()))
-            }
+            Out::Say {
+                to, text, buttons, ..
+            } if text.contains("Which colour?") => Some((to.clone(), buttons.len())),
             _ => None,
         });
         assert_eq!(
@@ -2960,7 +3120,12 @@ mod tests {
             sent.contains(&Out::Say {
                 to: thread(),
                 text: "Blue it is".into(),
-                buttons: Vec::new()
+                buttons: Vec::new(),
+                // Slack shows none in a thread (see `slack::api`).
+                quote: Some(Quote {
+                    id: "7.0".into(),
+                    line: "Blue".into(),
+                }),
             }),
             "the answer goes to the thread: {sent:?}"
         );

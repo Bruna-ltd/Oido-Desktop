@@ -50,6 +50,14 @@ wrote since the message goes back (`App::channel_turn_over`, called from `settle
 question and options, "Stopped." or the failure. A reply to a message typed in the app goes too. No
 desktop notification is raised for these turns; pairing requests still notify.
 
+**What it answers.** Everything a turn sends back (each part of a long reply, the question, the
+drafts, a file sent to that person, "goes next", "Stopped.", errors) shows the person's message it
+answers (`Quote`): a reply to it on Telegram (`reply_parameters`, sent anyway if it was deleted) and
+WhatsApp (a quote, from the copy the listener keeps of the last messages heard), and on Slack, which
+has no reply to a message, its first line (up to 100 characters) as a context line above it, in
+private only: a thread shows what it answers already. Messages that waited go as one, so the reply
+answers the last. A reply to a message typed in the app shows none.
+
 **Buttons.** A question with options to pick one of gets a button per option; a question that
 takes several lists them, and "1, 3" written back picks those (so does "2" for one). Writing
 anything else answers in those words. What the agent drafted in the turn follows its reply, each

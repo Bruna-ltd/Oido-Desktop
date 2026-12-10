@@ -25,6 +25,11 @@ pub fn render(markdown: &str) -> Vec<Vec<String>> {
     sections.chunks(SECTIONS).map(<[String]>::to_vec).collect()
 }
 
+/// Line `line` of the message a reply answers, as a quote above it.
+pub fn quoted(line: &str) -> String {
+    format!("> {}", escape(line))
+}
+
 /// Escapes text for mrkdwn.
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")

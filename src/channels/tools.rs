@@ -583,6 +583,11 @@ impl App {
         let name = path
             .file_name()
             .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+        // To the person whose message the turn answers, it shows that message.
+        let quote = c
+            .user_of(sid)
+            .filter(|u| who.place == super::Place::private(u))
+            .and_then(|_| c.answering.get(sid).cloned());
         Ok(Upload {
             kind,
             creds,
@@ -596,6 +601,7 @@ impl App {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             outbox,
+            quote,
         })
     }
 }

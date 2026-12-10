@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
-use super::{Creds, Kind, Out, Place, Reply, slack, telegram, whatsapp};
+use super::{Creds, Kind, Out, Place, Quote, Reply, slack, telegram, whatsapp};
 
 /// The biggest file a bot can send on `kind`, in bytes.
 pub(super) fn max_file(kind: Kind) -> u64 {
@@ -35,6 +35,8 @@ pub(super) struct Upload {
     pub(super) caption: Option<String>,
     /// The running client's outbox, where files go through it (WhatsApp).
     pub(super) outbox: Option<Sender<Out>>,
+    /// The message of theirs it answers, if it goes to whoever sent it.
+    pub(super) quote: Option<Quote>,
 }
 
 /// How long a file sent through the running client may take to go.
@@ -104,6 +106,7 @@ impl Upload {
                 &self.name,
                 bytes,
                 self.caption.as_deref(),
+                self.quote.as_ref(),
             )
             .map_err(|e| e.to_string()),
             Creds::Slack(tokens) => slack::upload(
@@ -113,6 +116,7 @@ impl Upload {
                 &self.name,
                 bytes,
                 self.caption.as_deref(),
+                self.quote.as_ref(),
             )
             .map_err(|e| e.to_string()),
             Creds::WhatsApp(_) => self.through_client(),
@@ -130,6 +134,7 @@ impl Upload {
                 name: self.name.clone(),
                 caption: self.caption.clone(),
                 reply: Reply::new(tx),
+                quote: self.quote.clone(),
             })
             .map_err(|_| "the link is not running now".to_owned())?;
         rx.recv_timeout(CLIENT_SEND_WAIT)
@@ -165,6 +170,7 @@ mod tests {
             name: "launch.mp4".into(),
             caption: Some("Here".into()),
             outbox,
+            quote: None,
         }
     }
 

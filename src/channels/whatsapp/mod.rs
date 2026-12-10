@@ -279,6 +279,41 @@ impl Sent {
     }
 }
 
+/// What a reply quotes, for the messages heard from people lately, by their ids: WhatsApp quotes
+/// a message with a copy of it, which only the listener has.
+#[derive(Default)]
+struct Quotable {
+    contexts: HashMap<String, wa::ContextInfo>,
+    order: VecDeque<String>,
+}
+
+impl Quotable {
+    /// Keeps what quotes `m`.
+    fn add(&mut self, m: &InboundMessage) {
+        let source = &m.info.source;
+        let context = whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
+            &m.info.id,
+            &source.sender,
+            &source.chat,
+            &source.chat,
+            &m.message,
+        );
+        if self.contexts.insert(m.info.id.clone(), context).is_none() {
+            self.order.push_back(m.info.id.clone());
+        }
+        while self.order.len() > SENT_KEPT {
+            if let Some(old) = self.order.pop_front() {
+                self.contexts.remove(&old);
+            }
+        }
+    }
+
+    /// What quotes `quote`'s message, if it was heard lately; else the reply goes without.
+    fn of(&self, quote: Option<&super::Quote>) -> Option<wa::ContextInfo> {
+        self.contexts.get(&quote?.id).cloned()
+    }
+}
+
 /// How a session ends, for its file.
 #[derive(PartialEq)]
 enum End {
@@ -342,6 +377,7 @@ async fn session(
     let client = handle.client();
     let mut polls: HashMap<String, Poll> = HashMap::new();
     let mut sent = Sent::default();
+    let mut quotable = Quotable::default();
     // Groups' titles, as they are learned.
     let mut groups: HashMap<String, String> = HashMap::new();
     let mut typing = tokio::time::interval(TYPING_EVERY);
@@ -408,6 +444,9 @@ async fn session(
                         let mut heard = Vec::new();
                         for m in batch.messages.iter() {
                             if let Some(h) = hear(&client, m, allowlist, &polls, &sent, &mut groups).await {
+                                if matches!(h, Heard::Message { .. } | Heard::Command { .. }) {
+                                    quotable.add(m);
+                                }
                                 heard.push(h);
                             }
                         }
@@ -427,7 +466,7 @@ async fn session(
                 }
                 Ok(out) => {
                     let saying = matches!(out, Out::Say { .. });
-                    if let Err(why) = send(&client, out, &mut polls, &mut sent).await
+                    if let Err(why) = send(&client, out, &mut polls, &mut sent, &quotable).await
                         && saying
                     {
                         app.update(move |s: &mut App, _| {
@@ -733,6 +772,7 @@ async fn send(
     out: Out,
     polls: &mut HashMap<String, Poll>,
     sent: &mut Sent,
+    quotable: &Quotable,
 ) -> Result<(), String> {
     let jid = |place: &Place| -> Result<Jid, String> {
         place
@@ -741,9 +781,14 @@ async fn send(
             .map_err(|e| format!("{} is not a WhatsApp chat: {e}", place.chat))
     };
     match out {
-        Out::Say { to, text, buttons } => {
+        Out::Say {
+            to,
+            text,
+            buttons,
+            quote,
+        } => {
             let to = jid(&to)?;
-            say(client, &to, &text, sent).await?;
+            say(client, &to, &text, sent, quotable.of(quote.as_ref())).await?;
             if !buttons.is_empty() {
                 send_poll(client, &to, &buttons, polls, sent).await?;
             }
@@ -752,7 +797,7 @@ async fn send(
         // How it went is the agent's to hear, not a failed message's.
         Out::Tell { to, text, reply } => {
             let said = match jid(&to) {
-                Ok(to) => say(client, &to, &text, sent).await,
+                Ok(to) => say(client, &to, &text, sent, None).await,
                 Err(why) => Err(why),
             };
             reply.answer(said);
@@ -784,9 +829,11 @@ async fn send(
             name,
             caption,
             reply,
+            quote,
         } => {
+            let context = quotable.of(quote.as_ref());
             let sent = match jid(&to) {
-                Ok(to) => send_file(client, to, &path, name, caption, sent).await,
+                Ok(to) => send_file(client, to, &path, name, caption, context, sent).await,
                 Err(why) => Err(why),
             };
             reply.answer(sent);
@@ -796,16 +843,22 @@ async fn send(
     }
 }
 
-/// Sends `markdown` to `to`, as many messages as it takes.
+/// Sends `markdown` to `to`, as many messages as it takes, each quoting `context`'s message if
+/// there is one.
 async fn say(
     client: &Arc<Client>,
     to: &Jid,
     markdown: &str,
     sent: &mut Sent,
+    context: Option<wa::ContextInfo>,
 ) -> Result<(), String> {
     for part in format::render(markdown) {
+        let message = match &context {
+            Some(c) => wa::Message::text_with_context(part, c.clone()),
+            None => wa::Message::text(part),
+        };
         let done = client
-            .send_message(to.clone(), wa::Message::text(part))
+            .send_message(to.clone(), message)
             .await
             .map_err(|e| e.to_string())?;
         sent.add(done.message_id);
@@ -838,13 +891,14 @@ fn shown(name: &str, len: u64) -> Shown {
     }
 }
 
-/// Uploads the file at `path` and sends it to `to`.
+/// Uploads the file at `path` and sends it to `to`, quoting `context`'s message if there is one.
 async fn send_file(
     client: &Arc<Client>,
     to: Jid,
     path: &Path,
     name: String,
     caption: Option<String>,
+    context: Option<wa::ContextInfo>,
     sent: &mut Sent,
 ) -> Result<(), String> {
     use whatsapp_rust::download::MediaType;
@@ -891,6 +945,10 @@ async fn send_file(
             },
         ),
     };
+    let mut message = message;
+    if let Some(c) = context {
+        message.set_context_info(c);
+    }
     let done = client
         .send_message(to, message)
         .await
