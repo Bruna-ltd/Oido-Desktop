@@ -781,6 +781,8 @@ impl App {
         };
         let editing = self.composer.editing.take();
         self.composer = Composer::focused();
+        let queued = editing.is_none() && (self.busy() || settling);
+        self.channels.typed_in_app(&sid, queued);
         // A rewritten message replaces the old one and all that followed it, now, busy or not.
         if let Some(e) = editing {
             self.composer.restore(e.draft);
@@ -788,7 +790,7 @@ impl App {
             self.post(&sid, prompt);
             return;
         }
-        if self.busy() || settling {
+        if queued {
             self.queued.entry(sid).or_default().push(prompt);
             return;
         }
@@ -811,6 +813,7 @@ impl App {
         }
         // Everything that waited goes as one message.
         let mut waiting = self.queued.remove(sid).unwrap_or_default().into_iter();
+        self.channels.queue_went(sid);
         if let Some(mut prompt) = waiting.next() {
             for next in waiting {
                 prompt.append(next);

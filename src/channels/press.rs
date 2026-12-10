@@ -292,7 +292,7 @@ impl App {
         };
         self.channels
             .get_mut(kind)
-            .say_with(&Place::private(user), &said, buttons);
+            .reply(sid, &Place::private(user), &said, buttons);
     }
 
     /// Sends chat `sid`'s drafts not offered yet, each with its buttons, to the person who
@@ -307,7 +307,7 @@ impl App {
         for (said, buttons) in self.draft_offers(kind, sid, &user) {
             self.channels
                 .get_mut(kind)
-                .say_with(&Place::private(&user), &said, buttons);
+                .reply(sid, &Place::private(&user), &said, buttons);
         }
     }
 

@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use super::format;
 use std::collections::HashMap;
 
-use crate::channels::{Button, Logged, Out, Person, Place};
+use crate::channels::{Button, Logged, Out, Person, Place, Quote};
 use crate::update::VERSION;
 
 pub const API: &str = "https://slack.com/api";
@@ -429,6 +429,7 @@ pub fn upload(
     name: &str,
     bytes: &[u8],
     caption: Option<&str>,
+    quote: Option<&Quote>,
 ) -> Result<(), Error> {
     let agent = agent(Duration::from_secs(300));
     // A person's id names their private chat to send messages, but files need the chat's own id.
@@ -478,8 +479,16 @@ pub fn upload(
     if let Some(thread) = &to.thread {
         params.push(("thread_ts", thread.clone()));
     }
-    if let Some(caption) = caption.filter(|c| !c.trim().is_empty()) {
-        params.push(("initial_comment", caption.to_owned()));
+    let comment = [
+        quote_line(to, quote),
+        caption.filter(|c| !c.trim().is_empty()).map(str::to_owned),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    if !comment.is_empty() {
+        params.push(("initial_comment", comment));
     }
     call(&agent, base, bot, "files.completeUploadExternal", &params).map(drop)
 }
@@ -543,11 +552,11 @@ fn send_once(agent: &ureq::Agent, base: &str, bot: &Secret, out: &Out) -> Result
         }
         // How it went is the agent's to hear, not a failed message's.
         Out::Tell { to, text, reply } => {
-            let posted = post(agent, base, bot, to, text, &[]);
+            let posted = post(agent, base, bot, to, text, &[], None);
             let posted = match posted {
                 Err(Error::RetryAfter(s)) => {
                     thread::sleep(Duration::from_secs(s.min(60)));
-                    post(agent, base, bot, to, text, &[])
+                    post(agent, base, bot, to, text, &[], None)
                 }
                 other => other,
             };
@@ -581,11 +590,25 @@ fn send_once(agent: &ureq::Agent, base: &str, bot: &Secret, out: &Out) -> Result
                 &Place::private(callback),
                 &format!("_{note}_"),
                 &[],
+                None,
             ),
             None => Ok(()),
         },
-        Out::Say { to, text, buttons } => post(agent, base, bot, to, text, buttons),
+        Out::Say {
+            to,
+            text,
+            buttons,
+            quote,
+        } => post(agent, base, bot, to, text, buttons, quote.as_ref()),
     }
+}
+
+/// The quote line shown above what answers `quote` at `to`: Slack has no reply to a message,
+/// so a private chat gets its first line in words. A thread shows what it answers already.
+fn quote_line(to: &Place, quote: Option<&Quote>) -> Option<String> {
+    quote
+        .filter(|_| to.thread.is_none())
+        .map(|q| format::quoted(&q.line))
 }
 
 /// Posts `markdown` to `to`, as many messages as it takes, buttons under the last.
@@ -596,14 +619,22 @@ fn post(
     to: &Place,
     markdown: &str,
     buttons: &[Button],
+    quote: Option<&Quote>,
 ) -> Result<(), Error> {
     let messages = format::render(markdown);
+    let quote = quote_line(to, quote);
     let last = messages.len().saturating_sub(1);
     for (i, sections) in messages.iter().enumerate() {
         let mut blocks: Vec<Value> = sections
             .iter()
             .map(|s| json!({"type": "section", "text": {"type": "mrkdwn", "text": s}}))
             .collect();
+        if let Some(q) = &quote {
+            blocks.insert(
+                0,
+                json!({"type": "context", "elements": [{"type": "mrkdwn", "text": q}]}),
+            );
+        }
         if i == last {
             blocks.extend(button_rows(buttons));
         }
@@ -724,6 +755,10 @@ mod tests {
                 label: "Yes".into(),
                 data: "b:1:0".into(),
             }],
+            quote: Some(Quote {
+                id: "17.5".into(),
+                line: "hi?".into(),
+            }),
         };
         send(&agent(Duration::from_secs(5)), &base, &t.bot, &out).unwrap();
         let req = seen.recv().unwrap();
@@ -738,6 +773,36 @@ mod tests {
         );
         assert!(body.contains(r#""text":"*hi* there""#), "mrkdwn: {body}");
         assert!(body.contains(r#""value":"b:1:0""#) && body.contains(r#""type":"actions""#));
+        assert!(
+            !body.contains("context"),
+            "a thread shows what it answers: {body}"
+        );
+    }
+
+    #[test]
+    fn a_private_reply_shows_the_line_it_answers_above_each_message() {
+        let t = tokens();
+        let (base, seen) = crate::testing::serve(vec![(200, r#"{"ok":true}"#)]);
+        let out = Out::Say {
+            to: Place::private("U1"),
+            text: "Sure".into(),
+            buttons: Vec::new(),
+            quote: Some(Quote {
+                id: "5.0".into(),
+                line: "a <b> & c".into(),
+            }),
+        };
+        send(&agent(Duration::from_secs(5)), &base, &t.bot, &out).unwrap();
+        let req = seen.recv().unwrap();
+        let body = percent_encoding::percent_decode_str(req.split("\r\n\r\n").nth(1).unwrap())
+            .decode_utf8()
+            .unwrap()
+            .into_owned();
+        assert!(
+            body.contains(r#"{"elements":[{"text":"> a &lt;b&gt; &amp; c","type":"mrkdwn"}],"type":"context"}"#)
+                && body.find("context") < body.find("section"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -796,6 +861,10 @@ mod tests {
             "report.txt",
             b"numbers",
             Some("Here"),
+            Some(&Quote {
+                id: "5.0".into(),
+                line: "the report?".into(),
+            }),
         )
         .unwrap();
         let decode = |req: String| {
@@ -824,6 +893,9 @@ mod tests {
             shared.contains("channel_id=d9") && shared.contains(r#""id":"f1""#),
             "{shared}"
         );
-        assert!(shared.contains("initial_comment=here"));
+        assert!(
+            shared.contains("initial_comment=> the report?\nhere"),
+            "{shared}"
+        );
     }
 }
