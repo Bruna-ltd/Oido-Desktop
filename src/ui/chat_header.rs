@@ -64,7 +64,7 @@ fn identity(s: &App, a: &Agent, k: &Kit) -> El {
         .min_w(0.0)
         .gap(10.0)
         .center_y()
-        .child(sidebar::avatar(a, k, 28.0))
+        .child(sidebar::avatar(a, a.family_status(), 28.0, k))
         .child(
             col()
                 .shrink()

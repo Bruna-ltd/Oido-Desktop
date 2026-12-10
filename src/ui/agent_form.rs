@@ -145,7 +145,7 @@ fn hero(s: &App, kind: &FormKind, member: bool, k: &Kit) -> El {
         FormKind::Edit(_) => "Edit agent",
     };
     let tile = match &f.avatar {
-        Some(a) => super::avatar::picture(a, 56.0, 16.0),
+        Some(a) => super::avatar::picture(a, 56.0, 16.0, k.c.text_base),
         None => row()
             .size(56.0, 56.0)
             .radius(16.0)
@@ -335,7 +335,7 @@ fn pictures(s: &App, k: &Kit) -> El {
                 .checked(on)
                 .label(label)
                 .on_press(move |s: &mut App| s.roster.pick_avatar(pressed.clone()))
-                .child(super::avatar::picture(&face, 40.0, 10.0)),
+                .child(super::avatar::picture(&face, 40.0, 10.0, k.c.text_base)),
         )
     };
     let mut tiles = Vec::new();

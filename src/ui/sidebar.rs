@@ -150,8 +150,11 @@ fn group(s: &App, agents: Vec<&Agent>, k: &Kit, layer: &mut Vec<El>) -> Vec<El> 
 }
 
 /// A row's agent row height, a team member's, and the air after an unfolded team.
-const AGENT_H: f32 = 36.0;
-const MEMBER_H: f32 = 28.0;
+const AGENT_H: f32 = 48.0;
+const MEMBER_H: f32 = 34.0;
+/// An agent's face in its row, and a team member's.
+const AGENT_FACE: f32 = 36.0;
+const MEMBER_FACE: f32 = 24.0;
 const TEAM_END: f32 = 4.0;
 /// Points between a section's rows (the kit's).
 const ROW_GAP: f32 = 2.0;
@@ -189,11 +192,15 @@ fn agent_row(
         Some(AgentStatus::Waiting) => "Waiting on you",
         _ => "",
     };
+    let face = if member { MEMBER_FACE } else { AGENT_FACE };
     let t = target.clone();
     let dragged = target.clone();
     let row = SidebarRow::new(a.name.clone())
         .height(if member { MEMBER_H } else { AGENT_H })
-        .avatar(avatar(a, k, if member { 14.0 } else { 18.0 }))
+        .avatar_sized(
+            avatar(a, status.unwrap_or(AgentStatus::Idle), face, k),
+            face,
+        )
         .depth(u8::from(member))
         .selected(selected)
         .trailing(controls(s, a, &target, member, status, k, layer))
@@ -398,14 +405,10 @@ fn entries(menu: Menu, target: &Target, a: &Agent, r: &Roster) -> Menu {
     )
 }
 
-pub(super) fn avatar(a: &Agent, k: &Kit, size: f32) -> El {
-    if let Some(face) = &a.avatar {
-        return super::avatar::picture(face, size, size / 4.0);
+/// The agent's picture, or else its generated face showing `status`.
+pub(super) fn avatar(a: &Agent, status: AgentStatus, size: f32, k: &Kit) -> El {
+    match &a.avatar {
+        Some(face) => super::avatar::picture(face, size, size / 4.0, k.c.text_base),
+        None => super::face::face(&a.id, theme::avatar_color(a.hue()), status, size),
     }
-    row()
-        .size(size, size)
-        .radius(size / 4.0)
-        .center()
-        .fill(theme::avatar_color(a.hue()))
-        .child(text(a.initial()).font(k.ty.small_medium).color(k.c.white))
 }

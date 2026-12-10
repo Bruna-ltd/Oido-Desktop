@@ -8,6 +8,7 @@ mod chat;
 mod chat_header;
 mod composer;
 mod extensions;
+mod face;
 mod flow;
 mod folder_picker;
 mod guard;

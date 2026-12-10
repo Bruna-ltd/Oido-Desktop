@@ -88,10 +88,6 @@ impl Agent {
         self.hue.unwrap_or_else(|| hue_of(&self.name))
     }
 
-    pub fn initial(&self) -> String {
-        initial_of(&self.name)
-    }
-
     /// The busiest state in the family: a team member waiting on you is the agent waiting on you.
     pub fn family_status(&self) -> AgentStatus {
         let all = std::iter::once(self.status).chain(self.subagents.iter().map(|s| s.status));
