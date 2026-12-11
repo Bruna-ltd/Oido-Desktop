@@ -9,7 +9,7 @@ use std::path::Path;
 use rune::{Align, El, Side, SurfaceFit, auto_grow, col, el, icon, row, text, text_input};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, PopupItem,
-    PopupList, glyphs,
+    PopupList, Spinner, glyphs,
 };
 
 use super::folder_picker::{self, Target};
@@ -100,10 +100,27 @@ pub fn build(s: &App, agent: &Agent, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_press(|s: &mut App| s.effort = s.effort.next())
         .build(k)
         .key("think");
-    let voice = IconButton::new(&glyphs::MIC)
-        .variant(IconButtonVariant::GhostMuted)
-        .help("Hold to talk")
-        .label("Hold to talk")
+    let (mic, variant, says) = if s.voice.recording() {
+        (
+            &icons::STOP,
+            IconButtonVariant::Contrast,
+            "Stop, and write what you said",
+        )
+    } else if s.voice.writing {
+        (
+            &glyphs::MIC,
+            IconButtonVariant::GhostMuted,
+            "Writing what you said…",
+        )
+    } else {
+        (&glyphs::MIC, IconButtonVariant::GhostMuted, "Dictate")
+    };
+    let voice = IconButton::new(mic)
+        .variant(variant)
+        .help(says)
+        .label(says)
+        .disabled(s.voice.writing)
+        .on_press(|s: &mut App| s.toggle_dictation())
         .build(k)
         .key("voice");
     let can_send = has_content && ready && !blind;
@@ -207,6 +224,9 @@ pub fn build(s: &App, agent: &Agent, k: &Kit, layer: &mut Vec<El>) -> El {
                 .color(c.text_faint)
                 .help("A rough count of what this message costs, files and pictures included"),
         );
+    }
+    if let Some(shown) = dictation(s, k) {
+        actions = actions.child(shown);
     }
     actions = actions.child(voice);
     if running {
@@ -529,3 +549,60 @@ fn folder_pill(s: &App, agent: &Agent, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_press(|s: &mut App| Target::Agent.toggle(s));
     folder_picker::popover(s, Target::Agent, pill, Placement::TopStart, k, layer)
 }
+
+/// While dictating: a red dot breathing, how loud the last moments were as bars, and how long it
+/// has been. While what was said is turned into words: a spinner. Otherwise nothing.
+fn dictation(s: &App, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    if s.voice.writing {
+        return Some(
+            row()
+                .key("dictation")
+                .gap(6.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).color(c.text_muted).build(k))
+                .child(text("Writing…").font(k.ty.small).color(c.text_muted)),
+        );
+    }
+    let since = s.voice.since?;
+    let secs = since.elapsed().as_secs();
+    let mut bars = row().key("dictation-bars").gap(2.0).center_y().h(20.0);
+    for (i, level) in s.voice.levels.iter().enumerate() {
+        bars = bars.child(
+            el().key(format!("bar-{i}"))
+                .w(3.0)
+                .h(3.0 + level * 17.0)
+                .radius(1.5)
+                .fill(c.text_base),
+        );
+    }
+    Some(
+        row()
+            .key("dictation")
+            .gap(8.0)
+            .center_y()
+            .child(
+                el().key("dictation-dot")
+                    .w(8.0)
+                    .h(8.0)
+                    .radius(4.0)
+                    .fill(c.danger.icon)
+                    .cycle(BREATHE),
+            )
+            .child(bars)
+            .child(
+                text(format!("{}:{:02}", secs / 60, secs % 60))
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            ),
+    )
+}
+
+/// The recording dot's breath; it stays lit under reduced motion.
+const BREATHE: rune::Cycle = rune::Cycle {
+    period: 1.2,
+    phase: 0.0,
+    stops: &[(0.0, 1.0), (0.5, 0.3), (1.0, 1.0)],
+    still: 1.0,
+    fps: 30.0,
+};

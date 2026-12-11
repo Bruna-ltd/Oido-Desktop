@@ -5,6 +5,7 @@
 //! 1.3 GB) after [`IDLE`] with none. Jobs run one at a time.
 
 mod audio;
+mod mic;
 pub mod model;
 
 pub use audio::sniff;
@@ -28,6 +29,8 @@ pub const ON: &str = "voice.on";
 const IDLE: Duration = Duration::from_secs(10 * 60);
 /// Threads for one job: more than 4 was slower, not faster (docs/voice-notes.md, ADR-4).
 const MAX_THREADS: usize = 4;
+/// How many loudness readings the composer shows while dictating.
+pub const BARS: usize = 16;
 /// The VAD's window, in samples.
 const WINDOW: usize = 512;
 
@@ -41,13 +44,21 @@ pub enum Model {
     Failed(String),
 }
 
-/// Settings → Voice notes: on or off, and the model.
+/// Settings → Voice notes: on or off, and the model; and dictating into the composer.
 #[derive(Debug)]
 pub struct Voice {
     pub on: bool,
     pub model: Model,
     /// Set to stop a download under way.
     cancel: Arc<AtomicBool>,
+    /// The microphone, while dictating.
+    recording: Option<mic::Recording>,
+    /// How loud the last [`BARS`] readings were (0 to 1), newest last, while dictating.
+    pub levels: std::collections::VecDeque<f32>,
+    /// When dictating started.
+    pub since: Option<std::time::Instant>,
+    /// What was dictated is being turned into words.
+    pub writing: bool,
 }
 
 impl Voice {
@@ -64,7 +75,22 @@ impl Voice {
             on,
             model,
             cancel: Arc::new(AtomicBool::new(false)),
+            recording: None,
+            levels: std::collections::VecDeque::new(),
+            since: None,
+            writing: false,
         }
+    }
+
+    /// Whether the microphone is on, for dictating.
+    pub fn recording(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Stops the microphone, if it is on, throwing away what it heard.
+    fn hang_up(&mut self) -> Option<mic::Recording> {
+        self.since = None;
+        self.recording.take()
     }
 
     /// Whether a voice note can be turned into words now.
@@ -85,7 +111,71 @@ impl App {
             }
         } else {
             self.cancel_voice_download();
+            self.voice.hang_up();
             unload();
+        }
+    }
+
+    /// The composer's microphone: starts dictating, or stops and writes what was said into the
+    /// message where the caret is.
+    pub fn toggle_dictation(&mut self) {
+        if let Some(rec) = self.voice.hang_up() {
+            self.voice.writing = true;
+            self.spawn(
+                move || transcribe_samples(rec.stop()),
+                |s, words| {
+                    s.voice.writing = false;
+                    match words {
+                        Ok(words) => {
+                            let edit = &mut s.composer.edit;
+                            let (at, _) = edit.range();
+                            let spaced = edit.text[..at]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| !c.is_whitespace());
+                            edit.insert(&if spaced { format!(" {words}") } else { words });
+                            edit.focused = true;
+                            s.composer.notice = None;
+                        }
+                        Err(why) => {
+                            s.composer.notice = Some(format!("Nothing was written: {why}."))
+                        }
+                    }
+                },
+            );
+            return;
+        }
+        if self.voice.writing {
+            return;
+        }
+        if !self.voice.ready() {
+            self.composer.notice = Some(
+                "To dictate, turn on Voice notes in Settings (the speech model is fetched once)."
+                    .to_owned(),
+            );
+            return;
+        }
+        let level = |l: f32| {
+            crate::app::on_ui_thread(move |s| {
+                if s.voice.recording.is_some() {
+                    let levels = &mut s.voice.levels;
+                    if levels.len() == BARS {
+                        levels.pop_front();
+                    }
+                    levels.push_back(l);
+                }
+            });
+        };
+        match mic::Recording::start(level) {
+            Ok(rec) => {
+                self.voice.recording = Some(rec);
+                self.voice.levels = std::iter::repeat_n(0.0, BARS).collect();
+                self.voice.since = Some(std::time::Instant::now());
+                self.composer.notice = None;
+            }
+            Err(why) => {
+                self.composer.notice = Some(format!("The microphone could not start: {why}."))
+            }
         }
     }
 
@@ -146,6 +236,7 @@ impl App {
     /// turn on, or "Download" in Settings, fetches it again.
     pub fn delete_voice_model(&mut self) {
         self.cancel_voice_download();
+        self.voice.hang_up();
         unload();
         let Some(dir) = model::dir() else {
             return;
@@ -164,9 +255,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Sound to turn into words: a file's bytes, or samples already at [`audio::RATE`].
+enum Sound {
+    File(Vec<u8>),
+    Samples(Vec<f32>),
+}
+
 /// What the worker is asked.
 enum Job {
-    Transcribe(Vec<u8>, Sender<Result<String, String>>),
+    Transcribe(Sound, Sender<Result<String, String>>),
     Unload,
 }
 
@@ -199,12 +296,21 @@ fn send(job: Job) -> bool {
 ///
 /// No model, audio that cannot be read, no speech in it, or the model failing, in words.
 pub fn transcribe(bytes: Vec<u8>) -> Result<String, String> {
+    ask(Sound::File(bytes))
+}
+
+/// The words spoken in `samples` (mono, at 16 kHz), as [`transcribe`].
+fn transcribe_samples(samples: Vec<f32>) -> Result<String, String> {
+    ask(Sound::Samples(samples))
+}
+
+fn ask(sound: Sound) -> Result<String, String> {
     #[cfg(test)]
     if let Some(answer) = FAKE.with(|f| f.borrow().clone()) {
         return answer;
     }
     let (tx, rx) = mpsc::channel();
-    if !send(Job::Transcribe(bytes, tx)) {
+    if !send(Job::Transcribe(sound, tx)) {
         return Err("speech recognition is not running".to_owned());
     }
     rx.recv()
@@ -223,8 +329,12 @@ fn work(rx: &Receiver<Job>) {
     let mut engine: Option<Engine> = None;
     loop {
         match rx.recv_timeout(IDLE) {
-            Ok(Job::Transcribe(bytes, reply)) => {
-                let words = audio::decode(bytes).and_then(|samples| {
+            Ok(Job::Transcribe(sound, reply)) => {
+                let samples = match sound {
+                    Sound::File(bytes) => audio::decode(bytes),
+                    Sound::Samples(samples) => Ok(samples),
+                };
+                let words = samples.and_then(|samples| {
                     if engine.is_none() {
                         engine = Some(Engine::load()?);
                     }
@@ -337,6 +447,15 @@ mod tests {
         );
     }
 
+    /// Dictation's path: samples straight to the worker, with the model in the data folder.
+    #[test]
+    #[ignore = "needs the speech model downloaded"]
+    fn dictated_samples_come_out_as_their_words() {
+        let samples = audio::decode(include_bytes!("testdata/table.ogg").to_vec()).unwrap();
+        let words = transcribe_samples(samples).unwrap().to_lowercase();
+        assert!(words.contains("table for two"), "{words}");
+    }
+
     #[test]
     fn with_no_model_a_voice_note_says_so_rather_than_crashing() {
         if model::dir().is_some_and(|d| model::installed(&d)) {
@@ -344,6 +463,19 @@ mod tests {
         }
         let why = transcribe(include_bytes!("testdata/table.ogg").to_vec()).unwrap_err();
         assert!(why.contains("not downloaded"), "{why}");
+    }
+
+    #[test]
+    fn dictating_with_voice_notes_off_says_how_to_turn_them_on() {
+        let mut app = App::new(None);
+        app.voice.on = false;
+        app.toggle_dictation();
+        assert!(!app.voice.recording());
+        let notice = app.composer.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("turn on Voice notes in Settings"),
+            "{notice}"
+        );
     }
 
     #[test]

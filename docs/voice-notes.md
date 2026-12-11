@@ -16,6 +16,12 @@ the words. No audio leaves the machine. Status: **P1 + P2 built** (engine, Setti
   agent's chat. The audio is not kept.
 - **When it fails**: the person is told in words why (`⚠️ The voice note could not be turned into
   words: …`), and nothing goes to the agent. This is the same shape as a file that could not be read.
+- **Dictating in the app**: the microphone by the message box. Click it to start (it turns into
+  a stop button), click again to stop. What you said is written into the message at the caret,
+  for you to read and send. With Voice notes off, a click says how to turn them on.
+  `stt/mic.rs` runs PipeWire's `pw-record` (or ALSA's `arecord`), reading raw 16 kHz mono
+  samples from its stdout until it is stopped, so no audio file is ever written. The samples go
+  to the same worker as voice notes.
 - **Languages**: the 25 Parakeet v3 knows, detected by itself: most European languages, including
   English, Greek, Russian, Ukrainian, Spanish, German and French. Others (Arabic, Turkish, Chinese…)
   come out wrong, not refused. That is said in Settings.

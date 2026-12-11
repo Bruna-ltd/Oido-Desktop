@@ -278,7 +278,7 @@ fn voice_rows(s: &App, k: &Kit) -> Vec<El> {
     let switch = setting(
         "voice-on",
         "Turn voice notes into words",
-        "A voice note sent to a channel bot is turned into words here, and the agent reads them; no audio leaves this computer. Works for most European languages (English, Greek, Russian, Ukrainian, Spanish, German, French…); others come out wrong. Needs the speech model, about 670 MB, fetched once.",
+        "A voice note sent to a channel bot is turned into words here, and the agent reads them; the microphone by the message box dictates the same way. No audio leaves this computer. Works for most European languages (English, Greek, Russian, Ukrainian, Spanish, German, French…); others come out wrong. Needs the speech model, about 670 MB, fetched once.",
         Switch::new(v.on)
             .label("Turn voice notes into words")
             .hide_label()
