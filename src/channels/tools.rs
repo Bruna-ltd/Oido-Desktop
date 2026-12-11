@@ -583,13 +583,7 @@ fn note(
     args: &Value,
     outbox: Option<Sender<Out>>,
 ) -> Result<Note, String> {
-    let text = args
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .ok_or("`text` is empty.")?
-        .to_owned();
+    let text = text_arg(args, "text").ok_or("`text` is empty.")?;
     Ok(Note {
         kind,
         to: who.place,
@@ -597,6 +591,17 @@ fn note(
         text,
         outbox: outbox.ok_or_else(|| not_listening(kind))?,
     })
+}
+
+/// Argument `key` as text, trimmed, if there is any. A workflow step whose argument is a lone
+/// `{{reference}}` passes the value as it is: a list or an object goes as JSON.
+fn text_arg(args: &Value, key: &str) -> Option<String> {
+    let text = match args.get(key)? {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Null => String::new(),
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 fn not_listening(kind: Kind) -> String {
@@ -642,10 +647,7 @@ fn upload(
         label: who.label,
         path,
         name,
-        caption: args
-            .get("caption")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        caption: text_arg(args, "caption"),
         outbox,
         quote,
     })
@@ -815,6 +817,15 @@ mod tests {
             .unwrap_err();
         assert!(why.contains("bot stopped"), "{why}");
         assert!(reach_for(&all, "mcp__whatsapp__send_message").is_none());
+    }
+
+    #[test]
+    fn a_step_passing_an_object_as_text_sends_it_as_json_not_as_nothing() {
+        let args = json!({"text": {"calendar": [1]}, "caption": "  ", "n": 3});
+        assert!(text_arg(&args, "text").unwrap().contains("\"calendar\""));
+        assert_eq!(text_arg(&args, "caption"), None);
+        assert_eq!(text_arg(&args, "n").as_deref(), Some("3"));
+        assert_eq!(text_arg(&args, "missing"), None);
     }
 
     #[test]
