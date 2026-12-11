@@ -698,6 +698,28 @@ pub static SCENES: &[Scene] = &[
     ("settings-browser", |s| {
         s.route = Route::Settings;
     }),
+    ("dictating", |s| {
+        load_samples(s);
+        s.route = Route::Chat;
+        s.roster.select(Target::agent("scout"));
+        s.voice.since = Some(std::time::Instant::now() - std::time::Duration::from_secs(7));
+        s.voice.levels = [
+            0.05, 0.1, 0.3, 0.6, 0.8, 0.55, 0.7, 0.9, 0.4, 0.2, 0.5, 0.75, 0.6, 0.3, 0.15, 0.05,
+        ]
+        .into_iter()
+        .collect();
+    }),
+    ("dictation-writing", |s| {
+        load_samples(s);
+        s.route = Route::Chat;
+        s.roster.select(Target::agent("scout"));
+        s.voice.writing = true;
+    }),
+    ("settings-voice", |s| {
+        s.route = Route::Settings;
+        s.voice.on = true;
+        s.voice.model = crate::stt::Model::Downloading(312_000_000);
+    }),
     ("extensions", |s| {
         s.ext.account = crate::extensions::AccountView {
             client_id: "1234-abcd.apps.googleusercontent.com".into(),

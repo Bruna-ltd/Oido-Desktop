@@ -57,6 +57,7 @@ mod skill_draft;
 mod skill_offers;
 mod skills;
 mod store;
+mod stt;
 #[cfg(test)]
 mod testing;
 mod theme;

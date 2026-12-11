@@ -48,6 +48,7 @@ pub fn screen(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     k,
                 ))
                 .child(section("Browser", browser_rows(s, k), k))
+                .child(section("Voice notes", voice_rows(s, k), k))
                 .child(section("Usage", vec![clear_usage_row(s, k)], k))
                 .child(section(
                     "Updates",
@@ -267,6 +268,69 @@ fn score_row(s: &App, k: &Kit) -> El {
             .build(k),
         k,
     )
+}
+
+/// Voice notes sent to a channel bot, turned into words on this computer; and the speech model
+/// that does it (docs/voice-notes.md).
+fn voice_rows(s: &App, k: &Kit) -> Vec<El> {
+    use crate::stt::{Model, model};
+    let v = &s.voice;
+    let switch = setting(
+        "voice-on",
+        "Turn voice notes into words",
+        "A voice note sent to a channel bot is turned into words here, and the agent reads them; the microphone by the message box dictates the same way. No audio leaves this computer. Works for most European languages (English, Greek, Russian, Ukrainian, Spanish, German, French…); others come out wrong. Needs the speech model, about 670 MB, fetched once.",
+        Switch::new(v.on)
+            .label("Turn voice notes into words")
+            .hide_label()
+            .on_toggle(|s: &mut App| s.set_voice_on(!s.voice.on))
+            .build(k),
+        k,
+    );
+    let small = |label: &str| Button::new(label).control_size(ControlSize::Small);
+    let mb = |b: u64| b / 1_000_000;
+    let (help, control) = match &v.model {
+        Model::Missing => (
+            format!("Not downloaded ({} MB).", mb(model::total())),
+            small("Download")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut App| s.download_voice_model())
+                .build(k),
+        ),
+        Model::Downloading(done) => (
+            format!("Downloading… {} of {} MB.", mb(*done), mb(model::total())),
+            small("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut App| s.cancel_voice_download())
+                .build(k),
+        ),
+        Model::Ready => (
+            format!(
+                "Parakeet TDT 0.6B v3 by NVIDIA (CC-BY-4.0), {} MB on this computer.",
+                mb(model::total())
+            ),
+            small("Delete")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut App| s.delete_voice_model())
+                .build(k),
+        ),
+        Model::Failed(why) => (
+            format!("Could not get it: {why}."),
+            small("Try again")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut App| s.download_voice_model())
+                .build(k),
+        ),
+    };
+    vec![
+        switch,
+        setting(
+            "voice-model",
+            "Speech model",
+            &help,
+            control.key("voice-model-action"),
+            k,
+        ),
+    ]
 }
 
 fn recall_row(s: &App, k: &Kit) -> El {

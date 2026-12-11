@@ -60,6 +60,12 @@ rhai = { version = "=1.27.0", features = ["serde", "sync", "internals", "metadat
 pdf-extract = "0.12"
 zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2"] }
 roxmltree = "0.21"
+# Voice notes turned into words on this computer (docs/voice-notes.md): Parakeet through
+# sherpa-onnx (linked statically; its build fetches the prebuilt library), and the audio decoded
+# in pure Rust, Opus included.
+sherpa-onnx = "2.0.4"
+symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "mkv", "isomp4", "aac", "mp3"] }
+symphonia-opus = "0.1.3"
 
 # Our copy of Rune (../rune, branch oido-wheel-notch): the upstream revision above with its scroll
 # speed raised on Linux, where the system gives no acceleration: a mouse wheel notch scrolls 180
