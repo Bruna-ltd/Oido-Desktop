@@ -1397,6 +1397,86 @@ pub static SCENES: &[Scene] = &[
             m.status = crate::model::AgentStatus::Running;
         }
     }),
+    ("plan-run", |s| {
+        use crate::delegate::Stage;
+        use crate::model::{Message, Outcome};
+        use crate::plan::{Plan, StepSpec, StepStatus};
+        use std::time::{Duration, Instant};
+        load_samples(s);
+        let ago = |secs: u64| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap_or_else(Instant::now)
+        };
+        let spec = |action: &str, side_effect| StepSpec {
+            action: action.into(),
+            args: serde_json::Value::Null,
+            side_effect,
+            who: None,
+        };
+        let Ok(mut plan) = Plan::new(
+            "Rebook the meeting Frederico cancelled",
+            vec![
+                spec(
+                    "Find Frederico's latest email with gmail_search and read the new time",
+                    false,
+                ),
+                spec(
+                    "Look for the event at that time with calendar_list_events",
+                    false,
+                ),
+                spec(
+                    "Create the event with calendar_create_event if it is not there",
+                    true,
+                ),
+                spec("Report what was found and booked", false),
+            ],
+            1,
+        ) else {
+            return;
+        };
+        plan.steps[0].status = StepStatus::Done;
+        s.roster.select(Target::agent("atlas"));
+        s.route = Route::Chat;
+        let Some(a) = s.roster.agent_mut("atlas") else {
+            return;
+        };
+        let sid = a.chat().id.clone();
+        a.chat_mut().messages.push(Message::User(
+            "Frederico cancelled our meeting, rebook it".into(),
+        ));
+        a.chat_mut().messages.push(Message::reply(
+            "✓ Step 1: Find Frederico's latest email with gmail_search and read the new time"
+                .to_owned(),
+            None,
+            Outcome::Done,
+        ));
+        a.status = crate::model::AgentStatus::Running;
+        let cancel = std::sync::Arc::default();
+        let mut live = crate::plan::chat::Live::new(
+            &sid,
+            "Step 2: Look for the event at that time with calendar_list_events",
+            &cancel,
+        );
+        live.plan = Some(plan);
+        live.step = Some(2);
+        live.work.began = ago(9);
+        (live.work.input, live.work.output) = (3100, 240);
+        let stage = |label: &str, detail: &str, from, to: Option<u64>| Stage {
+            label: label.into(),
+            detail: detail.into(),
+            began: ago(from),
+            ended: to.map(ago),
+            ok: true,
+        };
+        live.work.stages = vec![
+            stage("Thinking", "", 9, Some(6)),
+            stage("calendar_list_events", "Thu 4 Dec 10:00–11:00", 6, Some(4)),
+            stage("Thinking", "", 4, None),
+        ];
+        live.work.text = "No event at Thu 10:00 yet, so step 3 will create it".into();
+        s.plan_live.insert(sid, live);
+    }),
     ("workdir-open", |s| {
         load_samples(s);
         s.edit_agent(&Target::agent("atlas"));

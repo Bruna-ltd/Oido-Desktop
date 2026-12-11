@@ -32,7 +32,7 @@ use super::router::{self, Handler, Turn};
 use super::store::Store;
 use super::{Gate, Plan, PlanError, PlanStatus, State, Step, StepSpec, StepStatus};
 use crate::app::App;
-use crate::delegate::{Crew, Taken};
+use crate::delegate::{Crew, Delegated, Note, Taken};
 use crate::model::{Message, Outcome as Finish};
 use crate::typesafe;
 
@@ -49,7 +49,10 @@ const MIN_WORDS: usize = 5;
 const HANDED_ON: usize = 600;
 
 /// The shape a plan is asked for in, shared by the first plan and a re-plan.
-const STEP_FORMAT: &str = "Reply with only a JSON array and nothing else: no prose, no code fence. Each item is {\"action\": \"what to do, in one or two sentences\", \"side_effect\": true or false}. Set side_effect to true only when the step sends, posts, pays, deletes or deploys something outside this folder; writing or editing files in the folder is false.";
+const STEP_FORMAT: &str = "Reply with only a JSON array and nothing else: no prose, no code fence. Each item is {\"action\": \"what to do, in one or two sentences\", \"side_effect\": true or false}. Set side_effect to true only when the step sends, posts, pays, deletes or deploys something outside this folder; writing or editing files in the folder is false. Add \"who\": \"member name\" to a step that a team member below must do with their tools; leave it out for a step the assistant does itself. If neither the assistant's tools nor the team's can do the request, reply instead with only {\"cannot\": \"what is missing, in one line\"}.";
+
+/// How a step's reply says it could not be done; see [`blocked`].
+const BLOCKED: &str = "BLOCKED:";
 
 impl App {
     /// Settings: messages are planned, or are not.
@@ -90,9 +93,15 @@ impl App {
         let (Some(key), Ok(crew)) = (key, self.crew_of(sid)) else {
             return false;
         };
+        let team = self.team_of(sid);
         let folder = self.workdir_of(sid);
         let cancel = Arc::new(AtomicBool::new(false));
         self.planning.insert(sid.to_owned(), Arc::clone(&cancel));
+        self.plan_live.insert(
+            sid.to_owned(),
+            Live::new(sid, "Reading your request", &cancel),
+        );
+        self.beat();
         self.refresh_status_of(sid);
         let (sid, message) = (sid.to_owned(), message.to_owned());
         let stopped = Arc::clone(&cancel);
@@ -107,6 +116,7 @@ impl App {
                         message: &message,
                         turn,
                         crew: &crew,
+                        team: &team,
                         cancel: &cancel,
                         taken: &taken,
                     },
@@ -119,6 +129,7 @@ impl App {
                     app.record_taken(t);
                 }
                 app.planning.remove(&sid);
+                app.plan_live.remove(&sid);
                 app.refresh_status_of(&sid);
                 // Stopped meanwhile: no reply is started either.
                 if ordinary && !stopped.load(Ordering::Relaxed) {
@@ -146,12 +157,71 @@ impl App {
 }
 
 /// What a worker needs to look at one message.
+/// What a chat shows while its plan is made or run: the plan as it stands once there is one, what
+/// is being done now, and that model call's stages.
+pub struct Live {
+    pub plan: Option<Plan>,
+    /// The step being run, if a step is.
+    pub step: Option<u32>,
+    pub doing: String,
+    pub work: Delegated,
+}
+
+impl Live {
+    pub(crate) fn new(sid: &str, doing: &str, cancel: &Arc<AtomicBool>) -> Live {
+        Live {
+            plan: None,
+            step: None,
+            doing: doing.to_owned(),
+            work: Delegated {
+                sid: sid.to_owned(),
+                member_id: String::new(),
+                began: std::time::Instant::now(),
+                ended: None,
+                text: String::new(),
+                stages: Vec::new(),
+                input: 0,
+                output: 0,
+                cancel: Arc::clone(cancel),
+            },
+        }
+    }
+}
+
+/// Changes chat `sid`'s [`Live`], on the UI thread, if the plan is still on.
+fn live(sid: &str, f: impl FnOnce(&mut Live) + Send + 'static) {
+    let sid = sid.to_owned();
+    crate::app::on_ui_thread(move |app| {
+        if let Some(l) = app.plan_live.get_mut(&sid) {
+            f(l);
+        }
+    });
+}
+
+/// A new piece of work starts in chat `sid`: `step` (none while planning), described as `doing`.
+fn doing(sid: &str, step: Option<u32>, doing: String) {
+    live(sid, move |l| {
+        let cancel = Arc::clone(&l.work.cancel);
+        let plan = l.plan.take();
+        *l = Live::new(&l.work.sid, &doing, &cancel);
+        (l.plan, l.step) = (plan, step);
+    });
+}
+
+/// Passes what a worker says on to chat `sid`'s live stages.
+fn teller(sid: &str) -> impl Fn(Note) + use<> {
+    let sid = sid.to_owned();
+    move |note| live(&sid, move |l| l.work.hear(note))
+}
+
 struct Setup<'a> {
     sid: &'a str,
     key: &'a str,
     message: &'a str,
     turn: u32,
     crew: &'a Crew,
+    /// The agent's team, who may each be handed a step.
+    team: &'a [Crew],
     cancel: &'a Arc<AtomicBool>,
     /// Every task done for the plan, to be filed as runs on the UI thread.
     taken: &'a RefCell<Vec<Taken>>,
@@ -266,13 +336,20 @@ fn decide(s: &Setup, store: &Store) -> bool {
         }
     }
     let asker = s.crew.without_tools();
+    let kit = kit_of(s.crew, s.team);
     let planner = ModelPlanner {
+        sid: s.sid,
         crew: &asker,
+        kit: &kit,
         cancel: s.cancel,
         taken: s.taken,
     };
     let mut plan = match Gate::default().plan(&planner, s.message, s.turn) {
         Ok(plan) => plan,
+        Err(PlanError::Cannot(why)) => {
+            say(s.sid, cannot(&why));
+            return false;
+        }
         Err(e) => {
             warn("no plan", e);
             return true;
@@ -299,8 +376,11 @@ fn decide(s: &Setup, store: &Store) -> bool {
 /// so what runs next is always what they last approved.
 fn revise(s: &Setup, store: &Store, plan: &mut Plan) {
     let asker = s.crew.without_tools();
+    let kit = kit_of(s.crew, s.team);
     let planner = ModelPlanner {
+        sid: s.sid,
         crew: &asker,
+        kit: &kit,
         cancel: s.cancel,
         taken: s.taken,
     };
@@ -340,13 +420,18 @@ fn proposal(plan: &Plan) -> String {
 /// Runs what is pending of `plan`, saving it and telling the chat as each step ends.
 fn go(s: &Setup, store: &Store, state: &mut State, plan: &mut Plan) {
     let asker = s.crew.without_tools();
+    let kit = kit_of(s.crew, s.team);
     let planner = ModelPlanner {
+        sid: s.sid,
         crew: &asker,
+        kit: &kit,
         cancel: s.cancel,
         taken: s.taken,
     };
     let runner = ModelRunner {
+        sid: s.sid,
         crew: s.crew,
+        team: s.team,
         cancel: s.cancel,
         taken: s.taken,
         goal: plan.goal.clone(),
@@ -366,7 +451,11 @@ fn go(s: &Setup, store: &Store, state: &mut State, plan: &mut Plan) {
             .collect(),
     );
     let replans = Cell::new(plan.replans);
+    let shown = plan.clone();
+    live(s.sid, move |l| l.plan = Some(shown));
     let outcome = run(plan, &runner, &planner, s.cancel, &mut |p| {
+        let shown = p.clone();
+        live(s.sid, move |l| l.plan = Some(shown));
         if let Err(e) = store.save_plan(p) {
             warn("could not save the plan", e);
         }
@@ -407,7 +496,7 @@ fn progress(sid: &str, plan: &Plan, told: &mut HashSet<u32>, replans: &Cell<u32>
         } else {
             "✗"
         };
-        say(sid, format!("{mark} Step {}: {}", st.id, st.action));
+        say(sid, format!("{mark} Step {}: {}", st.id, named(st)));
     }
     if plan.replans != replans.replace(plan.replans) && plan.status == super::PlanStatus::Active {
         say(
@@ -435,10 +524,24 @@ fn listing(plan: &Plan) -> String {
                 ""
             };
             let outside = if s.side_effect { "⚠ " } else { "" };
-            format!("{}. {outside}{}{done}", s.id, s.action)
+            format!("{}. {outside}{}{done}", s.id, named(s))
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A step's action, with who does it when that is a team member.
+fn named(step: &Step) -> String {
+    match &step.who {
+        Some(who) => format!("{} ({who})", step.action),
+        None => step.action.clone(),
+    }
+}
+
+fn cannot(why: &str) -> String {
+    format!(
+        "**No plan.** Neither this agent nor its team has the tools for it: {why}\n\nGive the agent or a team member the tools it needs in their settings, then ask again."
+    )
 }
 
 fn failure(step: u32, error: &str, why: &Why) -> String {
@@ -461,7 +564,16 @@ fn brief(text: &str, most: usize) -> String {
 /// Steps from the model's reply: the first JSON array in it.
 fn parse_steps(reply: &str) -> Result<Vec<StepSpec>, PlanError> {
     let not_a_list = || PlanError::Planner("the reply was not a JSON list of steps".into());
-    let (Some(from), Some(to)) = (reply.find('['), reply.rfind(']')) else {
+    // `{"cannot": ...}` before any list is a refusal, not a malformed plan.
+    let list_at = reply.find('[');
+    if let (Some(from), Some(to)) = (reply.find('{'), reply.rfind('}'))
+        && list_at.is_none_or(|l| from < l)
+        && from < to
+        && let Ok(Refusal { cannot }) = serde_json::from_str(&reply[from..=to])
+    {
+        return Err(PlanError::Cannot(cannot));
+    }
+    let (Some(from), Some(to)) = (list_at, reply.rfind(']')) else {
         return Err(not_a_list());
     };
     if to < from {
@@ -475,13 +587,45 @@ fn too_short(message: &str) -> bool {
     message.split_whitespace().count() < MIN_WORDS
 }
 
-fn plan_prompt(request: &str) -> String {
+#[derive(serde::Deserialize)]
+struct Refusal {
+    cannot: String,
+}
+
+/// What the steps will be done with: the agent's tools and each team member's, so a plan uses
+/// them by name, hands a step to whoever has the tools for it, and asks for nothing else.
+fn kit_of(crew: &Crew, team: &[Crew]) -> String {
+    let team: Vec<(&str, String)> = team.iter().map(|m| (m.name(), m.tool_list())).collect();
+    kit(&crew.tool_list(), &team)
+}
+
+fn kit(tools: &str, team: &[(&str, String)]) -> String {
+    let mut out = if tools.is_empty() {
+        "The assistant has no tools.\n".to_owned()
+    } else {
+        format!("The assistant has only these tools:\n{tools}")
+    };
+    if !team.is_empty() {
+        out.push_str("\nIts team, who can each be handed a step, with only these tools:\n");
+        for (name, tools) in team {
+            let tools = if tools.is_empty() {
+                "(no tools)\n"
+            } else {
+                tools
+            };
+            out.push_str(&format!("{name}:\n{tools}"));
+        }
+    }
+    out
+}
+
+fn plan_prompt(request: &str, kit: &str) -> String {
     format!(
-        "You are planning, not doing. Break this request into 1 to 8 concrete steps, to be done in order by an assistant with file, command and web tools and no one to ask. If one action does it (one tool call, one reply, filing or noting something), give exactly one step; do not pad.\n{STEP_FORMAT}\n\nRequest: {request}"
+        "You are planning, not doing. Break this request into 1 to 8 concrete steps, to be done in order by an assistant with no one to ask. If one action does it (one tool call, one reply, filing or noting something), give exactly one step; do not pad. Each step should say which tool it uses and what counts as done.\n\n{kit}\n{STEP_FORMAT}\n\nRequest: {request}"
     )
 }
 
-fn replan_prompt(plan: &Plan, failed: &Step) -> String {
+fn replan_prompt(plan: &Plan, failed: &Step, kit: &str) -> String {
     let done: String = plan
         .steps
         .iter()
@@ -495,7 +639,8 @@ fn replan_prompt(plan: &Plan, failed: &Step) -> String {
         })
         .collect();
     format!(
-        "A plan is part way through and a step failed. You are planning, not doing.\n\nRequest: {}\n\nDone so far:\n{}\nFailed step: {}\nWhy it failed: {}\n\nGive the steps still needed to finish the request, replacing every step not yet done. Do not repeat what is done.\n{STEP_FORMAT}",
+        "A plan is part way through and a step failed. You are planning, not doing.\n\n{}\nRequest: {}\n\nDone so far:\n{}\nFailed step: {}\nWhy it failed: {}\n\nGive the steps still needed to finish the request, replacing every step not yet done. Do not repeat what is done.\n{STEP_FORMAT}",
+        kit,
         plan.goal,
         if done.is_empty() {
             "nothing yet\n"
@@ -507,7 +652,7 @@ fn replan_prompt(plan: &Plan, failed: &Step) -> String {
     )
 }
 
-fn revise_prompt(plan: &Plan, change: &str) -> String {
+fn revise_prompt(plan: &Plan, change: &str, kit: &str) -> String {
     let current: String = plan
         .steps
         .iter()
@@ -521,8 +666,8 @@ fn revise_prompt(plan: &Plan, change: &str) -> String {
         })
         .collect();
     format!(
-        "You are revising a plan, not doing it.\n\nRequest: {}\n\nCurrent plan:\n{current}\nThe person asks for this change: {change}\n\nGive the steps still to do, replacing every step not yet done: keep what should stay, and change, add or drop the rest as asked. Do not repeat steps already done.\n{STEP_FORMAT}",
-        plan.goal,
+        "You are revising a plan, not doing it.\n\n{}\nRequest: {}\n\nCurrent plan:\n{current}\nThe person asks for this change: {change}\n\nGive the steps still to do, replacing every step not yet done: keep what should stay, and change, add or drop the rest as asked. Do not repeat steps already done.\n{STEP_FORMAT}",
+        kit, plan.goal,
     )
 }
 
@@ -532,7 +677,7 @@ fn step_prompt(goal: &str, done: &[(String, String)], action: &str) -> String {
         .map(|(a, r)| format!("- {a}: {}\n", brief(r, HANDED_ON)))
         .collect();
     format!(
-        "You are doing one step of a larger job, with no one to ask.\n\nJob: {goal}\n\nDone so far:\n{}\nDo this step now, then reply with what you did and anything the later steps need to know:\n{action}",
+        "You are doing one step of a larger job, with no one to ask.\n\nJob: {goal}\n\nDone so far:\n{}\nDo this step now, then reply with what you did and anything the later steps need to know. If you could not do it, make the first line of your reply {BLOCKED} and why, in one line.\n\nThe step:\n{action}",
         if before.is_empty() {
             "nothing yet\n"
         } else {
@@ -543,14 +688,20 @@ fn step_prompt(goal: &str, done: &[(String, String)], action: &str) -> String {
 
 /// The agent's model, asked for steps with no tools in hand.
 struct ModelPlanner<'a> {
+    sid: &'a str,
     crew: &'a Crew,
+    /// What the steps run with, from [`kit_of`].
+    kit: &'a str,
     cancel: &'a Arc<AtomicBool>,
     taken: &'a RefCell<Vec<Taken>>,
 }
 
 impl ModelPlanner<'_> {
-    fn ask(&self, task: &str) -> Result<Vec<StepSpec>, PlanError> {
-        let taken = self.crew.take(task, None, self.cancel);
+    fn ask(&self, task: &str, what: &str) -> Result<Vec<StepSpec>, PlanError> {
+        doing(self.sid, None, what.to_owned());
+        let taken = self
+            .crew
+            .take_telling(task, None, self.cancel, &teller(self.sid));
         let reply = taken.answer();
         self.taken.borrow_mut().push(taken);
         parse_steps(&reply.map_err(PlanError::Planner)?)
@@ -559,21 +710,39 @@ impl ModelPlanner<'_> {
 
 impl Planner for ModelPlanner<'_> {
     fn plan(&self, request: &str) -> Result<Vec<StepSpec>, PlanError> {
-        self.ask(&plan_prompt(request))
+        self.ask(&plan_prompt(request, self.kit), "Making a plan")
     }
 
     fn replan(&self, plan: &Plan, failed: &Step) -> Result<Vec<StepSpec>, PlanError> {
-        self.ask(&replan_prompt(plan, failed))
+        self.ask(
+            &replan_prompt(plan, failed, self.kit),
+            "A step failed: changing the plan",
+        )
     }
 
     fn revise(&self, plan: &Plan, change: &str) -> Result<Vec<StepSpec>, PlanError> {
-        self.ask(&revise_prompt(plan, change))
+        self.ask(&revise_prompt(plan, change, self.kit), "Changing the plan")
     }
 }
 
 /// Each step done by the agent itself, as a task of its own, with what came before in hand.
+/// Why a step's reply says it could not be done, when its first line starts [`BLOCKED`]. Markdown
+/// bold around the word is allowed, since models add it.
+fn blocked(reply: &str) -> Option<String> {
+    let first = reply.trim_start().lines().next()?;
+    let bare = first.trim_start_matches(['*', '_', ' ']);
+    let head = bare.get(..BLOCKED.len())?;
+    if !head.eq_ignore_ascii_case(BLOCKED) {
+        return None;
+    }
+    let why = bare[BLOCKED.len()..].trim_matches(['*', '_', ' ']);
+    Some(if why.is_empty() { first.trim() } else { why }.to_owned())
+}
+
 struct ModelRunner<'a> {
+    sid: &'a str,
     crew: &'a Crew,
+    team: &'a [Crew],
     cancel: &'a Arc<AtomicBool>,
     taken: &'a RefCell<Vec<Taken>>,
     goal: String,
@@ -583,9 +752,25 @@ struct ModelRunner<'a> {
 
 impl StepRunner for ModelRunner<'_> {
     fn run(&self, step: &Step) -> Result<String, String> {
+        let crew = match &step.who {
+            None => self.crew,
+            Some(who) => self
+                .team
+                .iter()
+                .find(|m| m.is(who))
+                .ok_or_else(|| format!("no one on the team is called {who:?}"))?,
+        };
         let task = step_prompt(&self.goal, &self.done.borrow(), &step.action);
-        let taken = self.crew.take(&task, None, self.cancel);
-        let answer = taken.answer();
+        doing(
+            self.sid,
+            Some(step.id),
+            format!("Step {}: {}", step.id, named(step)),
+        );
+        let taken = crew.take_telling(&task, None, self.cancel, &teller(self.sid));
+        let answer = taken.answer().and_then(|text| match blocked(&text) {
+            Some(why) => Err(why),
+            None => Ok(text),
+        });
         self.taken.borrow_mut().push(taken);
         if let Ok(text) = &answer {
             self.done
@@ -623,7 +808,7 @@ mod tests {
         let done = [("make the folder".to_owned(), "made it".to_owned())];
         let p = step_prompt("a bakery site", &done, "write index.html");
         assert!(p.contains("a bakery site") && p.contains("make the folder: made it"));
-        assert!(p.ends_with("write index.html"));
+        assert!(p.ends_with("The step:\nwrite index.html"));
         assert!(step_prompt("g", &[], "a").contains("nothing yet"));
     }
 
@@ -634,9 +819,51 @@ mod tests {
         plan.steps[0].result = Some("did a".into());
         plan.steps[1].status = StepStatus::Failed;
         plan.steps[1].result = Some("b broke".into());
-        let p = replan_prompt(&plan, &plan.steps[1].clone());
+        let p = replan_prompt(
+            &plan,
+            &plan.steps[1].clone(),
+            &kit("- shell: run a command\n", &[]),
+        );
         assert!(p.contains("a: did a") && p.contains("Failed step: b"));
         assert!(p.contains("b broke") && p.contains("Do not repeat"));
+        assert!(p.contains("only these tools:\n- shell: run a command"));
+    }
+
+    #[test]
+    fn a_plan_is_made_with_the_tools_at_hand_or_refused() {
+        let team = [("Mail", "- gmail_search: find mail\n".to_owned())];
+        let p = plan_prompt("book a slot", &kit("- shell: run a command\n", &team));
+        assert!(p.contains("only these tools:\n- shell: run a command"));
+        assert!(p.contains("Its team") && p.contains("Mail:\n- gmail_search: find mail"));
+        assert!(p.contains("\"cannot\"") && p.contains("\"who\""));
+        assert!(kit("", &[]).contains("has no tools") && !kit("", &[]).contains("team"));
+        let list = "[{\"action\": \"find it\", \"side_effect\": false, \"who\": \"Mail\"}]";
+        assert_eq!(parse_steps(list).unwrap()[0].who.as_deref(), Some("Mail"));
+        let refusal = "Sorry.\n{\"cannot\": \"no mail or calendar tool\"}";
+        assert_eq!(
+            parse_steps(refusal),
+            Err(PlanError::Cannot("no mail or calendar tool".into()))
+        );
+        // A list wins over an object inside it.
+        let list = "[{\"action\": \"a\", \"side_effect\": false}]";
+        assert_eq!(parse_steps(list).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_step_that_says_blocked_failed() {
+        assert_eq!(
+            blocked("BLOCKED: no calendar tool\nmore").as_deref(),
+            Some("no calendar tool")
+        );
+        assert_eq!(
+            blocked("  **Blocked:** no mail").as_deref(),
+            Some("no mail")
+        );
+        assert_eq!(blocked("BLOCKED:").as_deref(), Some("BLOCKED:"));
+        for fine in ["Did it.", "", "Not blocked: all good", "BLOCK"] {
+            assert_eq!(blocked(fine), None, "{fine:?}");
+        }
+        assert!(step_prompt("g", &[], "a").contains(BLOCKED));
     }
 
     #[test]
@@ -653,7 +880,7 @@ mod tests {
     fn a_revision_names_the_change_and_marks_done_steps() {
         let mut plan = Plan::new("g", vec![spec("a", false), spec("deploy", true)], 0).unwrap();
         plan.steps[0].status = StepStatus::Done;
-        let p = revise_prompt(&plan, "drop the deploy");
+        let p = revise_prompt(&plan, "drop the deploy", &kit("", &[]));
         assert!(p.contains("1. a (done)") && p.contains("2. deploy\n"));
         assert!(p.contains("drop the deploy") && p.contains("Do not repeat"));
     }
@@ -675,7 +902,7 @@ mod tests {
 
     #[test]
     fn the_planner_may_answer_with_one_step() {
-        let prompt = plan_prompt("file a ticket");
+        let prompt = plan_prompt("file a ticket", "");
         assert!(prompt.contains("1 to 8") && prompt.contains("exactly one step"));
     }
 

@@ -47,6 +47,9 @@ pub struct StepSpec {
     /// The step changes something outside the plan, so it cannot be redone or quietly changed.
     #[serde(default)]
     pub side_effect: bool,
+    /// The team member who does the step, when it needs their tools; none for the agent itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -59,6 +62,8 @@ pub struct Step {
     pub status: StepStatus,
     #[serde(default)]
     pub side_effect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<String>,
     /// What the step gave back (or why it failed), once it has run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
@@ -103,6 +108,7 @@ impl Plan {
                 args: s.args,
                 status: StepStatus::Pending,
                 side_effect: s.side_effect,
+                who: s.who,
                 result: None,
             })
             .collect();
@@ -151,6 +157,7 @@ impl Plan {
                 args: s.args,
                 status: StepStatus::Pending,
                 side_effect: s.side_effect,
+                who: s.who,
                 result: None,
             });
         }
@@ -193,6 +200,8 @@ pub enum PlanError {
     RepeatsDone(usize),
     /// The planner could not produce a plan.
     Planner(String),
+    /// The planner says the tools at hand cannot do the request, and why.
+    Cannot(String),
 }
 
 impl fmt::Display for PlanError {
@@ -205,6 +214,7 @@ impl fmt::Display for PlanError {
                 write!(f, "step {i} would repeat a step that is already done")
             }
             Self::Planner(why) => write!(f, "planning failed: {why}"),
+            Self::Cannot(why) => write!(f, "the tools at hand cannot do it: {why}"),
         }
     }
 }
@@ -277,6 +287,7 @@ pub(crate) mod tests {
             action: action.into(),
             args: json!({}),
             side_effect,
+            who: None,
         }
     }
 

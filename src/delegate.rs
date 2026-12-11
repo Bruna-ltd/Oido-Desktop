@@ -63,7 +63,7 @@ pub struct Stage {
 }
 
 /// What a worker tells the screen as it goes.
-enum Note {
+pub(crate) enum Note {
     /// A model call starts.
     Model,
     Text(String),
@@ -225,6 +225,7 @@ fn helper(lead: &Agent) -> Agent {
 fn helps(name: &str) -> bool {
     name == tools::SHELL
         || name == crate::toast_tool::NAME
+        || name == tools::SCRIPT
         || name == crate::web::NAME
         || name == crate::connector::NAME
         || crate::files::is_file_tool(name)
@@ -402,8 +403,8 @@ struct Job {
     limit: Option<u32>,
     /// How it reaches the tools it has that are not run by the worker itself, by tool name.
     routes: std::collections::HashMap<String, Route>,
-    /// Whether it has saved workflows to run (`run_workflow`).
-    flows: bool,
+    /// Its saved workflows, as its brief lists them, when it has any to run (`run_workflow`).
+    flows: Option<String>,
     /// Why each of its workflows whose steps use a tool it chose to approve waits once before it
     /// starts, by the workflow's name in lower case.
     flow_asks: std::collections::HashMap<String, crate::guard::actions::Finding>,
@@ -427,7 +428,8 @@ struct Outcome {
     ms: u32,
 }
 
-fn run_tool(job: &Job, call: &Call) -> String {
+/// Runs one call. `outside` is the outside text in view, which a script it starts carries.
+fn run_tool(job: &Job, call: &Call, outside: Option<&str>) -> String {
     if call.name == tools::SHELL {
         let Some(spec) = command::parse(&call.args) else {
             return "No command was given, so nothing ran.".to_owned();
@@ -458,11 +460,14 @@ fn run_tool(job: &Job, call: &Call) -> String {
     if let Some(route) = job.routes.get(&call.name) {
         return run_route(job, route, call);
     }
-    if call.name == tools::RUN_WORKFLOW && job.flows {
+    if call.name == tools::RUN_WORKFLOW && job.flows.is_some() {
         return run_workflow(job, call);
     }
     if call.name == crate::toast_tool::NAME {
         return notify(job, call);
+    }
+    if call.name == tools::SCRIPT {
+        return run_script(job, call, outside);
     }
     format!("Error: there is no tool called {} for you.", call.name)
 }
@@ -514,6 +519,24 @@ fn run_workflow(job: &Job, call: &Call) -> String {
     // The sender goes with the run, so no answer means the app went before it ended.
     rx.recv()
         .unwrap_or_else(|_| "Error: the workflow could not be run: the app is closing.".to_owned())
+}
+
+/// Runs a script the member wrote, with its tools: started on the UI thread, where the workflow
+/// engine and the connections are, and this waits for its result. Stopping the task stops it.
+fn run_script(job: &Job, call: &Call, outside: Option<&str>) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (agent, chat, args, outside) = (
+        job.run.agent_id.clone(),
+        job.run.session_id.clone(),
+        call.args.clone(),
+        outside.map(str::to_owned),
+    );
+    let cancel = Arc::clone(&job.cancel);
+    crate::app::on_ui_thread(move |app| {
+        app.start_worker_script(&agent, &chat, &args, outside, cancel, tx);
+    });
+    rx.recv()
+        .unwrap_or_else(|_| "Error: the script could not be run: the app is closing.".to_owned())
 }
 
 /// Works on the task until the model answers without asking for a tool. Blocks.
@@ -722,7 +745,7 @@ fn work(job: &Job, tell: &dyn Fn(Note)) -> Outcome {
                 let result = match refused {
                     Some(told) => told,
                     None => {
-                        let result = run_tool(job, call);
+                        let result = run_tool(job, call, in_view.as_deref());
                         let result = job
                             .prep
                             .hooks
@@ -796,7 +819,48 @@ impl Taken {
     }
 }
 
+impl Delegated {
+    /// Takes in what the worker just told the screen.
+    pub(crate) fn hear(&mut self, note: Note) {
+        let d = self;
+        let end_last = |d: &mut Delegated, ok: bool| {
+            if let Some(stage) = d.stages.last_mut().filter(|s| s.ended.is_none()) {
+                (stage.ended, stage.ok) = (Some(Instant::now()), ok);
+            }
+        };
+        match note {
+            Note::Model => {
+                d.text.clear();
+                d.stages.push(Stage {
+                    label: "Thinking".to_owned(),
+                    detail: String::new(),
+                    began: Instant::now(),
+                    ended: None,
+                    ok: true,
+                });
+            }
+            Note::Text(t) => d.text.push_str(&t),
+            Note::ModelDone { input, output } => {
+                (d.input, d.output) = (d.input + input, d.output + output);
+                end_last(d, true);
+            }
+            Note::Tool { name, detail } => d.stages.push(Stage {
+                label: name,
+                detail,
+                began: Instant::now(),
+                ended: None,
+                ok: true,
+            }),
+            Note::ToolDone { ok } => end_last(d, ok),
+        }
+    }
+}
+
 impl Crew {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn is(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name.trim())
     }
@@ -813,6 +877,25 @@ impl Crew {
         crew
     }
 
+    /// The member's tools, one line each: name and the first sentence of what it does, then its
+    /// saved workflows. For a planner that must plan with what the member can really do.
+    pub(crate) fn tool_list(&self) -> String {
+        let mut out: String = self
+            .job
+            .tools
+            .iter()
+            .map(|t| {
+                let first = t.description.split(". ").next().unwrap_or_default();
+                format!("- {}: {}\n", t.name, first.trim().trim_end_matches('.'))
+            })
+            .collect();
+        if let Some(flows) = &self.job.flows {
+            out.push_str(flows);
+            out.push('\n');
+        }
+        out
+    }
+
     /// Does `task`, with `outside` the outside text it came from, if any. Blocks; `cancel` stops
     /// it.
     pub(crate) fn take(
@@ -821,13 +904,24 @@ impl Crew {
         outside: Option<&str>,
         cancel: &Arc<AtomicBool>,
     ) -> Taken {
+        self.take_telling(task, outside, cancel, &|_| {})
+    }
+
+    /// [`Crew::take`], telling `tell` what the member does as it goes.
+    pub(crate) fn take_telling(
+        &self,
+        task: &str,
+        outside: Option<&str>,
+        cancel: &Arc<AtomicBool>,
+        tell: &dyn Fn(Note),
+    ) -> Taken {
         let mut job = self.job.clone();
         job.run.id = new_id();
         job.run.title = crate::runs::title_of(task);
         job.task = task.to_owned();
         job.outside = outside.map(str::to_owned);
         job.cancel = Arc::clone(cancel);
-        let out = work(&job, &|_| {});
+        let out = work(&job, tell);
         Taken { run: job.run, out }
     }
 }
@@ -1137,7 +1231,7 @@ impl App {
             outside,
             trust_folder: member.trust_workdir,
             routes,
-            flows: flows.is_some(),
+            flows,
             flow_asks: self.workflows_asking(&member.id, &member.approvals.asking()),
             cancel: Arc::new(AtomicBool::new(false)),
         };
@@ -1192,6 +1286,40 @@ impl App {
             .collect()
     }
 
+    /// The team of chat `sid`'s agent, each ready to take a plan step as the agent would, its runs
+    /// filed under the chat and its questions raised there. A member that cannot work (no model,
+    /// say) is left out, and the planner never hears of it.
+    pub(crate) fn team_of(&self, sid: &str) -> Vec<Crew> {
+        let Some(agent) = self.roster.owner_of(sid) else {
+            return Vec::new();
+        };
+        agent
+            .subagents
+            .iter()
+            .filter_map(|member| {
+                let made = self.member_job(
+                    member,
+                    member,
+                    sid,
+                    Where::Chat(sid.to_owned()),
+                    String::new(),
+                    None,
+                    None,
+                );
+                match made {
+                    Ok((_, job)) => Some(Crew {
+                        name: member.name.clone(),
+                        job,
+                    }),
+                    Err(why) => {
+                        eprintln!("oido: plans: {} is left out: {why}", member.name);
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
     /// The agent of chat `sid`, ready to take tasks itself one after another, with no one there to
     /// ask. Its runs are filed under the chat. Used by plans (see `plan::chat`).
     pub(crate) fn crew_of(&self, sid: &str) -> Result<Crew, String> {
@@ -1231,36 +1359,7 @@ impl App {
         else {
             return;
         };
-        let end_last = |d: &mut Delegated, ok: bool| {
-            if let Some(stage) = d.stages.last_mut().filter(|s| s.ended.is_none()) {
-                (stage.ended, stage.ok) = (Some(Instant::now()), ok);
-            }
-        };
-        match note {
-            Note::Model => {
-                d.text.clear();
-                d.stages.push(Stage {
-                    label: "Thinking".to_owned(),
-                    detail: String::new(),
-                    began: Instant::now(),
-                    ended: None,
-                    ok: true,
-                });
-            }
-            Note::Text(t) => d.text.push_str(&t),
-            Note::ModelDone { input, output } => {
-                (d.input, d.output) = (d.input + input, d.output + output);
-                end_last(d, true);
-            }
-            Note::Tool { name, detail } => d.stages.push(Stage {
-                label: name,
-                detail,
-                began: Instant::now(),
-                ended: None,
-                ok: true,
-            }),
-            Note::ToolDone { ok } => end_last(d, ok),
-        }
+        d.hear(note);
     }
 
     /// A team member finished: its run is recorded, and its answer goes back to the agent.
@@ -1406,8 +1505,9 @@ impl App {
                 std::thread::sleep(Duration::from_secs(1));
                 handle.update(|app, _| {
                     app.tick = app.tick.wrapping_add(1);
-                    let working =
-                        !app.live.is_empty() || app.delegated.values().any(|d| d.ended.is_none());
+                    let working = !app.live.is_empty()
+                        || !app.plan_live.is_empty()
+                        || app.delegated.values().any(|d| d.ended.is_none());
                     if !working {
                         BEATING.store(false, Ordering::Relaxed);
                     }
@@ -1659,8 +1759,12 @@ mod tests {
         };
         app.workflows.clear();
         let bare = job(&app);
-        assert!(!bare.flows);
+        assert!(bare.flows.is_none());
         assert!(bare.tools.iter().all(|t| t.name != tools::RUN_WORKFLOW));
+        assert!(
+            bare.tools.iter().any(|t| t.name == tools::SCRIPT),
+            "a member can always write a script"
+        );
 
         app.workflows.push(crate::workflow::Saved {
             id: "w1".into(),
@@ -1671,7 +1775,10 @@ mod tests {
             published: None,
         });
         let unadded = job(&app);
-        assert!(!unadded.flows, "a workflow it does not list is not its");
+        assert!(
+            unadded.flows.is_none(),
+            "another agent's workflow is not its own"
+        );
         app.roster.current_mut().unwrap().workflows = vec!["w1".into()];
         let member = app.current().unwrap().clone();
         let given = app
@@ -1686,8 +1793,15 @@ mod tests {
             )
             .unwrap()
             .1;
-        assert!(given.flows);
+        assert!(given.flows.is_some());
         assert!(given.tools.iter().any(|t| t.name == tools::RUN_WORKFLOW));
+        let listed = Crew {
+            name: member.name.clone(),
+            job: given.clone(),
+        }
+        .tool_list();
+        assert!(listed.contains("- run_workflow: ") && listed.contains("- script: "));
+        assert!(listed.contains("\"Email Summery\": Sum up the latest emails"));
         assert!(
             given
                 .brief
