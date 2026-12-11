@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use super::definition::{
     CODE, DECIDE, Definition, FLOW, FOR_EACH, GENERATE, IF, PARALLEL, SET, STOP, SWITCH, Step,
-    TOOL, TRY, WAIT, WHILE,
+    TOOL, TRY, WAIT, WHILE, map_of_fields,
 };
 use super::template::find_refs;
 
@@ -247,7 +247,10 @@ impl Writer {
         match s.kind.as_str() {
             TOOL => {
                 let tool = s.tool.clone().unwrap_or_default();
-                let args = s.args.clone().unwrap_or_default();
+                let mut args = s.args.clone().unwrap_or_default();
+                if !s.reply.is_empty() {
+                    args.insert("reply".to_owned(), Value::Object(map_of_fields(&s.reply)));
+                }
                 let map = map_expr(&args, tool == crate::tools::SHELL);
                 let call = match callee(&tool) {
                     (open, true) => format!("{open}{map})"),
@@ -268,22 +271,18 @@ impl Writer {
                     last = r.end;
                 }
                 shown.push_str(&text[last..]);
-                if !s.reply.is_empty() {
-                    let names: Vec<&str> = s.reply.iter().map(|f| f.name.as_str()).collect();
-                    let _ = write!(
-                        shown,
-                        "\n\nReply with only a JSON object with the fields: {}.",
-                        names.join(", ")
-                    );
-                }
-                let mut call = if data.is_empty() {
-                    format!("generate({shown:?})")
+                let data = if data.is_empty() {
+                    String::new()
                 } else {
-                    format!("generate({shown:?}, #{{ {} }})", data.join(", "))
+                    format!(", #{{ {} }}", data.join(", "))
                 };
-                if !s.reply.is_empty() {
-                    call = format!("parse_json({call})");
-                }
+                let call = if s.reply.is_empty() {
+                    format!("generate({shown:?}{data})")
+                } else {
+                    let data = if data.is_empty() { ", ()" } else { &data };
+                    let reply = map_expr(&map_of_fields(&s.reply), false);
+                    format!("generate({shown:?}{data}, {reply})")
+                };
                 self.emit(s, depth, tail, &call);
             }
             DECIDE => {
@@ -628,6 +627,28 @@ mod tests {
         ]));
         assert_eq!(a, b, "{src}");
         assert!(src.contains("quoted(inputs.who)"), "{src}");
+    }
+
+    #[test]
+    fn reply_fields_are_written_as_a_reply_map() {
+        let def: Definition = serde_json::from_value(json!({
+            "steps": [
+                {"id": "g", "kind": "generate", "instruction": "Rate",
+                 "reply": [{"name": "n", "kind": "number"},
+                           {"name": "p", "kind": "choice", "options": ["a", "b"]}]},
+                {"id": "d", "kind": "tool", "tool": "delegate",
+                 "args": {"agent": "Ann", "task": "t"},
+                 "reply": [{"name": "due", "optional": true}]}
+            ]
+        }))
+        .unwrap();
+        let src = convert(&def);
+        assert!(
+            crate::workflow::script::parse_problems(&src).is_empty(),
+            "{src}"
+        );
+        assert!(src.contains(r#"generate("Rate", (), #{ n: "number", p: ["a", "b"] })"#), "{src}");
+        assert!(src.contains(r#"reply: #{ due: "text?" }"#), "{src}");
     }
 
     #[test]

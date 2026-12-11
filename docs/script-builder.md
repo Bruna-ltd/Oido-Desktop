@@ -26,7 +26,9 @@ Functional
   publish, schedule, runs, `run_workflow`, agent picker, run logs.
 - Callable from a script: the step tools (`shell`, `web_fetch`, `read_file`, `write_file`,
   `edit_file`), `delegate`, TypeSafe tools, MCP tools; `generate`, `decide`; `run_flow`;
-  `ask` / `wait` (P3). The script's last value is the result.
+  `ask` / `wait` (P3). The script's last value is the result. `generate(instruction, data,
+  reply)` and `delegate(#{ agent, task, reply })` take a reply map for a checked answer (ADR-14
+  in `docs/workflow-builder.md`).
 - Tool calls take a map: `shell(#{ command: "ls" })`,
   `mcp::github::list_issues(#{ repo: "a/b" })`. `tool("exact_name", #{..})` reaches a tool whose
   name Rhai cannot spell (an MCP tool with `-`).

@@ -190,6 +190,83 @@ pub struct Field {
     pub optional: bool,
 }
 
+/// The fields a script writes as a map: `#{score: "number", tags: "list", due: "text?",
+/// priority: ["low", "high"]}`. A list is a choice; a trailing `?` makes a field optional.
+pub fn fields_of_map(map: &Map<String, Value>) -> Result<Vec<Field>, String> {
+    if map.len() > MAX_REPLY_FIELDS {
+        return Err(format!("a reply may have up to {MAX_REPLY_FIELDS} fields"));
+    }
+    map.iter()
+        .map(|(name, v)| {
+            let field = |kind, options, optional| Field {
+                name: name.clone(),
+                kind,
+                options,
+                optional,
+                ..Field::default()
+            };
+            match v {
+                Value::Array(items) => {
+                    let options: Vec<String> = items.iter().map(template::as_text).collect();
+                    let distinct: BTreeSet<String> =
+                        options.iter().map(|o| o.trim().to_lowercase()).collect();
+                    if options.is_empty()
+                        || options.len() > MAX_OPTIONS
+                        || distinct.len() != options.len()
+                        || distinct.contains("")
+                    {
+                        return Err(format!(
+                            "the field {name} needs 1 to {MAX_OPTIONS} different options"
+                        ));
+                    }
+                    Ok(field(FieldKind::Choice, options, false))
+                }
+                Value::String(t) => {
+                    let (kind, optional) = match t.trim().strip_suffix('?') {
+                        Some(k) => (k.trim(), true),
+                        None => (t.trim(), false),
+                    };
+                    let kind = match kind {
+                        "text" => FieldKind::Text,
+                        "number" => FieldKind::Number,
+                        "yes_no" => FieldKind::YesNo,
+                        "list" => FieldKind::List,
+                        other => {
+                            return Err(format!(
+                                "the field {name} is {other:?}: write text, number, yes_no or list (a ? after it for optional), or a list of options"
+                            ));
+                        }
+                    };
+                    Ok(field(kind, Vec::new(), optional))
+                }
+                _ => Err(format!(
+                    "the field {name} needs its kind as text, or a list of options"
+                )),
+            }
+        })
+        .collect()
+}
+
+/// The map a script writes for `fields`: the other way from [`fields_of_map`].
+pub fn map_of_fields(fields: &[Field]) -> Map<String, Value> {
+    fields
+        .iter()
+        .map(|f| {
+            let kind = match f.kind {
+                FieldKind::Choice => {
+                    return (f.name.clone(), serde_json::json!(f.options));
+                }
+                FieldKind::Text => "text",
+                FieldKind::Number => "number",
+                FieldKind::YesNo => "yes_no",
+                FieldKind::List => "list",
+            };
+            let q = if f.optional { "?" } else { "" };
+            (f.name.clone(), Value::String(format!("{kind}{q}")))
+        })
+        .collect()
+}
+
 /// One case of a `switch`: the steps run when its value equals the one switched on.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Case {
@@ -1397,6 +1474,22 @@ mod tests {
                                 "args": {"command": "ls"}, "reply": reply}));
         let why = validate(&shell).unwrap_err().join(" ");
         assert!(why.contains("only an AI step or Ask an agent"), "{why}");
+    }
+
+    #[test]
+    fn a_script_writes_reply_fields_as_a_map() {
+        let map = |v: Value| fields_of_map(v.as_object().unwrap());
+        let got = map(json!({"n": "number", "due": "text?", "p": ["low", "high"]})).unwrap();
+        let by = |n: &str| got.iter().find(|f| f.name == n).unwrap();
+        assert_eq!((by("n").kind, by("n").optional), (FieldKind::Number, false));
+        assert_eq!((by("due").kind, by("due").optional), (FieldKind::Text, true));
+        assert_eq!(by("p").kind, FieldKind::Choice);
+        assert_eq!(by("p").options, ["low", "high"]);
+        assert!(map(json!({"x": "date"})).unwrap_err().contains("yes_no"));
+        assert!(map(json!({"x": ["a", "A"]})).unwrap_err().contains("different"));
+        assert!(map(json!({"x": 3})).is_err());
+        let back = fields_of_map(&map_of_fields(&got)).unwrap();
+        assert_eq!(back, got);
     }
 
     #[test]

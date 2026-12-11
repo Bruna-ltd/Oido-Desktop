@@ -16,7 +16,7 @@ use std::time::Instant;
 use rhai::{Dynamic, Engine, EvalAltResult, Module, NativeCallContext, Position};
 use serde_json::{Map, Value, json};
 
-use super::definition::{Definition, STEP_TOOLS};
+use super::definition::{Definition, Field, STEP_TOOLS};
 use super::engine::{self, Ending, Env, Outcome, StepLog, Usage};
 use super::pause::{Decision, Entry, Journal, Snapshot};
 use super::template::as_text;
@@ -62,6 +62,8 @@ let lines = files.stdout.lines();
 
 // The model writes text, or picks one of fixed options:
 // let summary = generate("Summarise these file names", lines);
+// or answers with checked fields (a list is a choice, a ? makes one optional):
+// let r = generate("Rate them", lines, #{ score: "number", level: ["low", "high"], why: "text?" });
 
 `${lines.len()} files`
 "#;
@@ -72,6 +74,8 @@ enum Call {
     Generate {
         instruction: String,
         data: Value,
+        /// The fields to answer with; none for text.
+        reply: Vec<Field>,
     },
     Decide {
         question: String,
@@ -105,7 +109,17 @@ impl Call {
     fn given(&self, args: &Value) -> Value {
         match self {
             Call::Tool(_) => args.clone(),
-            Call::Generate { instruction, data } => json!([instruction, data]),
+            // Without fields, what a run made before replies existed still matches.
+            Call::Generate {
+                instruction,
+                data,
+                reply,
+            } if reply.is_empty() => json!([instruction, data]),
+            Call::Generate {
+                instruction,
+                data,
+                reply,
+            } => json!([instruction, data, reply]),
             Call::Decide {
                 question,
                 options,
@@ -240,6 +254,13 @@ pub fn calls_ask(src: &str) -> bool {
         !found
     });
     found
+}
+
+/// The fields a script's `reply` map asks for.
+fn reply_fields(reply: rhai::Map) -> Result<Vec<Field>, Box<rhai::EvalAltResult>> {
+    let given = json_of(&Dynamic::from_map(reply))?;
+    let map = given.as_object().cloned().unwrap_or_default();
+    super::definition::fields_of_map(&map).map_err(Into::into)
 }
 
 /// The text written for `key` in a call's argument map, when it is written out.
@@ -398,6 +419,7 @@ fn engine_for(
             let call = Call::Generate {
                 instruction: instruction.to_owned(),
                 data: Value::Null,
+                reply: Vec::new(),
             };
             ask(&t, &ctx, call, rhai::Map::new())
         },
@@ -409,6 +431,19 @@ fn engine_for(
             let call = Call::Generate {
                 instruction: instruction.to_owned(),
                 data: json_of(&data)?,
+                reply: Vec::new(),
+            };
+            ask(&t, &ctx, call, rhai::Map::new())
+        },
+    );
+    let t = tx.clone();
+    e.register_fn(
+        GENERATE,
+        move |ctx: NativeCallContext, instruction: &str, data: Dynamic, reply: rhai::Map| {
+            let call = Call::Generate {
+                instruction: instruction.to_owned(),
+                data: json_of(&data)?,
+                reply: reply_fields(reply)?,
             };
             ask(&t, &ctx, call, rhai::Map::new())
         },
@@ -614,6 +649,26 @@ impl Dispatch<'_, '_> {
         let env = self.env;
         match call {
             Call::Tool(name) => {
+                // An agent asked for fields gets them in its task; `reply` is not the tool's own.
+                let mut args = args.clone();
+                let given = (name == crate::tools::DELEGATE)
+                    .then(|| args.as_object_mut().and_then(|a| a.remove("reply")))
+                    .flatten();
+                let reply = match given {
+                    Some(Value::Object(m)) => {
+                        if args.get("background").and_then(Value::as_bool) == Some(true) {
+                            return Err("a background agent's answer is never waited for, so it cannot have reply fields".to_owned());
+                        }
+                        let fields = super::definition::fields_of_map(&m)?;
+                        if let Some(Value::String(task)) = args.get("task") {
+                            args["task"] = Value::String(engine::task_with_fields(task, &fields));
+                        }
+                        fields
+                    }
+                    Some(_) => return Err("reply is a map of fields: #{ total: \"number\" }".to_owned()),
+                    None => Vec::new(),
+                };
+                let args = &args;
                 let done = (env.tool)(name, args, self.outside);
                 if self.outside.is_none() {
                     self.outside = done.outside;
@@ -628,13 +683,24 @@ impl Dispatch<'_, '_> {
                 }
                 match done.error {
                     Some(why) => Err(why),
-                    None => Ok(done.value),
+                    None if reply.is_empty() => Ok(done.value),
+                    None => engine::fields_of_answer(&done.value, &reply, &mut |sys, m| {
+                        self.model(sys, m)
+                    }),
                 }
             }
-            Call::Generate { instruction, data } => {
+            Call::Generate {
+                instruction,
+                data,
+                reply,
+            } => {
                 let mut msg = format!("INSTRUCTION:\n{instruction}");
                 if !data.is_null() {
                     msg.push_str(&format!("\n\nDATA:\n{data}"));
+                }
+                if !reply.is_empty() {
+                    return engine::ask_shaped(&msg, reply, &mut |sys, m| self.model(sys, m))
+                        .map_err(|why| format!("The model's reply {why}."));
                 }
                 let text = self.model(engine::GENERATE_SYSTEM, &msg)?;
                 match text.trim() {
@@ -953,6 +1019,10 @@ mod tests {
                     value: json!([{"title": "a"}, {"title": "b"}]),
                     ..ToolOutcome::default()
                 },
+                "delegate" => ToolOutcome {
+                    value: json!("Counted them. {\"total\": 5}"),
+                    ..ToolOutcome::default()
+                },
                 _ => ToolOutcome {
                     error: Some(format!("no tool {name}")),
                     ..ToolOutcome::default()
@@ -962,6 +1032,8 @@ mod tests {
         let model = |_: &str, msg: &str| -> engine::Answer {
             let reply = if msg.starts_with("QUESTION") {
                 "yes"
+            } else if msg.contains("REPLY FIELDS") {
+                "{\"score\": 7, \"level\": \"HIGH\"}"
             } else {
                 "written"
             };
@@ -993,6 +1065,26 @@ mod tests {
         };
         let out = run(&script(src), &inputs, &env);
         (out, seen.into_inner().unwrap())
+    }
+
+    #[test]
+    fn generate_and_delegate_answer_with_checked_fields_when_given_a_reply_map() {
+        let src = r#"
+            let r = generate("Rate it", (), #{ score: "number", level: ["low", "high"], why: "text?" });
+            let a = delegate(#{ agent: "Ann", task: "Count", reply: #{ total: "number" } });
+            `${r.score} ${r.level} ${r.why == ()} ${a.total}`
+        "#;
+        let (out, seen) = go(src, json!({}));
+        assert_eq!(out.ending, Ending::Succeeded, "{:?}", out.ending);
+        assert_eq!(out.output, "7 high true 5");
+        let (_, args, _) = &seen[0];
+        assert!(args.get("reply").is_none(), "{args}");
+        assert!(args["task"].as_str().is_some_and(|t| t.contains("- total: a number")));
+        let (out, _) = go(r#"generate("x", (), #{ a: "date" })"#, json!({}));
+        let Ending::Failed { error, .. } = &out.ending else {
+            panic!("{:?}", out.ending)
+        };
+        assert!(error.contains("write text, number"), "{error}");
     }
 
     #[test]

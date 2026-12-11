@@ -255,6 +255,56 @@ const SHAPED_SYSTEM: &str = "You write one structured reply for one step of an a
 /// What a shaping call is told when an agent's answer did not end with the fields asked for.
 const SHAPE_ANSWER: &str = "Take the REPLY FIELDS from the agent's answer in DATA[\"answer\"]. Use null for an optional field the answer does not give. Do not invent values the answer does not hold.";
 
+/// The object of `fields` a model gives for `message`, asking again with what was wrong; after
+/// the last try, the reason, in words that follow "The model's reply".
+pub(super) fn ask_shaped(
+    message: &str,
+    fields: &[Field],
+    ask: &mut dyn FnMut(&str, &str) -> Result<String, String>,
+) -> Result<Value, String> {
+    let message = shaped_message(message, fields);
+    let mut asking = message.clone();
+    let mut why = String::new();
+    for _ in 0..=RETRIES {
+        let text = ask(SHAPED_SYSTEM, &asking)?;
+        match read_reply(&text, fields) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                asking = asked_again(&message, &text, &e);
+                why = e;
+            }
+        }
+    }
+    Err(format!("did not fit after {} tries: {why}", RETRIES + 1))
+}
+
+/// An agent's task, asking it to end its answer with `fields`.
+pub(super) fn task_with_fields(task: &str, fields: &[Field]) -> String {
+    format!(
+        "{}\n\nEnd your answer with one JSON object holding these fields.",
+        shaped_message(task, fields)
+    )
+}
+
+/// The `fields` an agent's answer holds. The agent may already have acted, so it is never run
+/// again: when its answer does not end with them, a model takes them out of it.
+pub(super) fn fields_of_answer(
+    answer: &Value,
+    fields: &[Field],
+    ask: &mut dyn FnMut(&str, &str) -> Result<String, String>,
+) -> Result<Value, String> {
+    let answer = template::as_text(answer);
+    if let Ok(v) = read_reply(&answer, fields) {
+        return Ok(v);
+    }
+    let message = format!(
+        "INSTRUCTION:\n{SHAPE_ANSWER}\n\nDATA:\n{}",
+        json!({ "answer": answer })
+    );
+    ask_shaped(&message, fields, ask)
+        .map_err(|why| format!("The agent's answer did not give the fields: it {why}."))
+}
+
 /// How many more times a model is asked when its reply cannot be used.
 pub(super) const RETRIES: usize = 2;
 
@@ -1456,10 +1506,7 @@ impl Run<'_, '_> {
                 }
                 let shaped = name == crate::tools::DELEGATE && !step.reply.is_empty();
                 if shaped && let Some(Value::String(task)) = args.get("task") {
-                    args["task"] = Value::String(format!(
-                        "{}\n\nEnd your answer with one JSON object holding these fields.",
-                        shaped_message(task, &step.reply)
-                    ));
+                    args["task"] = Value::String(task_with_fields(task, &step.reply));
                 }
                 let outside = from_input.or(self.steered);
                 let done = (env.tool)(name, &args, outside);
@@ -1470,35 +1517,7 @@ impl Run<'_, '_> {
                 if !shaped {
                     return Ok(done.value);
                 }
-                // The agent may already have acted, so it is never run again: what its answer
-                // holds is taken out of it instead.
-                let answer = template::as_text(&done.value);
-                if let Ok(v) = read_reply(&answer, &step.reply) {
-                    return Ok(v);
-                }
-                let message = shaped_message(
-                    &format!(
-                        "INSTRUCTION:\n{SHAPE_ANSWER}\n\nDATA:\n{}",
-                        json!({ "answer": answer })
-                    ),
-                    &step.reply,
-                );
-                let mut asking = message.clone();
-                let mut why = String::new();
-                for _ in 0..=RETRIES {
-                    let text = ask(SHAPED_SYSTEM, &asking)?;
-                    match read_reply(&text, &step.reply) {
-                        Ok(v) => return Ok(v),
-                        Err(e) => {
-                            asking = asked_again(&message, &text, &e);
-                            why = e;
-                        }
-                    }
-                }
-                Err(format!(
-                    "The agent's answer did not give the fields after {} tries: {why}.",
-                    RETRIES + 1
-                ))
+                fields_of_answer(&done.value, &step.reply, &mut ask)
             }
             GENERATE => {
                 let message = generate_message(
@@ -1507,23 +1526,8 @@ impl Run<'_, '_> {
                     &self.eval,
                 )?;
                 if !step.reply.is_empty() {
-                    let message = shaped_message(&message, &step.reply);
-                    let mut asking = message.clone();
-                    let mut why = String::new();
-                    for _ in 0..=RETRIES {
-                        let text = ask(SHAPED_SYSTEM, &asking)?;
-                        match read_reply(&text, &step.reply) {
-                            Ok(v) => return Ok(v),
-                            Err(e) => {
-                                asking = asked_again(&message, &text, &e);
-                                why = e;
-                            }
-                        }
-                    }
-                    return Err(format!(
-                        "The model's reply did not fit after {} tries: {why}.",
-                        RETRIES + 1
-                    ));
+                    return ask_shaped(&message, &step.reply, &mut ask)
+                        .map_err(|why| format!("The model's reply {why}."));
                 }
                 let text = ask(GENERATE_SYSTEM, &message)?;
                 if text.trim().is_empty() {

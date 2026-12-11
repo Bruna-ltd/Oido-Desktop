@@ -867,8 +867,9 @@ for"). The answer is outside text if the agent read any, which the delegated run
 
 ### Scripts
 
-`generate(#{instruction: "...", reply: #{score: "number", tags: "list",
-priority: ["low", "high"], due: "text?"}})` returns a checked map. A list value means a choice, and a
+`generate("...", data, #{score: "number", tags: "list", priority: ["low", "high"],
+due: "text?"})` returns a checked map (pass `()` as data when there is none: the two-argument form
+already means instruction and data). A list value means a choice, and a
 trailing `?` means optional. The same map on `delegate(#{agent, task, reply})`. The script checker
 (`script_check.rs`) types the result as a closed map of those fields, so completion offers them.
 
@@ -903,5 +904,14 @@ REPLY FIELDS block added to its task; the answer is read with `read_reply`, else
 `RETRIES + 1` calls (`SHAPE_ANSWER`). `takes("tool")` now allows `reply`; `validate` refuses it on
 any tool but `delegate`, and on a background one. Editor: `Node::takes_reply` shows the same
 Answer as fields box on AI Agent, with its own help line. Scene `workflow-agent` shows it.
+
+**As built T3** (2026-12-11): `definition::fields_of_map` / `map_of_fields` read and write the
+short form. The script runtime takes a third `generate` argument and a `reply` key on `delegate`
+only (any other tool keeps a `reply` argument of its own); the key is taken out before the tool
+runs, and refused on a background agent. Engine and scripts share `ask_shaped`,
+`task_with_fields` and `fields_of_answer`. The checker types the result as a closed map
+(optional fields `Any`) and says where a reply map is written wrong; steps → script now writes
+reply maps instead of the old "Reply with only a JSON object" + `parse_json` workaround. A paused
+script's journal still matches a `generate` without fields.
 
 T-phases first: small, and M2's reply (`reply: true`) is better with a typed answer to send.

@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use rhai::{ASTNode, Expr, FnCallExpr, Position, Stmt};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
+use super::definition::{Field, FieldKind, fields_of_map};
 use super::script::{
     ASK, DECIDE, GENERATE, MCP, PARSER, RUN_FLOW, TOOL, WAIT, arg_text, plain_tools, tool_of,
 };
@@ -326,6 +327,54 @@ fn problem(pos: Position, message: String) -> Problem {
 }
 
 /// The type of what is written out, without looking at names.
+/// The JSON a literal writes out: text, numbers, true/false, lists and maps of them.
+fn literal_json(e: &Expr) -> Option<Value> {
+    match e {
+        Expr::StringConstant(t, _) => Some(Value::String(t.to_string())),
+        Expr::IntegerConstant(n, _) => Some(json!(n)),
+        Expr::BoolConstant(b, _) => Some(json!(b)),
+        Expr::Array(items, _) => items.iter().map(literal_json).collect::<Option<_>>().map(Value::Array),
+        Expr::Map(m, _) => m
+            .0
+            .iter()
+            .map(|(k, v)| Some((k.name.to_string(), literal_json(v)?)))
+            .collect::<Option<Map<String, Value>>>()
+            .map(Value::Object),
+        _ => None,
+    }
+}
+
+/// The reply fields a call asks for: a `generate`'s third argument, a `delegate`'s `reply`.
+/// `None` when it asks for none; an error when they are written wrong.
+fn reply_of(call: &FnCallExpr) -> Option<Result<Vec<Field>, String>> {
+    let given = if call.name == GENERATE && call.namespace.path.is_empty() {
+        call.args.get(2)?
+    } else if tool_of(call).as_deref() == Some(crate::tools::DELEGATE) {
+        let Some(Expr::Map(map, _)) = call.args.first() else {
+            return None;
+        };
+        &map.0.iter().find(|(k, _)| k.name == "reply")?.1
+    } else {
+        return None;
+    };
+    Some(match literal_json(given) {
+        Some(Value::Object(m)) => fields_of_map(&m),
+        _ => Err("write the reply fields out as a map: #{ score: \"number\", tags: \"list\" }".to_owned()),
+    })
+}
+
+/// The type of what a reply of `fields` gives: a map of exactly those.
+fn reply_ty(fields: &[Field]) -> Ty {
+    let one = |f: &Field| match (f.optional, f.kind) {
+        (true, _) => Ty::Any,
+        (_, FieldKind::Text | FieldKind::Choice) => Ty::Str,
+        (_, FieldKind::Number) => Ty::Float,
+        (_, FieldKind::YesNo) => Ty::Bool,
+        (_, FieldKind::List) => Ty::List(Box::new(Ty::Str)),
+    };
+    Ty::Obj(fields.iter().map(|f| (f.name.clone(), one(f))).collect(), true)
+}
+
 fn literal(e: &Expr) -> Ty {
     match e {
         Expr::StringConstant(..) | Expr::InterpolatedString(..) | Expr::CharConstant(..) => Ty::Str,
@@ -643,6 +692,9 @@ impl Walk<'_, '_> {
             .iter()
             .map(|i| i.name.as_str())
             .collect();
+        if let Some(Ok(fields)) = reply_of(call) {
+            return reply_ty(&fields);
+        }
         if let Some(tool) = tool_of(call) {
             return (self.known.result)(&tool);
         }
@@ -675,6 +727,9 @@ impl Walk<'_, '_> {
 
     /// A call's module, tool and argument checks, given the types of its arguments.
     fn call_check(&mut self, call: &FnCallExpr, pos: Position, tys: &[Ty]) {
+        if let Some(Err(why)) = reply_of(call) {
+            self.say(pos, why);
+        }
         let path: Vec<&str> = call
             .namespace
             .path
@@ -750,6 +805,9 @@ impl Walk<'_, '_> {
         for (k, value) in map.0.iter() {
             // A schema that names no arguments says nothing about them.
             let Some(props) = props else { break };
+            if tool == crate::tools::DELEGATE && k.name == "reply" {
+                continue;
+            }
             let Some(prop) = props.get(k.name.as_str()) else {
                 let takes = props.keys().cloned().collect::<Vec<_>>().join(", ");
                 self.say(
@@ -1276,10 +1334,14 @@ pub fn signature(
     match callee {
         GENERATE => {
             return Some(helper(
-                "generate(instruction, data?)",
-                "The model writes one piece of text. Data is kept apart from the instruction.",
-                &[("instruction", "text", true), ("data", "any", false)],
-                "text",
+                "generate(instruction, data?, reply?)",
+                "The model writes one piece of text. Data is kept apart from the instruction. With a reply map (#{ score: \"number\", level: [\"low\", \"high\"], why: \"text?\" }) it answers with exactly those fields, checked.",
+                &[
+                    ("instruction", "text", true),
+                    ("data", "any", false),
+                    ("reply", "map", false),
+                ],
+                "text, or a map of the reply fields",
             ));
         }
         DECIDE => {
@@ -1424,6 +1486,20 @@ mod tests {
             messages("let w = \"x\"; run_flow(w); tool(\"gone\", #{})").len(),
             2
         );
+    }
+
+    #[test]
+    fn a_reply_map_types_the_answer_and_is_checked_where_it_is_written() {
+        let src = "let r = generate(\"rate\", (), #{ score: \"number\", p: [\"a\", \"b\"] });\nlet x = r.scroe;\nlet a = delegate(#{ agent: \"Ann\", task: \"t\", reply: #{ total: \"number\" } });\nlet y = a.totl;\ngenerate(\"x\", (), #{ s: \"date\" });";
+        // The test's tools have no delegate; what matters is that `reply` is not called unknown.
+        let found: Vec<String> = messages(src)
+            .into_iter()
+            .filter(|m| !m.contains("no tool delegate"))
+            .collect();
+        assert_eq!(found.len(), 3, "{found:#?}");
+        assert!(found[0].starts_with("line 2: there is no field scroe here; there are: p, score"), "{}", found[0]);
+        assert!(found[1].starts_with("line 4: there is no field totl here; there are: total"), "{}", found[1]);
+        assert!(found[2].starts_with("line 5: the field s is \"date\""), "{}", found[2]);
     }
 
     #[test]
