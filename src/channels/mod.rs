@@ -1443,8 +1443,6 @@ impl App {
         self.save("the paired person", |db| db.save_channel_user(kind, &p));
     }
 
-    /// The agent `user` talks to, by id and name: the one they picked if it is still available,
-    /// else the only one there is.
     /// The chat `user` is bound to with `agent`, if any.
     fn bound_session(&self, kind: Kind, user: &str, agent: &str) -> Option<String> {
         self.channels
@@ -1455,6 +1453,8 @@ impl App {
             .map(|b| b.session.clone())
     }
 
+    /// The agent `user` talks to, by id and name: the one they picked if it is still available,
+    /// else the only one there is.
     fn agent_for(&self, kind: Kind, user: &str) -> Option<(String, String)> {
         let agents = self.channel_agents(kind);
         let picked = self.channels.get(kind).user(user)?.agent.as_ref();

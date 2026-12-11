@@ -1777,7 +1777,7 @@ mod tests {
         let unadded = job(&app);
         assert!(
             unadded.flows.is_none(),
-            "another agent's workflow is not its own"
+            "a workflow it does not list is not its"
         );
         app.roster.current_mut().unwrap().workflows = vec!["w1".into()];
         let member = app.current().unwrap().clone();
