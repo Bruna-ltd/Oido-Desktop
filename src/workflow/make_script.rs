@@ -293,6 +293,7 @@ pub fn write(
             tools,
             result,
             inputs: draft.input_types(),
+            message: false,
         };
         let mut wrong: Vec<String> = draft.input_problems();
         wrong.extend(

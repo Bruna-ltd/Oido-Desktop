@@ -5,13 +5,13 @@
 use std::collections::BTreeMap;
 
 use rune::TextEdit;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::cond::{self, Op};
 use super::definition::{
     Branch, CODE, CONTINUE, Case, DECIDE, Definition, FLOW, FOR_EACH, Field, FieldKind, GENERATE,
     IF, Input, PARALLEL, SET, STEP_TOOLS, SWITCH, Step, TOOL, TRY, Trigger, WAIT, WHILE, each_step,
-    plain, retried_alone, validate,
+    MESSAGE_CHANNELS, MessageTrigger, plain, retried_alone, validate,
 };
 use super::{Published, Saved};
 use crate::schedules::form::TimingForm;
@@ -1144,6 +1144,11 @@ pub enum Target {
 pub enum Menu {
     /// Which of its agents a run or test from the editor uses.
     Runner,
+    /// A message trigger's channel, agent, senders and what it hears.
+    TriggerChannel,
+    TriggerAgent,
+    TriggerFrom,
+    TriggerHeard,
     InputKind(usize),
     /// The type of a field of an AI step's reply.
     ReplyKind(Loc, usize),
@@ -1195,70 +1200,125 @@ pub struct Editor {
     redo: Vec<(String, Vec<Node>)>,
 }
 
-/// What starts the workflow, as typed: manual, or a schedule with a value for each input.
+/// What starts the workflow, as typed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TriggerKind {
+    Manual,
+    Schedule,
+    Message,
+    /// One a newer Oido wrote: kept as it is, not changed here.
+    Newer,
+}
+
+/// What starts the workflow, as typed: manual, a schedule, or a message, with a value for each
+/// input.
 #[derive(Debug)]
 pub struct TriggerEdit {
-    pub schedule: bool,
+    pub kind: TriggerKind,
     pub timing: TimingForm,
     /// A value per input, by the input's name; an input with no box typed in gets its default.
     pub inputs: BTreeMap<String, TextEdit>,
+    /// A message trigger's settings but `chats`, `when` and `inputs`, which are typed below.
+    pub message: MessageTrigger,
+    /// Chat ids or titles, one per line.
+    pub chats: TextEdit,
+    pub when: TextEdit,
+    /// A newer Oido's trigger, kept to be saved back as it was.
+    newer: Option<Value>,
 }
 
 impl TriggerEdit {
     pub fn manual() -> TriggerEdit {
         TriggerEdit {
-            schedule: false,
+            kind: TriggerKind::Manual,
             timing: TimingForm::new(),
             inputs: BTreeMap::new(),
+            message: MessageTrigger {
+                channel: MESSAGE_CHANNELS[0].to_owned(),
+                reply: true,
+                ..MessageTrigger::default()
+            },
+            chats: TextEdit::new(""),
+            when: TextEdit::new(""),
+            newer: None,
         }
     }
 
     pub fn of(t: &Trigger) -> TriggerEdit {
+        let boxes = |inputs: &Map<String, Value>| {
+            inputs
+                .iter()
+                .map(|(name, v)| (name.clone(), TextEdit::new(super::template::as_text(v))))
+                .collect()
+        };
         match t {
             Trigger::Manual => TriggerEdit::manual(),
             Trigger::Schedule { timing, inputs } => TriggerEdit {
-                schedule: true,
+                kind: TriggerKind::Schedule,
                 timing: TimingForm::of(timing, &chrono::Local),
-                inputs: inputs
-                    .iter()
-                    .map(|(name, v)| (name.clone(), TextEdit::new(super::template::as_text(v))))
-                    .collect(),
+                inputs: boxes(inputs),
+                ..TriggerEdit::manual()
+            },
+            Trigger::Message(m) => TriggerEdit {
+                kind: TriggerKind::Message,
+                inputs: boxes(&m.inputs),
+                chats: TextEdit::new(m.chats.join("\n")),
+                when: TextEdit::new(m.when.clone()),
+                message: MessageTrigger {
+                    chats: Vec::new(),
+                    when: String::new(),
+                    inputs: Map::new(),
+                    ..m.clone()
+                },
+                ..TriggerEdit::manual()
+            },
+            Trigger::Newer(v) => TriggerEdit {
+                kind: TriggerKind::Newer,
+                newer: Some(v.clone()),
+                ..TriggerEdit::manual()
             },
         }
     }
 
-    /// Switches between manual and a schedule. A new "every" schedule starts counting now, so
-    /// reading it again gives the same timing.
-    pub fn set_schedule(&mut self, on: bool, now: i64) {
-        self.schedule = on;
-        if on && self.timing.every_start.is_none() {
+    /// Switches what starts it. A new "every" schedule starts counting now, so reading it again
+    /// gives the same timing. A newer Oido's trigger, once left, is gone.
+    pub fn set_kind(&mut self, kind: TriggerKind, now: i64) {
+        self.kind = kind;
+        if kind == TriggerKind::Schedule && self.timing.every_start.is_none() {
             self.timing.every_start = Some(now);
         }
     }
 
     /// The trigger as typed. What is wrong with it goes in `bad`.
     fn read(&self, inputs: &BTreeMap<String, Input>, bad: &mut Vec<String>) -> Trigger {
-        if !self.schedule {
-            return Trigger::Manual;
-        }
-        let now = crate::app::now();
-        let timing = match self.timing.read(now, &chrono::Local) {
-            Ok(t) => t,
-            Err(why) => {
-                bad.push(format!("trigger: {why}"));
-                return Trigger::Manual;
-            }
+        let given = || {
+            inputs
+                .keys()
+                .filter_map(|name| {
+                    let text = self.inputs.get(name)?.text.trim().to_owned();
+                    (!text.is_empty()).then(|| (name.clone(), Value::String(text)))
+                })
+                .collect()
         };
-        let given = inputs
-            .keys()
-            .filter_map(|name| {
-                let text = self.inputs.get(name)?.text.trim().to_owned();
-                (!text.is_empty()).then(|| (name.clone(), Value::String(text)))
-            })
-            .collect();
-        Trigger::Schedule {
-            timing,
-            inputs: given,
+        match self.kind {
+            TriggerKind::Manual => Trigger::Manual,
+            TriggerKind::Newer => self.newer.clone().map_or(Trigger::Manual, Trigger::Newer),
+            TriggerKind::Message => Trigger::Message(MessageTrigger {
+                chats: lines_of(&self.chats),
+                when: self.when.text.trim().to_owned(),
+                inputs: given(),
+                ..self.message.clone()
+            }),
+            TriggerKind::Schedule => match self.timing.read(crate::app::now(), &chrono::Local) {
+                Ok(timing) => Trigger::Schedule {
+                    timing,
+                    inputs: given(),
+                },
+                Err(why) => {
+                    bad.push(format!("trigger: {why}"));
+                    Trigger::Manual
+                }
+            },
         }
     }
 }
@@ -3257,13 +3317,49 @@ mod tests {
     }
 
     #[test]
+    fn a_message_trigger_is_typed_and_comes_back_as_it_was_saved() {
+        use crate::workflow::definition::{Heard, Senders};
+        let mut e = Editor::from_saved(&saved(every_kind()));
+        e.trigger.set_kind(TriggerKind::Message, 1_000);
+        e.trigger.message.channel = "slack".into();
+        e.trigger.message.from = Senders::Anyone;
+        e.trigger.message.heard = Heard::All;
+        e.trigger.chats = TextEdit::new(" C1 \n\n#general ");
+        e.trigger.when = TextEdit::new(" message.text.len() > 3 ");
+        e.trigger.inputs.insert("folder".into(), TextEdit::new("inbox"));
+        let def = e.definition().unwrap();
+        let Trigger::Message(m) = &def.trigger else {
+            panic!("not a message trigger: {:?}", def.trigger);
+        };
+        assert_eq!(m.channel, "slack");
+        assert_eq!(m.chats, ["C1", "#general"]);
+        assert_eq!(m.when, "message.text.len() > 3");
+        assert_eq!(m.inputs, *json!({"folder": "inbox"}).as_object().unwrap());
+
+        let mut w = saved(every_kind());
+        w.definition = def.clone();
+        let again = Editor::from_saved(&w);
+        assert_eq!(again.trigger.kind, TriggerKind::Message);
+        assert_eq!(again.definition().unwrap().trigger, def.trigger);
+
+        // A newer Oido's trigger is saved back untouched until another is chosen.
+        let newer = json!({"webhook": {"path": "/x"}});
+        w.definition.trigger = Trigger::Newer(newer.clone());
+        let mut kept = Editor::from_saved(&w);
+        assert_eq!(kept.trigger.kind, TriggerKind::Newer);
+        assert_eq!(kept.definition().unwrap().trigger, Trigger::Newer(newer));
+        kept.trigger.set_kind(TriggerKind::Manual, 1_000);
+        assert_eq!(kept.definition().unwrap().trigger, Trigger::Manual);
+    }
+
+    #[test]
     fn a_schedule_trigger_is_typed_checked_and_comes_back_as_it_was_saved() {
         let mut e = Editor::from_saved(&saved(every_kind()));
-        assert!(!e.trigger.schedule);
+        assert_eq!(e.trigger.kind, TriggerKind::Manual);
         assert_eq!(e.definition().unwrap().trigger, Trigger::Manual);
 
         // Choosing a schedule makes it daily at 09:00 until the boxes say otherwise.
-        e.trigger.set_schedule(true, 1_000);
+        e.trigger.set_kind(TriggerKind::Schedule, 1_000);
         e.trigger.timing.at = TextEdit::new("07:30");
         e.trigger
             .inputs
@@ -3286,7 +3382,7 @@ mod tests {
         let mut w = saved(every_kind());
         w.definition = def.clone();
         let again = Editor::from_saved(&w);
-        assert!(again.trigger.schedule);
+        assert_eq!(again.trigger.kind, TriggerKind::Schedule);
         assert_eq!(again.definition().unwrap().trigger, def.trigger);
 
         // An "every" schedule keeps its grid: reading twice gives one timing.
@@ -3299,7 +3395,7 @@ mod tests {
         e.trigger.timing.every = TextEdit::new("soon");
         let why = e.definition().unwrap_err().join(" ");
         assert!(why.contains("trigger") && why.contains("minutes"), "{why}");
-        e.trigger.set_schedule(false, 1_000);
+        e.trigger.set_kind(TriggerKind::Manual, 1_000);
         assert_eq!(e.definition().unwrap().trigger, Trigger::Manual);
     }
 

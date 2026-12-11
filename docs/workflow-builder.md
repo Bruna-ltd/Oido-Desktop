@@ -817,8 +817,8 @@ unpublish.
 - **Stealing the chat**: a broad `to_bot` trigger with no `when` takes every message from the
   agent's chat. The editor names this plainly under the trigger ("Every message to the bot on
   Telegram from a paired person will run this instead of reaching the chat").
-- **`message` becomes reserved**: a saved workflow that binds a step as `message` stops
-  validating. M1 renames such a bind to `message_2` (and its references) when the store loads.
+- **`message` is reserved only with a message trigger**: there a step may not bind it; anywhere
+  else it is a name like any other, so no saved workflow needs renaming.
 
 ## Typed answers from an agent (ADR-14)
 
@@ -913,5 +913,29 @@ runs, and refused on a background agent. Engine and scripts share `ask_shaped`,
 (optional fields `Any`) and says where a reply map is written wrong; steps → script now writes
 reply maps instead of the old "Reply with only a JSON object" + `parse_json` workaround. A paused
 script's journal still matches a `generate` without fields.
+
+**As built M1** (2026-12-11):
+- `Trigger::Message(MessageTrigger)` with `Senders` (trusted/paired/anyone) and `Heard`
+  (to_bot/all); `reply` defaults on. A last `#[serde(untagged)] Newer(Value)` variant keeps a
+  trigger this build does not know, so it is saved back unchanged and publishing it is refused
+  ("made by a newer Oido"). v0.8.7 and older still fail to read a message trigger: that cannot be
+  fixed backwards.
+- `agent` may be empty in a draft. Publishing fills it, in the live copy, with the picked agent
+  while it is still on the workflow's list, else the runner (as a schedule does). Publishing also
+  needs the channel connected and the inputs to bind.
+- `validate` makes `message` visible to every step when the trigger is a message, refuses a bind
+  named `message` there, and checks the channel, at most 20 non-empty chats, and that `when`
+  compiles over `message`.
+- `engine::execute_with(def, inputs, Some(&Started { message, outside }), env)` puts `message` in
+  scope and marks it tainted when `outside` is set; scripts get it as a constant
+  (`script::run_with`, kept in the pause journal for resume), with every call after reviewed. A
+  `flow` step's workflow does not see `message`, only what it is given. Nothing calls
+  `execute_with` with a message yet: M2 does, from the channel.
+- The script checker knows `message` (`script_check::message_ty`, a closed map) when the editor's
+  trigger is a message.
+- Editor: `TriggerEdit.kind` (Manual/Schedule/Message/Newer) replaces the schedule flag. The
+  trigger form adds Message: channel, Runs as, From (with a warning for anyone), Hears, chats,
+  Only when, the reply switch, the "every message will run this" warning, and the inputs. The
+  graph's start node shows a chat icon. Scene `workflow-trigger-message`.
 
 T-phases first: small, and M2's reply (`reply: true`) is better with a typed answer to send.

@@ -18,7 +18,7 @@ use crate::workflow::definition::{
 };
 use crate::workflow::editor::{
     ArgKind, Block, Editor, INPUT_KINDS, KINDS, Loc, Menu, Node, ParamSpec, Part, Place, Refs,
-    Target, params_of, specs,
+    Target, TriggerKind, params_of, specs,
 };
 
 pub fn screen(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -680,7 +680,7 @@ fn inspector(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
             stick_bottom: false,
         });
     if s.wf_graph.on_trigger {
-        out = out.child(trigger_form(ed, k));
+        out = out.child(trigger_form(s, ed, k, layer));
     } else {
         let c = &k.c;
         out = out
@@ -846,10 +846,13 @@ fn discover(s: &App, _ed: &Editor, at: &Loc, node: &Node, k: &Kit, layer: &mut V
     out
 }
 
-/// What starts the workflow: you or an agent, or a schedule. It takes effect when published.
-fn trigger_form(ed: &Editor, k: &Kit) -> El {
+/// What starts the workflow: you or an agent, a schedule, or a message. It takes effect when
+/// published.
+fn trigger_form(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
+    use crate::workflow::definition::{Heard, MESSAGE_CHANNELS, Senders};
     let c = &k.c;
     let t = &ed.trigger;
+    let kinds = [TriggerKind::Manual, TriggerKind::Schedule, TriggerKind::Message];
     let mut out = col()
         .w_full()
         .gap(14.0)
@@ -861,32 +864,228 @@ fn trigger_form(ed: &Editor, k: &Kit) -> El {
                     .key("wfg-settings"),
             ),
         )
-        .child(text("Trigger").font(k.ty.ui_medium).color(c.text_base))
+        .child(text("Trigger").font(k.ty.ui_medium).color(c.text_base));
+    if t.kind == TriggerKind::Newer {
+        return out.child(
+            text("A newer Oido made this trigger. It is kept as it is; update Oido to change or publish it, or press Manual to replace it.")
+                .font(k.ty.caption())
+                .color(c.text_muted)
+                .wrap(),
+        ).child(
+            row().child(
+                small("Manual", ButtonVariant::Outline)
+                    .on_press(|s: &mut App| s.editor_set_trigger(TriggerKind::Manual))
+                    .build(k)
+                    .key("wfe-trigger-manual"),
+            ),
+        );
+    }
+    out = out
         .child(
-            SegmentedControl::new(&["Manual", "Schedule"], Some(usize::from(t.schedule)))
-                .label("Trigger")
-                .fit()
-                .on_pick(|s: &mut App, i, _| s.editor_set_schedule(i == 1))
-                .build(k)
-                .key("wfe-trigger"),
+            SegmentedControl::new(
+                &["Manual", "Schedule", "Message"],
+                kinds.iter().position(|x| *x == t.kind),
+            )
+            .label("Trigger")
+            .fit()
+            .on_pick(move |s: &mut App, i, _| s.editor_set_trigger(kinds[i]))
+            .build(k)
+            .key("wfe-trigger"),
         )
         .child(
-            text(if t.schedule {
-                "Runs by itself while Oido is open, once the workflow is published. A test run ignores the schedule."
-            } else {
-                "Starts when you or an agent run the published workflow."
+            text(match t.kind {
+                TriggerKind::Schedule => "Runs by itself while Oido is open, once the workflow is published. A test run ignores the schedule.",
+                TriggerKind::Message => "Runs when a channel hears a message that fits, while Oido is open and the workflow is published.",
+                _ => "Starts when you or an agent run the published workflow.",
             })
             .font(k.ty.caption())
             .color(c.text_muted)
             .wrap(),
         );
-    if t.schedule {
+    if t.kind == TriggerKind::Schedule {
         out = out.child(super::schedules::timing_fields(
             &t.timing,
             "trigger-",
             k,
             |s: &mut App| s.trigger_timing(),
         ));
+    }
+    if t.kind == TriggerKind::Message {
+        let m = &t.message;
+        let channels: Vec<&str> = MESSAGE_CHANNELS.iter().map(|c| title_of(c)).collect();
+        let labelled = |label: &str, el: El| {
+            col()
+                .gap(4.0)
+                .child(text(label.to_owned()).font(k.ty.small).color(c.text_muted))
+                .child(el)
+        };
+        out = out.child(labelled(
+            "Channel",
+            pick(
+                "wfe-trigger-channel".into(),
+                Menu::TriggerChannel,
+                &channels,
+                Some(title_of(&m.channel)),
+                "Choose",
+                true,
+                s,
+                k,
+                layer,
+                |s, picked| {
+                    if let Some(kind) =
+                        crate::channels::Kind::ALL.into_iter().find(|k| k.title() == picked)
+                    {
+                        s.editor_message_trigger(|m| m.channel = kind.as_str().to_owned());
+                    }
+                },
+            ),
+        ));
+        let agents: Vec<(String, String)> = ed
+            .agents
+            .iter()
+            .filter_map(|id| Some((id.clone(), s.roster.agent_ref(id)?.name.clone())))
+            .collect();
+        let owned: Vec<String> = agents.iter().map(|(_, n)| n.clone()).collect();
+        let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let current = agents
+            .iter()
+            .position(|(id, _)| *id == m.agent)
+            .map(|i| names[i]);
+        out = out.child(labelled(
+            "Runs as",
+            pick(
+                "wfe-trigger-agent".into(),
+                Menu::TriggerAgent,
+                &names,
+                current,
+                "Add an agent to the workflow first",
+                true,
+                s,
+                k,
+                layer,
+                move |s, picked| {
+                    if let Some((id, _)) = agents.iter().find(|(_, n)| n == picked) {
+                        let id = id.clone();
+                        s.editor_message_trigger(|m| m.agent = id);
+                    }
+                },
+            ),
+        ));
+        let froms = [
+            (Senders::Trusted, "You (the trusted person)"),
+            (Senders::Paired, "Anyone paired"),
+            (Senders::Anyone, "Anyone at all"),
+        ];
+        let labels: Vec<&str> = froms.iter().map(|(_, l)| *l).collect();
+        out = out.child(labelled(
+            "From",
+            pick(
+                "wfe-trigger-from".into(),
+                Menu::TriggerFrom,
+                &labels,
+                froms.iter().find(|(f, _)| *f == m.from).map(|(_, l)| *l),
+                "Choose",
+                true,
+                s,
+                k,
+                layer,
+                move |s, picked| {
+                    if let Some((f, _)) = froms.iter().find(|(_, l)| *l == picked) {
+                        let f = *f;
+                        s.editor_message_trigger(|m| m.from = f);
+                    }
+                },
+            ),
+        ));
+        if m.from == Senders::Anyone {
+            out = out.child(
+                text("Strangers can start it. What they write counts as outside text, so a step that acts on it waits for your go-ahead.")
+                    .font(k.ty.caption())
+                    .color(c.warning.icon)
+                    .wrap(),
+            );
+        }
+        let heards = [
+            (Heard::ToBot, "Messages to the bot"),
+            (Heard::All, "Everything the channel sees"),
+        ];
+        let labels: Vec<&str> = heards.iter().map(|(_, l)| *l).collect();
+        out = out.child(labelled(
+            "Hears",
+            pick(
+                "wfe-trigger-heard".into(),
+                Menu::TriggerHeard,
+                &labels,
+                heards.iter().find(|(h, _)| *h == m.heard).map(|(_, l)| *l),
+                "Choose",
+                true,
+                s,
+                k,
+                layer,
+                move |s, picked| {
+                    if let Some((h, _)) = heards.iter().find(|(_, l)| *l == picked) {
+                        let h = *h;
+                        s.editor_message_trigger(|m| m.heard = h);
+                    }
+                },
+            ),
+        ));
+        out = out
+            .child(field(
+                "Only in these chats, one per line (empty for any)",
+                &t.chats,
+                "wfe-trigger-chats",
+                "Accounts",
+                2,
+                None,
+                k,
+                |s: &mut App| s.trigger_chats(),
+            ))
+            .child(field(
+                "Only when (a condition over message; empty for any)",
+                &t.when,
+                "wfe-trigger-when",
+                "message.text.starts_with(\"invoice\")",
+                1,
+                None,
+                k,
+                |s: &mut App| s.trigger_when(),
+            ));
+        if m.heard == Heard::ToBot {
+            let label = "Send the result back as a reply";
+            out = out.child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        Switch::new(m.reply)
+                            .label(label)
+                            .hide_label()
+                            .on_toggle(|s: &mut App| s.editor_message_trigger(|m| m.reply = !m.reply))
+                            .build(k)
+                            .key("wfe-trigger-reply"),
+                    )
+                    .child(text(label).font(k.ty.small).color(c.text_muted)),
+            );
+            if m.chats.is_empty() && t.chats.text.trim().is_empty() && t.when.text.trim().is_empty() {
+                out = out.child(
+                    text(format!(
+                        "Every message to the bot on {} from {} will run this instead of reaching the chat.",
+                        title_of(&m.channel),
+                        match m.from {
+                            Senders::Trusted => "you",
+                            Senders::Paired => "a paired person",
+                            Senders::Anyone => "anyone",
+                        }
+                    ))
+                    .font(k.ty.caption())
+                    .color(c.warning.icon)
+                    .wrap(),
+                );
+            }
+        }
+    }
+    if matches!(t.kind, TriggerKind::Schedule | TriggerKind::Message) {
         let names: Vec<String> = ed
             .inputs
             .iter()
@@ -915,6 +1114,14 @@ fn trigger_form(ed: &Editor, k: &Kit) -> El {
         }
     }
     out
+}
+
+/// A channel's name in words.
+fn title_of(channel: &str) -> &'static str {
+    crate::channels::Kind::ALL
+        .into_iter()
+        .find(|k| k.as_str() == channel)
+        .map_or("the channel", |k| k.title())
 }
 
 /// Runs the workflow as it stands, for real, and shows each step as it went.

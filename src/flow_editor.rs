@@ -17,7 +17,7 @@ use crate::models::ModelRef;
 use crate::store::Counted;
 use crate::usage::Source;
 use crate::workflow::cond::Op;
-use crate::workflow::definition::{Definition, STEP_TOOLS, Step};
+use crate::workflow::definition::{Definition, MessageTrigger, STEP_TOOLS, Step};
 use crate::workflow::editor::{
     ArgKind, Completion, Editor, Loc, Menu, Place, Refs, Target, kind_named,
 };
@@ -263,6 +263,7 @@ impl App {
                     tools: &tools,
                     result: &result,
                     inputs: inputs_ty,
+                    message: false,
                 };
                 crate::workflow::script_ai::write(&model, &code, &asked, &known, &inputs)
             },
@@ -1033,6 +1034,7 @@ impl App {
                     tools: &ed.script_tools,
                     result: &result,
                     inputs: input_types(ed),
+                    message: ed.trigger.kind == crate::workflow::editor::TriggerKind::Message,
                 };
                 script_check::check(&code.text, &known)
             }
@@ -1070,12 +1072,41 @@ impl App {
         }
     }
 
-    /// Chooses what starts the workflow: you (or an agent), or a schedule.
-    pub fn editor_set_schedule(&mut self, on: bool) {
+    /// Chooses what starts the workflow: you (or an agent), a schedule, or a message. A message
+    /// trigger starts out running as the agent the editor runs it as.
+    pub fn editor_set_trigger(&mut self, kind: crate::workflow::editor::TriggerKind) {
         if let Some(ed) = &mut self.wf_editor {
-            ed.trigger.set_schedule(on, now());
+            ed.trigger.set_kind(kind, now());
+            if ed.trigger.message.agent.is_empty() {
+                ed.trigger.message.agent = ed.runner.clone();
+            }
         }
         self.autosave();
+    }
+
+    /// Changes a message trigger's settings (not its typed boxes).
+    pub fn editor_message_trigger(&mut self, change: impl FnOnce(&mut MessageTrigger)) {
+        if let Some(ed) = &mut self.wf_editor {
+            change(&mut ed.trigger.message);
+        }
+        self.wf_menu = None;
+        self.autosave();
+    }
+
+    /// A message trigger's chats box.
+    pub fn trigger_chats(&mut self) -> &mut rune::TextEdit {
+        match self.wf_editor.as_mut() {
+            Some(ed) => &mut ed.trigger.chats,
+            None => &mut self.wf_stray,
+        }
+    }
+
+    /// A message trigger's condition box.
+    pub fn trigger_when(&mut self) -> &mut rune::TextEdit {
+        match self.wf_editor.as_mut() {
+            Some(ed) => &mut ed.trigger.when,
+            None => &mut self.wf_stray,
+        }
     }
 
     /// The trigger's timing boxes.
@@ -2369,7 +2400,7 @@ mod tests {
             "echo one",
         );
         // A schedule trigger, every hour.
-        app.editor_set_schedule(true);
+        app.editor_set_trigger(crate::workflow::editor::TriggerKind::Schedule);
         let t = &mut app.wf_editor.as_mut().unwrap().trigger.timing;
         t.when = crate::schedules::form::When::Every;
         t.every = TextEdit::new("60");
@@ -2396,13 +2427,16 @@ mod tests {
             app.wf_editor.as_ref().unwrap().workflow.as_deref(),
             Some(id.as_str())
         );
-        assert!(app.wf_editor.as_ref().unwrap().trigger.schedule);
+        assert_eq!(
+            app.wf_editor.as_ref().unwrap().trigger.kind,
+            crate::workflow::editor::TriggerKind::Schedule
+        );
 
         app.unpublish_editor();
         assert!(app.workflows[0].live().is_none());
         assert!(app.schedules.is_empty());
         // What is not fit to run is refused and said, and nothing goes live.
-        app.editor_set_schedule(true);
+        app.editor_set_trigger(crate::workflow::editor::TriggerKind::Schedule);
         app.wf_editor.as_mut().unwrap().trigger.timing.every = TextEdit::new("soon");
         app.publish_editor();
         assert!(!app.wf_editor.as_ref().unwrap().problems.is_empty());

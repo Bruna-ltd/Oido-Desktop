@@ -191,6 +191,31 @@ pub struct Known<'a> {
     /// What a tool gives back, by its real name: fixed, learned from a run, or `Any`.
     pub result: &'a dyn Fn(&str) -> Ty,
     pub inputs: Ty,
+    /// Whether a message starts the workflow, so the script may read `message`.
+    pub message: bool,
+}
+
+/// What a script started by a message reads as `message` (see `docs/workflow-builder.md`).
+pub fn message_ty() -> Ty {
+    let s = |n: &str| (n.to_owned(), Ty::Str);
+    Ty::Obj(
+        [
+            s("text"),
+            s("file"),
+            s("channel"),
+            s("chat"),
+            s("chat_name"),
+            s("sender"),
+            s("sender_name"),
+            s("id"),
+            ("paired".to_owned(), Ty::Bool),
+            ("trusted".to_owned(), Ty::Bool),
+            ("at".to_owned(), Ty::Int),
+        ]
+        .into_iter()
+        .collect(),
+        true,
+    )
 }
 
 impl Known<'_> {
@@ -285,6 +310,11 @@ pub fn check(src: &str, known: &Known) -> Report {
             GLOBALS
                 .iter()
                 .map(|g| ((*g).to_owned(), known.inputs.clone()))
+                .chain(
+                    known
+                        .message
+                        .then(|| (super::definition::MESSAGE.to_owned(), message_ty())),
+                )
                 .collect(),
         ],
         report: Report::default(),
@@ -1459,6 +1489,7 @@ mod tests {
             tools: &tools,
             result: &result,
             inputs: Ty::Obj([("who".to_owned(), Ty::Str)].into_iter().collect(), true),
+            message: false,
         };
         check(src, &known)
     }
@@ -1623,6 +1654,7 @@ mod tests {
             tools: &many,
             result: &result,
             inputs: Ty::Obj(BTreeMap::new(), true),
+            message: false,
         };
         let began = std::time::Instant::now();
         for _ in 0..10 {

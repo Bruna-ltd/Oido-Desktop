@@ -108,6 +108,76 @@ pub enum Trigger {
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         inputs: Map<String, Value>,
     },
+    /// Runs when a channel hears a message that fits (see `docs/workflow-builder.md`, ADR-13).
+    Message(MessageTrigger),
+    /// A trigger a newer Oido wrote, kept as it was so saving does not lose it. It cannot be
+    /// published here.
+    #[serde(untagged)]
+    Newer(Value),
+}
+
+/// Which messages start a workflow, and what goes back.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct MessageTrigger {
+    /// `telegram`, `slack` or `whatsapp`.
+    pub channel: String,
+    /// The agent it runs as, by id, picked from the workflow's agents.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    #[serde(default)]
+    pub from: Senders,
+    #[serde(default)]
+    pub heard: Heard,
+    /// Chat ids or titles it listens in; empty for any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chats: Vec<String>,
+    /// A condition over `message`; empty for any message.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub when: String,
+    /// Send the run's result back as a reply (messages to the bot only).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub reply: bool,
+    /// Fixed values for the workflow's own inputs.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub inputs: Map<String, Value>,
+}
+
+/// Whose messages start it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Senders {
+    /// The owner: the paired person marked trusted.
+    Trusted,
+    #[default]
+    Paired,
+    /// Anyone at all; what they write is outside text.
+    Anyone,
+}
+
+/// Which messages it hears.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Heard {
+    /// Messages to the bot.
+    #[default]
+    ToBot,
+    /// Also what the channel sees without being written to: groups, channels, other chats.
+    All,
+}
+
+/// The channels a message trigger may name.
+pub const MESSAGE_CHANNELS: [&str; 3] = ["telegram", "slack", "whatsapp"];
+/// What a run started by a message is given, beside its inputs.
+pub const MESSAGE: &str = "message";
+/// Most chats one trigger may name.
+const MAX_CHATS: usize = 20;
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 impl Definition {
@@ -648,6 +718,26 @@ impl Check<'_> {
         self.block(steps, label, inside, depth)
     }
 
+    /// A message trigger's own settings.
+    fn message_trigger(&mut self, m: &MessageTrigger) {
+        if !MESSAGE_CHANNELS.contains(&m.channel.as_str()) {
+            self.bad.push(format!(
+                "trigger: {:?} is not a channel; it is one of {}",
+                m.channel,
+                MESSAGE_CHANNELS.join(", ")
+            ));
+        }
+        if m.chats.len() > MAX_CHATS || m.chats.iter().any(|c| c.trim().is_empty()) {
+            self.bad
+                .push(format!("trigger: name up to {MAX_CHATS} chats, none of them empty"));
+        }
+        if !m.when.trim().is_empty()
+            && let Err(why) = expr::check(&[MESSAGE], &m.when)
+        {
+            self.bad.push(format!("trigger: when {:?}: {why}", m.when));
+        }
+    }
+
     /// The reply fields of a step that asks for them: named plainly, different, at most
     /// [`MAX_REPLY_FIELDS`], and a choice with its options.
     fn reply(&mut self, s: &Step, at: &str) {
@@ -996,6 +1086,10 @@ impl Check<'_> {
                     "{at}: bind {b:?} must be letters, digits and underscores, and not {}",
                     RESERVED.join(", ")
                 ));
+            } else if b == MESSAGE && matches!(self.def.trigger, Trigger::Message(_)) {
+                self.bad.push(format!(
+                    "{at}: bind {b:?} is the message that started the run; use another name"
+                ));
             } else if !self.binds.insert(b.to_owned()) {
                 self.bad.push(format!("{at}: another step binds {b:?}"));
             } else {
@@ -1045,7 +1139,14 @@ pub fn validate(def: &Definition) -> Result<(), Vec<String>> {
             .bad
             .push("a workflow needs at least one step".to_owned());
     }
-    check.block(&def.steps, "", Vec::new(), 0);
+    let first = match &def.trigger {
+        Trigger::Message(m) => {
+            check.message_trigger(m);
+            vec![MESSAGE.to_owned()]
+        }
+        _ => Vec::new(),
+    };
+    check.block(&def.steps, "", first, 0);
     if check.count > MAX_STEPS {
         check.bad.push(format!(
             "{} steps is more than the {MAX_STEPS} a workflow may have",
@@ -1490,6 +1591,60 @@ mod tests {
         assert!(map(json!({"x": 3})).is_err());
         let back = fields_of_map(&map_of_fields(&got)).unwrap();
         assert_eq!(back, got);
+    }
+
+    #[test]
+    fn a_message_trigger_reads_back_as_written_and_a_newer_trigger_is_kept() {
+        let d: Definition = serde_json::from_value(json!({
+            "steps": [{"id": "s", "kind": "tool", "tool": "shell",
+                       "args": {"command": "echo {{message.text}}"}}],
+            "trigger": {"message": {"channel": "slack", "from": "anyone", "heard": "all",
+                                    "chats": ["C1"], "when": "message.text.len() > 3"}}
+        }))
+        .unwrap();
+        let Trigger::Message(m) = &d.trigger else {
+            panic!("{:?}", d.trigger)
+        };
+        assert_eq!((m.from, m.heard, m.reply), (Senders::Anyone, Heard::All, true));
+        assert!(validate(&d).is_ok(), "{:?}", validate(&d));
+        let back: Definition = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
+        assert_eq!(back, d);
+
+        let newer = json!({"webhook": {"path": "/x"}});
+        let d2: Definition = serde_json::from_value(json!({
+            "steps": [{"id": "s", "kind": "code", "script": "1"}], "trigger": newer
+        }))
+        .unwrap();
+        assert_eq!(d2.trigger, Trigger::Newer(newer.clone()));
+        assert_eq!(serde_json::to_value(&d2).unwrap()["trigger"], newer);
+    }
+
+    #[test]
+    fn only_a_message_trigger_gives_message_and_then_no_step_may_bind_it() {
+        let with = |trigger: Value, bind: &str| {
+            serde_json::from_value::<Definition>(json!({
+                "steps": [
+                    {"id": "a", "kind": "code", "script": "1", "bind": bind},
+                    {"id": "s", "kind": "tool", "tool": "shell",
+                     "args": {"command": "echo {{message.text}}"}}
+                ],
+                "trigger": trigger
+            }))
+            .unwrap()
+        };
+        let msg = json!({"message": {"channel": "telegram"}});
+        assert!(validate(&with(msg.clone(), "n")).is_ok());
+        let why = validate(&with(json!("manual"), "n")).unwrap_err().join(" ");
+        assert!(why.contains("no earlier step binds"), "{why}");
+        let why = validate(&with(msg, "message")).unwrap_err().join(" ");
+        assert!(why.contains("started the run"), "{why}");
+        // Without the trigger, `message` is a name like any other.
+        assert!(validate(&serde_json::from_value::<Definition>(json!({"steps": [
+            {"id": "a", "kind": "code", "script": "1", "bind": "message"}
+        ]})).unwrap()).is_ok());
+        let bad = with(json!({"message": {"channel": "irc", "when": "message.("}}), "n");
+        let why = validate(&bad).unwrap_err().join(" ");
+        assert!(why.contains("\"irc\" is not a channel") && why.contains("when"), "{why}");
     }
 
     #[test]

@@ -1606,6 +1606,7 @@ impl App {
                 tools: &tools,
                 result: &result,
                 inputs: crate::workflow::script_check::Ty::Obj(Default::default(), true),
+                message: false,
             };
             let found = crate::workflow::script_check::check(&def.script, &known).problems;
             if found.is_empty() {

@@ -16,9 +16,42 @@ impl App {
     pub fn publish_workflow(&mut self, id: &str) -> Result<(), String> {
         let wf = self.find_workflow(id)?;
         let draft = &wf.definition;
+        if matches!(draft.trigger, Trigger::Newer(_)) {
+            return Err(
+                "This workflow's trigger was made by a newer Oido. Update Oido to publish it."
+                    .to_owned(),
+            );
+        }
         validate(draft).map_err(|why| why.join(" "))?;
         let at = now();
+        let mut live = draft.clone();
         let schedule = match &draft.trigger {
+            Trigger::Newer(_) => unreachable!("refused above"),
+            Trigger::Message(m) => {
+                let kind = crate::channels::Kind::ALL
+                    .into_iter()
+                    .find(|k| k.as_str() == m.channel)
+                    .ok_or("Choose the channel it listens on first.")?;
+                if !self.channels.get(kind).connected() {
+                    return Err(format!(
+                        "Connect {} first: the trigger listens there.",
+                        kind.title()
+                    ));
+                }
+                // It runs as the agent picked while that one still may, else the one picked to
+                // run it, and the published copy says which.
+                let runners = self.roster.runners_of(id);
+                let agent = Some(m.agent.clone())
+                    .filter(|a| runners.iter().any(|r| &r.id == a))
+                    .or_else(|| self.runner_for(id))
+                    .ok_or("Choose an agent to run it when a message comes first.")?;
+                self.flow_closure(Some(&agent), Some(id), draft)?;
+                engine::bind_inputs(draft, &m.inputs)?;
+                if let Trigger::Message(m) = &mut live.trigger {
+                    m.agent = agent;
+                }
+                None
+            }
             Trigger::Manual => {
                 self.flow_closure(None, Some(id), draft)?;
                 None
@@ -49,7 +82,7 @@ impl App {
             }
         };
         let published = Published {
-            definition: draft.clone(),
+            definition: live,
             at,
         };
         self.store_publication(id, Some(published), schedule)
@@ -236,6 +269,34 @@ mod tests {
             app.revert_workflow(&id).is_err(),
             "nothing live to go back to"
         );
+    }
+
+    #[test]
+    fn a_message_trigger_needs_its_channel_and_goes_live_with_the_agent_it_runs_as() {
+        use crate::workflow::definition::MessageTrigger;
+        let db = TempDb::new();
+        let mut def = definition("echo {{message.text}}");
+        def.trigger = Trigger::Message(MessageTrigger {
+            channel: "telegram".into(),
+            reply: true,
+            ..MessageTrigger::default()
+        });
+        let (mut app, id) = app_with_draft(&db, def);
+        let why = app.publish_workflow(&id).unwrap_err();
+        assert!(why.contains("Connect Telegram"), "{why}");
+        app.channels.telegram.bot = Some("oido_bot".into());
+        app.publish_workflow(&id).unwrap();
+        let agent = app.current().unwrap().id.clone();
+        let Some(Trigger::Message(live)) = app.workflows[0].live().map(|d| d.trigger.clone()) else {
+            panic!("no message trigger went live");
+        };
+        assert_eq!(live.agent, agent, "it runs as one of the workflow's agents");
+        assert!(app.schedules.is_empty(), "a message trigger makes no schedule");
+
+        // A trigger a newer Oido wrote is kept, and not published.
+        app.workflows[0].definition.trigger = Trigger::Newer(serde_json::json!({"webhook": {}}));
+        let why = app.publish_workflow(&id).unwrap_err();
+        assert!(why.contains("newer Oido"), "{why}");
     }
 
     #[test]

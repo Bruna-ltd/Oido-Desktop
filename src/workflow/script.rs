@@ -513,6 +513,8 @@ struct Dispatch<'a, 'e> {
     changed: bool,
     /// Ends the script at its next operation, for a pause or a change.
     halted: Arc<AtomicBool>,
+    /// The message that started the run, when one did.
+    message: Option<Value>,
 }
 
 impl Dispatch<'_, '_> {
@@ -824,6 +826,15 @@ pub fn run(def: &Definition, inputs: &Value, env: &Env) -> Outcome {
     run_nested(&def.script, inputs, env, Vec::new()).0
 }
 
+/// Runs it as started by a message, which it reads as `message`. Every call after is reviewed
+/// when the message is outside text.
+pub fn run_with(def: &Definition, inputs: &Value, started: &engine::Started, env: &Env) -> Outcome {
+    let mut d = dispatch(env, Vec::new());
+    d.outside = started.outside;
+    d.message = Some(started.message.clone());
+    drive(&def.script, inputs, d).0
+}
+
 pub(crate) fn empty() -> Outcome {
     Outcome {
         ending: Ending::Succeeded,
@@ -859,6 +870,7 @@ fn dispatch<'a, 'e>(env: &'a Env<'e>, flows: Vec<String>) -> Dispatch<'a, 'e> {
         pause: None,
         changed: false,
         halted: Arc::default(),
+        message: None,
     }
 }
 
@@ -880,6 +892,7 @@ pub fn resume(def: &Definition, snapshot: Snapshot, decision: Decision, env: &En
         .first()
         .map(|(_, why)| super::pause::intern(why));
     d.replay = journal.calls.into();
+    d.message = journal.message;
     d.decision = Some(decision);
     drive(&def.script, &journal.inputs, d).0
 }
@@ -899,10 +912,17 @@ fn drive(src: &str, inputs: &Value, mut d: Dispatch) -> (Outcome, Value) {
     let (tx, rx) = mpsc::channel::<Request>();
     let engine = engine_for(&ast, tx, env, &d.halted);
     let given = rhai::serde::to_dynamic(inputs).unwrap_or(Dynamic::UNIT);
+    let message = d
+        .message
+        .as_ref()
+        .map(|m| rhai::serde::to_dynamic(m).unwrap_or(Dynamic::UNIT));
     let result = std::thread::scope(|s| {
         let worker = s.spawn(move || {
             let mut scope = rhai::Scope::new();
             scope.push_constant_dynamic("inputs", given);
+            if let Some(m) = message {
+                scope.push_constant_dynamic(super::definition::MESSAGE, m);
+            }
             let got = engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast);
             drop(engine);
             got
@@ -929,6 +949,7 @@ fn drive(src: &str, inputs: &Value, mut d: Dispatch) -> (Outcome, Value) {
             journal: Some(Journal {
                 inputs: inputs.clone(),
                 calls: std::mem::take(&mut d.journal),
+                message: d.message.clone(),
             }),
         });
         d.out.ending = Ending::Waiting {
@@ -1065,6 +1086,38 @@ mod tests {
         };
         let out = run(&script(src), &inputs, &env);
         (out, seen.into_inner().unwrap())
+    }
+
+    #[test]
+    fn a_script_started_by_a_message_reads_it() {
+        let def = script(r#"shell(#{ command: "echo " + message.text }).stdout"#);
+        let model = |_: &str, _: &str| -> engine::Answer { Ok((String::new(), Usage::default())) };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let tool = |_: &str, a: &Value, outside: Option<&str>| {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push(outside.map(str::to_owned));
+            ToolOutcome {
+                value: json!({"stdout": a["command"]}),
+                ..ToolOutcome::default()
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flow = |_: &str| None;
+        let env = Env {
+            tool: &tool,
+            model: &model,
+            cancel: &cancel,
+            flow: &flow,
+            progress: None,
+        };
+        let started = engine::Started {
+            message: json!({"text": "hello"}),
+            outside: Some("a stranger's message"),
+        };
+        let out = run_with(&def, &json!({}), &started, &env);
+        assert_eq!(out.ending, Ending::Succeeded, "{:?}", out.ending);
+        assert_eq!(out.output, "echo hello");
+        let seen = seen.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(seen, [Some("a stranger's message".to_owned())]);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::definition::{
     CODE, CONTINUE, DECIDE, DEFAULT_ROUNDS, Definition, FLOW, FOR_EACH, Field, FieldKind, GENERATE,
-    IF, INLINE_WAIT, MAX_FLOW_DEPTH, MAX_ROUNDS, PARALLEL, SET, SWITCH, Step, TOOL, TRY, WAIT,
+    IF, INLINE_WAIT, MESSAGE, MAX_FLOW_DEPTH, MAX_ROUNDS, PARALLEL, SET, SWITCH, Step, TOOL, TRY, WAIT,
     WHILE, bound_in, branch, case_branch, child, describe, reads, retried_alone,
 };
 use super::expr::Evaluator;
@@ -1661,14 +1661,42 @@ pub fn execute_through(
     walk(run, def, scope)
 }
 
+/// The message that started a run, and why it is outside text when it is: anyone's but the
+/// owner's.
+pub struct Started {
+    pub message: Value,
+    pub outside: Option<&'static str>,
+}
+
 /// Runs the workflow, steps or script. `inputs` are what [`bind_inputs`] gave.
 pub fn execute(def: &Definition, inputs: &Value, env: &Env) -> Outcome {
+    execute_with(def, inputs, None, env)
+}
+
+/// Runs it, as started by a message when one is given: steps read it as `message`, and while it
+/// is outside text what depends on it waits for a go-ahead.
+pub fn execute_with(
+    def: &Definition,
+    inputs: &Value,
+    started: Option<&Started>,
+    env: &Env,
+) -> Outcome {
     if def.is_script() {
-        return super::script::run(def, inputs, env);
+        return match started {
+            Some(m) => super::script::run_with(def, inputs, m, env),
+            None => super::script::run(def, inputs, env),
+        };
     }
     let mut scope = Scope::new();
     scope.insert("inputs".to_owned(), Arc::new(inputs.clone()));
-    walk(start(env), def, scope)
+    let mut run = start(env);
+    if let Some(m) = started {
+        scope.insert(MESSAGE.to_owned(), Arc::new(m.message.clone()));
+        if let Some(why) = m.outside {
+            run.tainted.insert(MESSAGE.to_owned(), why);
+        }
+    }
+    walk(run, def, scope)
 }
 
 /// Runs a step workflow inside another, `flows` being the ones it is inside and itself, with its
@@ -2003,6 +2031,42 @@ mod tests {
         let tools = fakes.tools.borrow();
         assert_eq!(tools.iter().filter(|(n, _)| n == "delegate").count(), 1);
         assert_eq!(tools[1].1["command"], "echo 17 USD");
+    }
+
+    #[test]
+    fn a_run_started_by_a_message_reads_it_and_a_strangers_words_are_outside_text() {
+        let d = def(json!({"steps": [sh("say", "echo {{message.text}}")],
+                           "trigger": {"message": {"channel": "telegram"}}}));
+        let fakes = Fakes {
+            tools: RefCell::new(Vec::new()),
+            prompts: RefCell::new(Vec::new()),
+            outside: RefCell::new(Vec::new()),
+        };
+        let tool = |name: &str, a: &Value, outside: Option<&str>| {
+            fakes.tools.borrow_mut().push((name.to_owned(), a.clone()));
+            fakes.outside.borrow_mut().push(outside.map(str::to_owned));
+            ok(json!({"exit_code": 0, "stdout": a["command"]}))
+        };
+        let model = |_: &str, _: &str| -> Answer { Ok((String::new(), Usage::default())) };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flow = |_: &str| None;
+        let env = Env {
+            tool: &tool,
+            model: &model,
+            cancel: &cancel,
+            flow: &flow,
+            progress: None,
+        };
+        for (outside, want) in [(None, None), (Some("a stranger's message"), Some("a stranger's message"))] {
+            let started = Started {
+                message: json!({"text": "hi there"}),
+                outside,
+            };
+            let out = execute_with(&d, &json!({}), Some(&started), &env);
+            assert_eq!(out.ending, Ending::Succeeded, "{:?}", out.ending);
+            assert_eq!(fakes.tools.borrow().last().unwrap().1["command"], "echo 'hi there'");
+            assert_eq!(fakes.outside.borrow().last().unwrap().as_deref(), want);
+        }
     }
 
     #[test]

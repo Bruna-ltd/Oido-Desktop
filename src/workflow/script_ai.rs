@@ -204,6 +204,7 @@ mod tests {
             tools: &tools,
             result: &result,
             inputs: Ty::Obj(Default::default(), true),
+            message: false,
         };
         let asked = RefCell::new(Vec::new());
         let replies = [

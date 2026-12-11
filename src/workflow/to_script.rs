@@ -712,6 +712,7 @@ mod tests {
                 tools: &tools,
                 result: &result,
                 inputs,
+                message: false,
             };
             let found = script_check::check(&src, &known).problems;
             assert!(found.is_empty(), "{}: {found:#?}\n{src}", ex.name);

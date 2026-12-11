@@ -82,6 +82,9 @@ pub struct Snapshot {
 pub struct Journal {
     pub inputs: Value,
     pub calls: Vec<Entry>,
+    /// The message that started the run, for a script started by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Value>,
 }
 
 /// One call a script made and what it gave. `what` and `args` must be the same when it is

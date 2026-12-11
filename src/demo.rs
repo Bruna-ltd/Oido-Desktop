@@ -1720,6 +1720,12 @@ pub static SCENES: &[Scene] = &[
         s.select_step(Some(at));
         s.wf_graph.open = true;
     }),
+    ("workflow-trigger-message", |s| {
+        graph_scene(s);
+        s.editor_set_trigger(crate::workflow::editor::TriggerKind::Message);
+        s.editor_message_trigger(|m| m.from = crate::workflow::definition::Senders::Anyone);
+        s.select_trigger();
+    }),
     ("workflow-trigger", |s| {
         graph_scene(s);
         // Live as an older copy, with a schedule asked for in the draft.
@@ -1729,7 +1735,7 @@ pub static SCENES: &[Scene] = &[
                 at: app::now() - 3600,
             });
         }
-        s.editor_set_schedule(true);
+        s.editor_set_trigger(crate::workflow::editor::TriggerKind::Schedule);
         s.select_trigger();
     }),
     ("workflow-drag", |s| {

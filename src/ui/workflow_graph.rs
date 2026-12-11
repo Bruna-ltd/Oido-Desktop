@@ -12,7 +12,7 @@ use rune_kit::{
 
 use super::icons;
 use crate::app::App;
-use crate::workflow::editor::{Editor, Loc, Menu};
+use crate::workflow::editor::{Editor, Loc, Menu, TriggerKind};
 use crate::workflow::layout::{
     Dir, Form, Gap, Item, Label, Layout, NODE_H, NODE_W, Rect, Wire, layout,
 };
@@ -94,14 +94,10 @@ pub fn view(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let chosen = g.on_trigger && selected.is_none();
     world = world
-        .child(start(&l.start, ed.trigger.schedule, chosen, k))
+        .child(start(&l.start, ed.trigger.kind, chosen, k))
         .child(caption(
             &l.start,
-            if ed.trigger.schedule {
-                "Schedule"
-            } else {
-                "Manual"
-            },
+            trigger_name(ed.trigger.kind),
             ("Trigger", false),
             compact,
             None,
@@ -753,9 +749,19 @@ fn chip(label: &Label, k: &Kit) -> El {
 }
 
 /// The Trigger node: what starts the workflow. Pressing it opens its form.
-fn start(r: &Rect, schedule: bool, selected: bool, k: &Kit) -> El {
+/// What starts a workflow, in a word.
+fn trigger_name(kind: TriggerKind) -> &'static str {
+    match kind {
+        TriggerKind::Manual => "Manual",
+        TriggerKind::Schedule => "Schedule",
+        TriggerKind::Message => "Message",
+        TriggerKind::Newer => "Newer trigger",
+    }
+}
+
+fn start(r: &Rect, kind: TriggerKind, selected: bool, k: &Kit) -> El {
     let c = &k.c;
-    let what = if schedule { "Schedule" } else { "Manual" };
+    let what = trigger_name(kind);
     let e = pinned(col().key("wfg-start"), r)
         .center()
         .radius(NODE_RADIUS)
@@ -772,10 +778,10 @@ fn start(r: &Rect, schedule: bool, selected: bool, k: &Kit) -> El {
         .on_press(|s: &mut App| s.select_trigger())
         .child(
             icon(
-                if schedule {
-                    &icons::NODE_SCHEDULE
-                } else {
-                    &icons::NODE_MANUAL
+                match kind {
+                    TriggerKind::Schedule => &icons::NODE_SCHEDULE,
+                    TriggerKind::Message => &icons::CHANNELS,
+                    TriggerKind::Manual | TriggerKind::Newer => &icons::NODE_MANUAL,
                 },
                 36.0,
             )
