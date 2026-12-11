@@ -1635,7 +1635,7 @@ pub(super) fn card(
             ));
         }
     }
-    if n.kind == GENERATE {
+    if n.takes_reply() {
         out = out.children(reply_fields(at, n, &key, s, k, layer));
     }
     if n.kind == FOR_EACH || n.kind == PARALLEL {
@@ -1917,7 +1917,11 @@ fn reply_fields(at: &Loc, n: &Node, key: &str, s: &App, k: &Kit, layer: &mut Vec
             .color(c.text_muted),
     ];
     out.extend(help_line(
-        "Leave empty for plain text. With fields the AI must answer in this shape, and is asked again if it does not, so later steps can use result.field.",
+        if n.kind == GENERATE {
+            "Leave empty for plain text. With fields the AI must answer in this shape, and is asked again if it does not, so later steps can use result.field."
+        } else {
+            "Leave empty for plain text. With fields the agent is asked to end its answer with them; if it does not, they are taken out of its answer, so later steps can use result.field."
+        },
         k,
     ));
     let labels: Vec<&str> = FieldKind::ALL.iter().map(|f| f.label()).collect();

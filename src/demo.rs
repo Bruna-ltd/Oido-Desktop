@@ -1682,10 +1682,17 @@ pub static SCENES: &[Scene] = &[
             .wf_editor
             .as_ref()
             .map_or(0, |e| e.steps.len().saturating_sub(1));
-        s.select_step(Some(Loc {
+        let at = Loc {
             place: Vec::new(),
             index: last,
-        }));
+        };
+        s.editor_add_reply(&at);
+        if let Some(n) = s.wf_editor.as_mut().and_then(|e| e.node_mut(&at)) {
+            n.reply[0].name = TextEdit::new("total");
+            n.reply[0].kind = crate::workflow::definition::FieldKind::Number;
+        }
+        s.select_step(Some(at));
+        s.wf_graph.open = true;
     }),
     ("workflow-reply", |s| {
         use crate::workflow::editor::Loc;

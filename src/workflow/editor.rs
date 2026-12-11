@@ -705,6 +705,11 @@ impl Node {
         }
     }
 
+    /// Whether it may ask for reply fields: an AI step, or Ask an agent.
+    pub fn takes_reply(&self) -> bool {
+        self.kind == GENERATE || (self.kind == TOOL && self.tool == crate::tools::DELEGATE)
+    }
+
     /// What the step is called in the Add step list.
     pub fn label(&self) -> &'static str {
         let kind = if self.kind == TOOL && self.tool == crate::tools::DELEGATE {
@@ -778,6 +783,7 @@ impl Node {
                     .flatten()
                     .map(|(k, v)| (k.clone(), Param::of(v)))
                     .collect();
+                n.reply = s.reply.iter().map(ReplyRow::of).collect();
             }
             GENERATE => {
                 n.set_field("instruction", text(&s.instruction));
@@ -938,6 +944,9 @@ impl Node {
                     }
                 }
                 s.args = Some(args).filter(|a| !a.is_empty());
+                if self.takes_reply() {
+                    s.reply = self.reply.iter().map(ReplyRow::field).collect();
+                }
             }
             GENERATE => {
                 s.instruction = get("instruction");
@@ -1986,7 +1995,7 @@ impl Editor {
                         });
                     }
                     // What the step answers with, or was found to hold, by name.
-                    let fields: Vec<&str> = if node.kind == GENERATE && !node.reply.is_empty() {
+                    let fields: Vec<&str> = if node.takes_reply() && !node.reply.is_empty() {
                         node.reply
                             .iter()
                             .map(|r| r.name.text.trim())
@@ -2332,7 +2341,7 @@ fn node_fields(node: &Node) -> Vec<Field> {
             field("exit_code", FieldKind::Number),
         ];
     }
-    if node.kind == GENERATE && !node.reply.is_empty() {
+    if node.takes_reply() && !node.reply.is_empty() {
         return node
             .reply
             .iter()

@@ -362,7 +362,7 @@ pub fn retried_alone(kind: &str) -> bool {
 /// The fields each kind takes besides `id`, `kind`, `bind` and `notes`.
 fn takes(kind: &str) -> &'static [&'static str] {
     match kind {
-        TOOL => &["tool", "args", "on_error", "retries", "backoff_ms"],
+        TOOL => &["tool", "args", "reply", "on_error", "retries", "backoff_ms"],
         GENERATE => &["instruction", "reply", "on_error", "retries", "backoff_ms"],
         DECIDE => &[
             "question",
@@ -571,6 +571,41 @@ impl Check<'_> {
         self.block(steps, label, inside, depth)
     }
 
+    /// The reply fields of a step that asks for them: named plainly, different, at most
+    /// [`MAX_REPLY_FIELDS`], and a choice with its options.
+    fn reply(&mut self, s: &Step, at: &str) {
+        let names: BTreeSet<&str> = s.reply.iter().map(|f| f.name.as_str()).collect();
+        if s.reply.len() > MAX_REPLY_FIELDS {
+            self.bad.push(format!(
+                "{at}: a reply may have up to {MAX_REPLY_FIELDS} fields"
+            ));
+        } else if s.reply.iter().any(|f| !name_ok(&f.name, false)) {
+            self.bad.push(format!(
+                "{at}: each reply field needs a name of letters, digits and underscores"
+            ));
+        } else if names.len() != s.reply.len() {
+            self.bad
+                .push(format!("{at}: the reply fields must have different names"));
+        }
+        for f in s.reply.iter().filter(|f| f.kind == FieldKind::Choice) {
+            let distinct: BTreeSet<String> = f
+                .options
+                .iter()
+                .map(|o| o.trim().to_lowercase())
+                .collect();
+            if f.options.is_empty()
+                || f.options.len() > MAX_OPTIONS
+                || distinct.len() != f.options.len()
+                || distinct.contains("")
+            {
+                self.bad.push(format!(
+                    "{at}: the field {} needs 1 to {MAX_OPTIONS} different options",
+                    f.name
+                ));
+            }
+        }
+    }
+
     fn step(&mut self, s: &Step, label: &str, vis: &mut Vec<String>, depth: usize) {
         self.count += 1;
         let at = format!("step {label} ({:?})", s.id);
@@ -662,6 +697,21 @@ impl Check<'_> {
                             "{at}: delegate needs `task`, what the team member is to do"
                         ));
                     }
+                    if !s.reply.is_empty()
+                        && s.args
+                            .as_ref()
+                            .and_then(|a| a.get("background"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    {
+                        self.bad.push(format!(
+                            "{at}: a background agent's answer is never waited for, so it cannot have reply fields"
+                        ));
+                    }
+                    self.reply(s, &at);
+                } else if !s.reply.is_empty() {
+                    self.bad
+                        .push(format!("{at}: only an AI step or Ask an agent has reply fields"));
                 }
             }
             GENERATE => {
@@ -671,36 +721,7 @@ impl Check<'_> {
                         .push(format!("{at}: a generate step needs an instruction")),
                     Some(t) => refs.extend(template::find_refs(t)),
                 }
-                let names: BTreeSet<&str> = s.reply.iter().map(|f| f.name.as_str()).collect();
-                if s.reply.len() > MAX_REPLY_FIELDS {
-                    self.bad.push(format!(
-                        "{at}: a reply may have up to {MAX_REPLY_FIELDS} fields"
-                    ));
-                } else if s.reply.iter().any(|f| !name_ok(&f.name, false)) {
-                    self.bad.push(format!(
-                        "{at}: each reply field needs a name of letters, digits and underscores"
-                    ));
-                } else if names.len() != s.reply.len() {
-                    self.bad
-                        .push(format!("{at}: the reply fields must have different names"));
-                }
-                for f in s.reply.iter().filter(|f| f.kind == FieldKind::Choice) {
-                    let distinct: BTreeSet<String> = f
-                        .options
-                        .iter()
-                        .map(|o| o.trim().to_lowercase())
-                        .collect();
-                    if f.options.is_empty()
-                        || f.options.len() > MAX_OPTIONS
-                        || distinct.len() != f.options.len()
-                        || distinct.contains("")
-                    {
-                        self.bad.push(format!(
-                            "{at}: the field {} needs 1 to {MAX_OPTIONS} different options",
-                            f.name
-                        ));
-                    }
-                }
+                self.reply(s, &at);
             }
             DECIDE => {
                 match s.question.as_deref() {
@@ -1359,6 +1380,23 @@ mod tests {
 
     fn problems(v: Value) -> String {
         validate(&def(v)).unwrap_err().join("\n")
+    }
+
+    #[test]
+    fn reply_fields_belong_to_an_ai_step_or_a_waited_for_agent() {
+        let step = |v: Value| serde_json::from_value::<Definition>(json!({"steps": [v]})).unwrap();
+        let reply = json!([{"name": "total", "kind": "number"}]);
+        let agent = |background: bool| {
+            step(json!({"id": "a", "kind": "tool", "tool": "delegate", "reply": reply,
+                        "args": {"agent": "Ann", "task": "t", "background": background}}))
+        };
+        assert!(validate(&agent(false)).is_ok());
+        let why = validate(&agent(true)).unwrap_err().join(" ");
+        assert!(why.contains("never waited for"), "{why}");
+        let shell = step(json!({"id": "s", "kind": "tool", "tool": "shell",
+                                "args": {"command": "ls"}, "reply": reply}));
+        let why = validate(&shell).unwrap_err().join(" ");
+        assert!(why.contains("only an AI step or Ask an agent"), "{why}");
     }
 
     #[test]

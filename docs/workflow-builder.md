@@ -854,8 +854,8 @@ agent and task). With fields, and **Background off**:
 
 1. The task the agent gets ends with the REPLY FIELDS block and one line: "End your answer with
    one JSON object holding these fields." The agent works as usual, with its own tools.
-2. Its final answer goes through `read_reply`. If it fits, that object is the step's result, and
-   the agent's whole answer is kept in the run log.
+2. Its final answer goes through `read_reply`. If it fits, that object is the step's result; the
+   agent's whole answer stays in its own run on the Runs page.
 3. If it does not fit, the agent is **not** run again (it may already have acted). Instead one
    shaping call, like a `generate` with fields, with the agent's answer as DATA and the instruction
    "Take these fields from the answer. Use null for an optional field the answer does not give."
@@ -897,5 +897,11 @@ a choice needs 1 to 20 options, distinct ignoring case and space. In the editor 
 **Optional** switch, and a choice row an "Options, apart by commas" box (`ReplyRow::of`/`field`,
 `Target::ReplyOptions`). The agent `script` tool's description names the new kinds. Scene
 `workflow-reply` shows all three.
+
+**As built T2** (2026-12-11): in the engine's `tool` arm, a `delegate` with `reply` gets the
+REPLY FIELDS block added to its task; the answer is read with `read_reply`, else shaped by up to
+`RETRIES + 1` calls (`SHAPE_ANSWER`). `takes("tool")` now allows `reply`; `validate` refuses it on
+any tool but `delegate`, and on a background one. Editor: `Node::takes_reply` shows the same
+Answer as fields box on AI Agent, with its own help line. Scene `workflow-agent` shows it.
 
 T-phases first: small, and M2's reply (`reply: true`) is better with a typed answer to send.
