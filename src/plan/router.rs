@@ -49,24 +49,27 @@ pub enum Handler {
     /// A real sub-goal: park the plan and plan it.
     AsidePlan,
     Cancel,
+    /// The person wants no plan: drop it and answer the message the ordinary way.
+    Skip,
     /// Different work altogether: park the plan and start another.
     NewGoal,
     Clarify,
 }
 
-/// The four options of the `turn` question.
+/// The options of the `turn` question.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Continue,
     Modify,
     Aside,
     Cancel,
+    Skip,
     NewGoal,
 }
 
 impl Kind {
     /// Names that say what they mean, because the model reads them.
-    const OPTIONS: [(&'static str, Kind, &'static str); 5] = [
+    const OPTIONS: [(&'static str, Kind, &'static str); 6] = [
         (
             "go_on_with_plan",
             Kind::Continue,
@@ -86,6 +89,11 @@ impl Kind {
             "cancel_plan",
             Kind::Cancel,
             "The user wants to stop `plan` and not do the rest of it.",
+        ),
+        (
+            "skip_plan",
+            Kind::Skip,
+            "The user does not want `plan`; they want their request done directly, without steps.",
         ),
         (
             "new_goal",
@@ -205,6 +213,8 @@ pub fn classify(base: &str, key: &str, turn: &Turn) -> Result<Handler, String> {
 /// | `fits` not a yes, or the pick under 0.5   | Clarify                         |
 /// | cancel, under 0.7                         | Clarify                         |
 /// | cancel                                    | Cancel                          |
+/// | skip, under 0.7                           | Clarify                         |
+/// | skip                                      | Skip                            |
 /// | continue                                  | Continue                        |
 /// | change, no step done yet                  | Modify                          |
 /// | change, `touches_done` a no               | Modify                          |
@@ -221,6 +231,9 @@ pub fn route(turn: &Turn, a: &Answers) -> Handler {
     match a.kind {
         Kind::Cancel if a.picked < CANCEL => Handler::Clarify,
         Kind::Cancel => Handler::Cancel,
+        // Skip also drops the plan, so it is held to the same bar as cancelling.
+        Kind::Skip if a.picked < CANCEL => Handler::Clarify,
+        Kind::Skip => Handler::Skip,
         Kind::Continue => Handler::Continue,
         Kind::Modify => {
             let any_done = turn.plan.steps.iter().any(|s| s.status == StepStatus::Done);
@@ -367,6 +380,10 @@ mod tests {
         // Cancel needs near certainty.
         assert_eq!(at(&started, Kind::Cancel, 0.9, 0.5, 0.5), Handler::Cancel);
         assert_eq!(at(&started, Kind::Cancel, 0.6, 0.5, 0.5), Handler::Clarify);
+        // Skip drops the plan, so it needs the same certainty, done steps or not.
+        assert_eq!(at(&fresh, Kind::Skip, 0.9, 0.5, 0.5), Handler::Skip);
+        assert_eq!(at(&started, Kind::Skip, 0.9, 0.5, 0.5), Handler::Skip);
+        assert_eq!(at(&fresh, Kind::Skip, 0.6, 0.5, 0.5), Handler::Clarify);
     }
 
     #[test]

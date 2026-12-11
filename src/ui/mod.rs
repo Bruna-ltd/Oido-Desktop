@@ -30,6 +30,7 @@ pub(crate) mod schedules;
 mod settings;
 mod sidebar;
 pub mod text_menu;
+mod toasts;
 pub(crate) mod usage;
 mod workflow_editor;
 mod workflow_graph;
@@ -147,6 +148,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     agent_form::confirm_delete(s, &k, &mut layer);
     text_menu::build(s, &k, &mut layer);
     let sidebar = sidebar::build(s, &k, &mut layer);
+    // Toasts come last, so they show above the rest.
+    layer.extend(toasts::build(s, &k));
     let mut split = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar)
         .toolbar(toolbar)

@@ -214,10 +214,12 @@ fn helper(lead: &Agent) -> Agent {
     }
 }
 
-/// A tool a helper has when its lead has it: the ones that do work. Asking the person, managing
-/// agents, schedules and workflows, background processes and further delegation stay with the lead.
+/// A tool a helper has when its lead has it: the ones that do work, and showing you a notice.
+/// Asking the person, managing agents, schedules and workflows, background processes and further
+/// delegation stay with the lead.
 fn helps(name: &str) -> bool {
     name == tools::SHELL
+        || name == crate::toast_tool::NAME
         || name == crate::web::NAME
         || name == crate::connector::NAME
         || crate::files::is_file_tool(name)
@@ -460,6 +462,9 @@ fn run_tool(job: &Job, call: &Call) -> String {
     if call.name == tools::RUN_WORKFLOW && job.flows {
         return run_workflow(job, call);
     }
+    if call.name == crate::toast_tool::NAME {
+        return notify(job, call);
+    }
     format!("Error: there is no tool called {} for you.", call.name)
 }
 
@@ -472,6 +477,26 @@ fn flow_asks(job: &Job, call: &Call) -> Option<crate::guard::actions::Finding> {
     let v: Value = serde_json::from_str(&call.args).ok()?;
     let name = v.get("name")?.as_str()?.trim().to_lowercase();
     job.flow_asks.get(&name).cloned()
+}
+
+/// Shows the worker's notice: the toasts are on the UI thread, and this waits for whether it
+/// showed. Clicking it opens the chat the task runs under.
+fn notify(job: &Job, call: &Call) -> String {
+    let notice = match crate::toast_tool::parse(&call.args) {
+        Ok(n) => n,
+        Err(why) => return format!("Error: {why}."),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (run, agent, chat) = (
+        job.run.id.clone(),
+        job.run.agent_name.clone(),
+        job.run.session_id.clone(),
+    );
+    crate::app::on_ui_thread(move |app| {
+        let _ = tx.send(app.raise_notice(&run, &agent, &chat, notice));
+    });
+    rx.recv()
+        .unwrap_or_else(|_| "Not shown: the app is not running.".to_owned())
 }
 
 /// Runs one of the member's workflows: the run is started on the UI thread, where the workflows

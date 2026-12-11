@@ -457,6 +457,22 @@ A web picture waits for you:
 The definition is on the [wiki](https://example.com/wiki/churn)."##;
 
 pub static SCENES: &[Scene] = &[
+    // Toasts at the bottom right (docs/toasts.md): three on screen, a fourth waiting in line.
+    ("toasts", |s| {
+        use crate::toasts::Toast;
+        load_samples(s);
+        s.roster.select(Target::agent("scout"));
+        s.toasts.watch(true, std::time::Instant::now());
+        s.toast(Toast::success("Saved").key("save"));
+        s.toast(
+            Toast::info("Run finished")
+                .body("Scout wrote the weekly report to reports/2026-48.md.")
+                .action("Open chat", |_| {})
+                .action("Dismiss", |_| {}),
+        );
+        s.toast(Toast::error("Could not reach TypeSafe").body("Connection refused (os error 111)"));
+        s.toast(Toast::warning("Waiting in line"));
+    }),
     // Atlas, with its team, dragged in the sidebar below Forge, which steps up into its place.
     ("sidebar-drag", |s| {
         load_samples(s);
@@ -2156,7 +2172,24 @@ pub static SCENES: &[Scene] = &[
         demo_models(s);
         s.set_model(Some(ModelRef::new("gemini", "gemini-2.5-pro")));
     }),
+    // For the promo video: chat scenes with models connected, so the composer is ready.
+    ("promo-reply-working", |s| with_models(s, "reply-working")),
+    ("promo-context", |s| with_models(s, "context")),
+    ("promo-draft", |s| with_models(s, "draft")),
+    ("promo-chat-guard", |s| with_models(s, "chat-guard")),
+    ("promo-chat-telegram", |s| with_models(s, "chat-telegram")),
+    ("promo-chat-skill-offer", |s| {
+        with_models(s, "chat-skill-offer")
+    }),
 ];
+
+/// Sets up the scene `name`, then connects the demo providers and their models.
+fn with_models(s: &mut App, name: &str) {
+    if let Some((_, f)) = SCENES.iter().find(|(n, _)| *n == name) {
+        f(s);
+    }
+    demo_models(s);
+}
 
 /// Runs for the Runs screen, as the database would give them.
 fn demo_runs(app: &mut App) {

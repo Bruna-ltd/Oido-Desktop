@@ -11,13 +11,14 @@
 //!   on with the steps still pending, one after another, each done by the agent itself as an
 //!   unattended task. *Modify* has the model revise the steps not yet done and puts the plan back
 //!   to a draft, so what will run is always what you last approved. A change that reaches a step
-//!   already done is refused. *Cancel* ends the plan; *clarify* asks which you meant. A small
-//!   aside or new work is answered as an ordinary message and the plan stays as it was.
+//!   already done is refused. *Cancel* ends the plan; *skip* ends it and answers the message the
+//!   ordinary way ("no plan, just do it"); *clarify* asks which you meant. A small aside or new
+//!   work is answered as an ordinary message and the plan stays as it was.
 //!
 //! Whenever planning cannot help (off, no folder, TypeSafe or the planner failing, a short
-//! request) the message goes the ordinary way, as if this were off. So does every message in a
-//! chat a channel carries: a plan is approved, changed or cancelled only here, never by whoever
-//! writes from Telegram, Slack or WhatsApp.
+//! request, a plan of one step) the message goes the ordinary way, as if this were off. So does
+//! every message in a chat a channel carries: a plan is approved, changed or cancelled only here,
+//! never by whoever writes from Telegram, Slack or WhatsApp.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -39,7 +40,11 @@ use crate::typesafe;
 /// less is answered as an ordinary message, which costs nothing.
 const MULTI_STEP: f64 = 0.7;
 const TIMEOUT: Duration = Duration::from_secs(30);
-const MULTI_STEP_QUESTION: &str = "Does this ask for work that takes several separate steps to finish, rather than a single quick answer or a small change?";
+/// Asked about what the assistant must do, not about the work the message describes: "file a
+/// ticket for <a big feature>" is one action, however many steps the feature has.
+const MULTI_STEP_QUESTION: &str = "To handle this message, must the assistant itself carry out several separate actions, each building on the last, rather than a single quick answer or a small change? Recording, filing, ticketing, noting or forwarding a request counts as one action, however large the work it describes.";
+/// A message of fewer words than this is never planned, so it costs no TypeSafe request.
+const MIN_WORDS: usize = 5;
 /// How much of an earlier step's result is handed on to the next.
 const HANDED_ON: usize = 600;
 
@@ -234,9 +239,18 @@ fn decide(s: &Setup, store: &Store) -> bool {
                 );
                 false
             }
+            // No plan wanted: drop it and do what was asked the ordinary way.
+            Ok(Handler::Skip) => {
+                plan.status = PlanStatus::Aborted;
+                end(store, &mut state, &plan);
+                true
+            }
             // An aside, a sub-plan, new work: answered as an ordinary message, plan untouched.
             Ok(_) => true,
         };
+    }
+    if too_short(s.message) {
+        return true;
     }
     match typesafe::probability(
         typesafe::BASE,
@@ -265,6 +279,10 @@ fn decide(s: &Setup, store: &Store) -> bool {
             return true;
         }
     };
+    // One step is no plan: the ordinary run does it, with its usual approvals.
+    if plan.steps.len() < 2 {
+        return true;
+    }
     plan.status = PlanStatus::Draft;
     state.active_plan_id = Some(plan.id.clone());
     if let Err(e) = store
@@ -453,9 +471,14 @@ fn parse_steps(reply: &str) -> Result<Vec<StepSpec>, PlanError> {
     serde_json::from_str(&reply[from..=to]).map_err(|_| not_a_list())
 }
 
+/// Too short to be worth asking whether it needs a plan.
+fn too_short(message: &str) -> bool {
+    message.split_whitespace().count() < MIN_WORDS
+}
+
 fn plan_prompt(request: &str) -> String {
     format!(
-        "You are planning, not doing. Break this request into 2 to 8 concrete steps, to be done in order by an assistant with file, command and web tools and no one to ask.\n{STEP_FORMAT}\n\nRequest: {request}"
+        "You are planning, not doing. Break this request into 1 to 8 concrete steps, to be done in order by an assistant with file, command and web tools and no one to ask. If one action does it (one tool call, one reply, filing or noting something), give exactly one step; do not pad.\n{STEP_FORMAT}\n\nRequest: {request}"
     )
 }
 
@@ -640,6 +663,21 @@ mod tests {
     fn long_results_are_cut_when_handed_on() {
         assert_eq!(brief("abcdef", 3), "abc…");
         assert_eq!(brief("abc", 3), "abc");
+    }
+
+    #[test]
+    fn short_messages_are_never_asked_about() {
+        assert!(too_short("go"));
+        assert!(too_short("add it to clickup"));
+        assert!(!too_short(
+            "research the channel tools and then write the docs"
+        ));
+    }
+
+    #[test]
+    fn the_planner_may_answer_with_one_step() {
+        let prompt = plan_prompt("file a ticket");
+        assert!(prompt.contains("1 to 8") && prompt.contains("exactly one step"));
     }
 
     #[test]
