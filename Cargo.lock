@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "oido-desktop"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
