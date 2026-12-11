@@ -18,10 +18,6 @@ pub const RATE: u32 = 16_000;
 /// The longest audio turned into words, in seconds (about 30 s of work).
 pub const MAX_SECS: u32 = 15 * 60;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "channels sniff voice notes in P2")
-)]
 /// Whether `bytes` look like audio, by their first bytes: Ogg, WAV, MP3, MP4/M4A, WebM.
 pub fn sniff(bytes: &[u8]) -> bool {
     let at = |i: usize, magic: &[u8]| bytes.get(i..i + magic.len()) == Some(magic);

@@ -47,8 +47,23 @@ pub const COMMANDS: [(&str, &str); 4] = [
 const PAIRING_SECS: i64 = 600;
 /// A message older than this when it is heard was sent while Oido was closed.
 const STALE_SECS: i64 = 600;
-/// What is said for something sent that cannot be read (a voice note, a sticker, a video).
+/// What is said for something sent that cannot be read (a sticker, a video; a voice note while
+/// Settings → Voice notes is off).
 const READABLE: &str = "Only text, pictures, PDFs, Word documents and text files (Markdown, HTML, CSV…) can be read for now.";
+/// The same, with voice notes turned into words.
+const READABLE_VOICE: &str = "Only text, voice notes, pictures, PDFs, Word documents and text files (Markdown, HTML, CSV…) can be read for now.";
+/// What is said for a voice note while they are not turned into words.
+const VOICE_OFF: &str = "Voice notes cannot be heard yet. To have them turned into words, turn on **Voice notes** in Oido's Settings.";
+
+/// What the agent reads for a voice note: its caption, if any, then its words, marked as heard.
+fn voice_text(caption: &str, words: &str) -> String {
+    let heard = format!("🎤 Voice note: {words}");
+    if caption.is_empty() {
+        heard
+    } else {
+        format!("{caption}\n\n{heard}")
+    }
+}
 
 /// How long an invite is good for, in seconds.
 const INVITE_SECS: i64 = 600;
@@ -1120,6 +1135,37 @@ impl App {
                     return;
                 }
                 let mut prompt = Prompt::from(text);
+                if let Some(Picture {
+                    name,
+                    bytes: Ok(bytes),
+                }) = &picture
+                    && crate::stt::sniff(bytes)
+                {
+                    if !self.voice.ready() {
+                        tell(self, VOICE_OFF);
+                        return;
+                    }
+                    let (bytes, caption) = (bytes.clone(), text.to_owned());
+                    let name = name.clone();
+                    // Turned into words off the UI thread; the message goes on from there.
+                    self.spawn(
+                        move || crate::stt::transcribe(bytes),
+                        move |s, words| match words {
+                            Ok(words) => {
+                                let text = voice_text(&caption, &words);
+                                let prompt = Prompt::from(text.as_str());
+                                s.channel_prompt(kind, &from.id, &place, quote, &text, at, prompt);
+                            }
+                            Err(why) => s.channels.get_mut(kind).say_quoting(
+                                &Place::private(&from.id),
+                                &format!("⚠️ {name} could not be turned into words: {why}."),
+                                Vec::new(),
+                                quote,
+                            ),
+                        },
+                    );
+                    return;
+                }
                 if let Some(p) = picture {
                     let file = p
                         .bytes
@@ -1137,17 +1183,41 @@ impl App {
                     }
                 }
                 if prompt.is_empty() {
-                    tell(self, READABLE);
+                    tell(
+                        self,
+                        if self.voice.ready() {
+                            READABLE_VOICE
+                        } else {
+                            READABLE
+                        },
+                    );
                     return;
                 }
-                if let Some(why) = self.intake_refusal(kind, &from.id, text, at) {
-                    tell(self, &why);
-                    return;
-                }
-                self.channel_ask(kind, &from.id, &place, quote, prompt);
+                self.channel_prompt(kind, &from.id, &place, quote, text, at, prompt);
             }
             Heard::Overheard(_) => {}
         }
+    }
+
+    /// Asks the agent `prompt`, unless the intake guardrails turn `text` away.
+    #[allow(clippy::too_many_arguments)]
+    fn channel_prompt(
+        &mut self,
+        kind: Kind,
+        user: &str,
+        place: &Place,
+        quote: Option<Quote>,
+        text: &str,
+        at: i64,
+        prompt: Prompt,
+    ) {
+        if let Some(why) = self.intake_refusal(kind, user, text, at) {
+            self.channels
+                .get_mut(kind)
+                .say_quoting(&Place::private(user), &why, Vec::new(), quote);
+            return;
+        }
+        self.channel_ask(kind, user, place, quote, prompt);
     }
 
     /// Someone not paired wrote: they get a code to have approved, and you are told.
@@ -2498,6 +2568,52 @@ mod tests {
         };
         assert_eq!(p.images().count(), 1);
         assert_eq!(said(&mut app), vec!["A tiny square.".to_owned()]);
+    }
+
+    /// Ada's voice note, with Settings → Voice notes `on` and the model answering `heard`.
+    fn voice_note(app: &mut App, on: bool, heard: Result<&str, &str>, caption: &str) {
+        app.voice.on = on;
+        app.voice.model = crate::stt::Model::Ready;
+        crate::stt::FAKE.with(|f| {
+            *f.borrow_mut() = Some(heard.map(str::to_owned).map_err(str::to_owned));
+        });
+        let ogg = include_bytes!("../stt/testdata/table.ogg").to_vec();
+        file(app, "voice-note-1.ogg", Ok(ogg), caption);
+    }
+
+    #[test]
+    fn a_voice_note_goes_to_the_agent_as_its_words() {
+        let db = TempDb::new();
+        let (mut app, seen) = paired(&db, vec![text_stream("Booked.")]);
+        voice_note(&mut app, true, Ok("Book a table for two."), "for tonight");
+        let request = seen.recv().unwrap();
+        assert!(
+            request.contains("for tonight\\n\\n🎤 voice note: book a table for two."),
+            "{request}"
+        );
+        let sid = bound(&app);
+        let Message::User(p) = &messages(&app, &sid)[0] else {
+            panic!("the person's message");
+        };
+        assert!(p.attachments.is_empty(), "the audio itself is not sent");
+        assert_eq!(said(&mut app), vec!["Booked.".to_owned()]);
+    }
+
+    #[test]
+    fn a_voice_note_not_heard_is_said_and_nothing_goes_to_the_agent() {
+        let db = TempDb::new();
+        let (mut app, _) = paired(&db, vec![]);
+        voice_note(&mut app, false, Ok("never asked"), "");
+        assert_eq!(said(&mut app), vec![VOICE_OFF.to_owned()]);
+        voice_note(&mut app, true, Err("no speech was heard in it"), "");
+        let told = said(&mut app);
+        assert!(
+            told[0].contains("voice-note-1.ogg could not be turned into words: no speech"),
+            "{told:?}"
+        );
+        assert!(app.channels.telegram.chats.is_empty());
+        write(&mut app, "");
+        assert_eq!(said(&mut app), vec![READABLE_VOICE.to_owned()]);
     }
 
     #[test]

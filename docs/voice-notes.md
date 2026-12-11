@@ -1,8 +1,8 @@
 # Voice notes
 
 A voice note sent to a channel bot is turned into words on this computer, and the agent reads
-the words. No audio leaves the machine. Status: **P1 built** (engine + Settings, 2026-12-11);
-P2 (channels) next. A spike in a scratch crate settled the runtime, the model and the gotchas.
+the words. No audio leaves the machine. Status: **P1 + P2 built** (engine, Settings, channels;
+2026-12-11). Not live-tested on a real bot yet. A spike in a scratch crate settled the runtime, the model and the gotchas.
 
 ## What the user sees
 
@@ -12,7 +12,8 @@ P2 (channels) next. A spike in a scratch crate settled the runtime, the model an
   model. Turning the switch off stops a download and keeps what is there. Until the model is there, a voice note gets today's answer (what can be read).
 - **On a channel**: a voice note arrives and the bot shows "typing…" as usual. The agent gets
   `🎤 Voice note: <words>`, after the caption if there is one. The reply quotes the voice note
-  like any other message. The channel log keeps the words, not the audio.
+  like any other message. The channel log notes the voice note by its name; its words are in the
+  agent's chat. The audio is not kept.
 - **When it fails**: the person is told in words why (`⚠️ The voice note could not be turned into
   words: …`), and nothing goes to the agent. This is the same shape as a file that could not be read.
 - **Languages**: the 25 Parakeet v3 knows, detected by itself: most European languages, including
@@ -46,21 +47,22 @@ and the Settings state (`App::voice`).
 - **Limits**: 15 minutes of audio at most (about 30 s of work). The 20 MB intake limits the
   channels already have stay.
 
-**Channels.** Each adapter already fetches a sent file's bytes on its own thread before handing
-`Heard` to `App::channel_heard`. Audio is fetched the same way, as a `Picture` named for what it
-is (`voice.ogg`). One shared function, `stt::hear_voice(&mut [Heard])`, runs on the adapter's
-thread just before the hand-off. For each `Heard::Message` whose file sniffs as audio, it puts
-`🎤 Voice note: …` into `text`, drops the file, and on failure puts the reason where
-`App::hear` turns it into a warning. So `App::hear` and the UI thread never wait on the model.
+**Channels.** Each adapter fetches a voice note's bytes on its own thread, like any file, as a
+`Picture` named for it (`voice-note-<id>.ogg`). `App::hear` sees that the file is audio
+(`stt::sniff`). With Voice notes off, or no model, it says how to turn them on. Otherwise it hands
+the bytes to `stt::transcribe` through `App::spawn`, so the UI thread never waits. When the words
+come back, the message goes on as usual (`channel_prompt`: intake guardrails, then
+`channel_ask`) with `🎤 Voice note: …` after the caption. A failure is said in words, quoting the
+note, and nothing goes to the agent.
 
 | Channel | Today | Change |
 |---|---|---|
-| Telegram | `Message` reads `photo`, `document` | add `voice` and `audio` (both `file_id`, `file_size`, `mime_type`); `picture_file()` returns them; `fetch_pictures` fetches them already |
-| WhatsApp | `audio_message` only counted as "sent something" | fetch it with the existing `fetch` (async: `hear_voice` in `spawn_blocking`) |
-| Slack | first file of any kind fetched | nothing beyond `hear_voice`; clips arrive as files |
+| Telegram | `Message` reads `photo`, `document` | `voice` and `audio` added; `picture_file()` returns them, so `fetch_pictures` fetches them |
+| WhatsApp | `audio_message` only counted as "sent something" | fetched with the existing `fetch` |
+| Slack | first file of any kind fetched | nothing; clips arrive as files |
 
-`READABLE` drops "voice note" from what cannot be read once the feature is on. With it off, or
-with no model, the text says "turn on Voice notes in Settings".
+`READABLE_VOICE` lists voice notes as readable while the feature is ready. `VOICE_OFF` tells
+the person to turn it on in Settings.
 
 ## ADRs
 
@@ -98,11 +100,16 @@ One owner means no locking around the recognizer, and jobs run one at a time, so
 double the memory or fight for cores. 4 threads (`min(4, cores)`): in the spike, 6–8 were about
 3× slower than 4. Unloading after 10 idle minutes gives back ~1.3 GB. Reloading costs ~1.6 s.
 
-**ADR-5: transcribe on the adapter's thread, before `channel_heard`.**
-That thread already does the slow fetch, so the UI thread never waits. A Telegram poll waits
-while a note is transcribed: a 1-minute note takes about 2 s, so that is accepted. The agent
-gets plain text, so nothing downstream (prompt, quote, log, guardrails, hooks) learns about audio.
+**ADR-5: transcribe from `App::hear`, through `App::spawn`.**
+`App::hear` knows whether Voice notes is on and the model is there, and it already says things
+back quoting the message. The adapter threads know neither. `App::spawn` runs the transcription
+off the UI thread, and the rest of the message (guardrails, the agent) goes on in its callback.
+The agent gets plain text, so nothing downstream (prompt, quote, guardrails, hooks) learns about
+audio. A text sent just after a voice note can reach the agent first, by the second or so
+transcription takes. That is accepted.
 *Rejected:*
+- On each adapter's thread before `channel_heard` (the first design): it would need a global
+  for "on and ready", and a failure would read as "could not be fetched".
 - In `Attachment::from_bytes`: it runs on the UI thread, so the app would freeze for seconds.
 - A new `Heard` variant: every match on `Heard` would change for what is, in the end, text.
 
@@ -124,10 +131,11 @@ worker with idle unload, decoding (Opus, Vorbis, WAV), the VAD and decoding the 
   sha256 refusing a bad file;
 - an `#[ignore]` test that transcribes a short fixture with the real model and checks the words.
 
-**P2: channels.** Telegram `voice`/`audio`, the WhatsApp `audio_message` fetch, `hear_voice` in
-all three adapters, failure warnings, the `READABLE` wording, and the log keeping the words.
-Checks: `Heard` tests with a fake transcriber, for each channel shape. Live check: one voice note
-per channel.
+**P2: channels (built).** Telegram `voice`/`audio`, the WhatsApp `audio_message` fetch, the
+audio branch in `App::hear`, failure and off messages, the `READABLE_VOICE` wording.
+Checks: Telegram parsing tests, and `App::hear` tests with a fake transcriber (`stt::FAKE`):
+words plus caption reach the agent with no audio attached, and off, failed or empty notes are
+each said. Still to do: a live check, one voice note per channel.
 
 **P3 (only if asked):**
 - an audio file attached on the desktop, transcribed off the UI thread;

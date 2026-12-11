@@ -728,10 +728,22 @@ async fn hear(
                 .unwrap_or_else(|| format!("whatsapp-file-{}", m.info.id));
             Some(fetch(client, doc, doc.file_length, name).await)
         }
-        (None, None) => None,
+        // A voice note, turned into words if Settings → Voice notes is on.
+        (None, None) => match base.audio_message.as_option() {
+            Some(audio) => Some(
+                fetch(
+                    client,
+                    audio,
+                    audio.file_length,
+                    format!("voice-note-{}.ogg", m.info.id),
+                )
+                .await,
+            ),
+            None => None,
+        },
     };
-    // Other things a person sends (a voice note, a sticker, a video) are heard, to be turned away
-    // in words; what WhatsApp sends on its own (a reaction, an edit, keys) is not.
+    // Other things a person sends (a sticker, a video) are heard, to be turned away in words;
+    // what WhatsApp sends on its own (a reaction, an edit, keys) is not.
     let sent_something = picture.is_some()
         || !text.trim().is_empty()
         || base.audio_message.as_option().is_some()

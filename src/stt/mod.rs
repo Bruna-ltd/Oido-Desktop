@@ -7,6 +7,8 @@
 mod audio;
 pub mod model;
 
+pub use audio::sniff;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -63,6 +65,11 @@ impl Voice {
             model,
             cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Whether a voice note can be turned into words now.
+    pub fn ready(&self) -> bool {
+        self.on && self.model == Model::Ready
     }
 }
 
@@ -150,11 +157,14 @@ impl App {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`transcribe`] answers in this test thread instead of asking the model.
+    pub static FAKE: std::cell::RefCell<Option<Result<String, String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What the worker is asked.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "channels hand voice notes over in P2")
-)]
 enum Job {
     Transcribe(Vec<u8>, Sender<Result<String, String>>),
     Unload,
@@ -188,11 +198,11 @@ fn send(job: Job) -> bool {
 /// # Errors
 ///
 /// No model, audio that cannot be read, no speech in it, or the model failing, in words.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "channels hand voice notes over in P2")
-)]
 pub fn transcribe(bytes: Vec<u8>) -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(answer) = FAKE.with(|f| f.borrow().clone()) {
+        return answer;
+    }
     let (tx, rx) = mpsc::channel();
     if !send(Job::Transcribe(bytes, tx)) {
         return Err("speech recognition is not running".to_owned());

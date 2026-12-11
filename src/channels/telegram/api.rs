@@ -115,6 +115,11 @@ pub struct Message {
     /// A file sent as one (a picture sent uncompressed is one too).
     #[serde(default)]
     pub document: Option<Document>,
+    /// A voice note (Ogg Opus), or a sound file sent as music.
+    #[serde(default)]
+    pub voice: Option<Document>,
+    #[serde(default)]
+    pub audio: Option<Document>,
     /// The picture's bytes, fetched before the app hears the message, or why they could not be.
     /// Only for people paired; never from Telegram's JSON.
     #[serde(skip)]
@@ -122,24 +127,35 @@ pub struct Message {
 }
 
 impl Message {
-    /// The picture or file in it, if any: the biggest size of a photo, or a file sent as one.
+    /// The picture, file or sound in it, if any: the biggest size of a photo, a file sent as one,
+    /// a voice note or a sound file.
     pub fn picture_file(&self) -> Option<(&str, Option<u64>)> {
         if let Some(p) = self.photo.last() {
             return Some((&p.file_id, p.file_size));
         }
-        self.document
-            .as_ref()
-            .map(|d| (d.file_id.as_str(), d.file_size))
+        self.file().map(|(d, _)| (d.file_id.as_str(), d.file_size))
     }
 
-    /// What the picture or file in it is called: a file's own name where it has one.
+    fn file(&self) -> Option<(&Document, &'static str)> {
+        [
+            (&self.document, "telegram-photo"),
+            (&self.voice, "voice-note"),
+            (&self.audio, "audio"),
+        ]
+        .into_iter()
+        .find_map(|(d, stem)| d.as_ref().map(|d| (d, stem)))
+    }
+
+    /// What the picture, file or sound in it is called: a file's own name where it has one.
     pub fn file_name(&self) -> String {
-        self.document
-            .as_ref()
-            .filter(|_| self.photo.is_empty())
-            .and_then(|d| d.file_name.clone())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| format!("telegram-photo-{}", self.message_id))
+        let (named, stem) = match self.file().filter(|_| self.photo.is_empty()) {
+            Some((d, stem)) => (d.file_name.clone(), stem),
+            None => (None, "telegram-photo"),
+        };
+        named.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+            let ext = if stem == "voice-note" { ".ogg" } else { "" };
+            format!("{stem}-{}{ext}", self.message_id)
+        })
     }
 }
 
@@ -614,6 +630,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(photo.file_name(), "telegram-photo-8");
+        let voice: Message = serde_json::from_str(
+            r#"{"message_id":9,"date":1,"chat":{"id":1,"type":"private"},
+                "voice":{"file_id":"v1","mime_type":"audio/ogg","file_size":4000,"duration":3}}"#,
+        )
+        .unwrap();
+        assert_eq!(voice.picture_file(), Some(("v1", Some(4000))));
+        assert_eq!(voice.file_name(), "voice-note-9.ogg");
+        let song: Message = serde_json::from_str(
+            r#"{"message_id":10,"date":1,"chat":{"id":1,"type":"private"},
+                "audio":{"file_id":"a1","file_name":"memo.m4a"}}"#,
+        )
+        .unwrap();
+        assert_eq!(song.file_name(), "memo.m4a");
     }
 
     #[test]
