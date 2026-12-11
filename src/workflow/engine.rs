@@ -1647,13 +1647,12 @@ fn walk_value(mut run: Run, def: &Definition, mut scope: Scope) -> (Outcome, Val
 pub fn execute_through(
     def: &Definition,
     inputs: &Value,
+    started: Option<&Started>,
     last: usize,
     done: &[Memo],
     env: &Env,
 ) -> Outcome {
-    let mut scope = Scope::new();
-    scope.insert("inputs".to_owned(), Arc::new(inputs.clone()));
-    let mut run = start(env);
+    let (mut run, scope) = begin(inputs, started, env);
     run.through = Some(Through {
         last,
         done: done.to_vec(),
@@ -1687,6 +1686,16 @@ pub fn execute_with(
             None => super::script::run(def, inputs, env),
         };
     }
+    let (run, scope) = begin(inputs, started, env);
+    walk(run, def, scope)
+}
+
+/// A step run's start: `inputs`, and the message that started it, if one did.
+fn begin<'a, 'e>(
+    inputs: &Value,
+    started: Option<&Started>,
+    env: &'a Env<'e>,
+) -> (Run<'a, 'e>, Scope) {
     let mut scope = Scope::new();
     scope.insert("inputs".to_owned(), Arc::new(inputs.clone()));
     let mut run = start(env);
@@ -1696,7 +1705,7 @@ pub fn execute_with(
             run.tainted.insert(MESSAGE.to_owned(), why);
         }
     }
-    walk(run, def, scope)
+    (run, scope)
 }
 
 /// Runs a step workflow inside another, `flows` being the ones it is inside and itself, with its
@@ -3593,7 +3602,7 @@ mod tests {
         let none = json!({});
 
         // Nothing is remembered, so the first two run, and each leaves a memo.
-        let first = execute_through(&d, &none, 1, &[], &env);
+        let first = execute_through(&d, &none, None, 1, &[], &env);
         assert_eq!(first.ending, Ending::Succeeded);
         assert_eq!(*calls.borrow(), ["ls", "cat '<ls>'"]);
         assert_eq!(first.memos.len(), 2);
@@ -3605,7 +3614,7 @@ mod tests {
         assert_eq!(first.memos[0].logs.len(), 1);
 
         // The third step runs alone, and sees what the second made.
-        let second = execute_through(&d, &none, 2, &first.memos, &env);
+        let second = execute_through(&d, &none, None, 2, &first.memos, &env);
         assert_eq!(second.ending, Ending::Succeeded);
         assert_eq!(calls.borrow().len(), 3, "only the new step ran");
         assert_eq!(calls.borrow()[2], "echo '<cat '\\''<ls>'\\''>'");
@@ -3617,13 +3626,13 @@ mod tests {
         assert_eq!(second.memos.len(), 3);
 
         // A step asked for again runs again; the ones before it are still not run.
-        let again = execute_through(&d, &none, 1, &second.memos, &env);
+        let again = execute_through(&d, &none, None, 1, &second.memos, &env);
         assert_eq!(calls.borrow().len(), 4);
         assert_eq!(calls.borrow()[3], "cat '<ls>'");
         assert_eq!(again.memos.len(), 2);
 
         // A step that waits for an answer cannot be tried alone, and says why.
-        let wait = execute_through(&d, &none, 3, &second.memos, &env);
+        let wait = execute_through(&d, &none, None, 3, &second.memos, &env);
         let Ending::Failed { step, error } = &wait.ending else {
             panic!("{:?}", wait.ending);
         };

@@ -17,7 +17,7 @@ use crate::models::ModelRef;
 use crate::store::Counted;
 use crate::usage::Source;
 use crate::workflow::cond::Op;
-use crate::workflow::definition::{Definition, MessageTrigger, STEP_TOOLS, Step};
+use crate::workflow::definition::{Definition, MESSAGE, MessageTrigger, STEP_TOOLS, Step};
 use crate::workflow::editor::{
     ArgKind, Completion, Editor, Loc, Menu, Place, Refs, Target, kind_named,
 };
@@ -86,6 +86,8 @@ pub struct ScriptAi {
 pub struct TestRun {
     /// What to give it, one per line: `name = value`.
     pub inputs: TextEdit,
+    /// What the message that starts it says, for a workflow with a message trigger.
+    pub message: TextEdit,
     /// Stops it, while it runs.
     pub running: Option<Arc<AtomicBool>>,
     pub result: Option<Outcome>,
@@ -168,6 +170,19 @@ fn problems_notice(head: &str, problems: &[String]) -> String {
 
 impl TestRun {
     /// The inputs as the workflow takes them, or the line that is not one.
+    /// The sample message a test of a workflow started by a message on `channel` reads: written
+    /// by you, so not outside text.
+    fn sample(&self, channel: &str) -> engine::Started {
+        engine::Started {
+            message: serde_json::json!({
+                "text": self.message.text.trim(), "file": "", "channel": channel,
+                "chat": "test", "chat_name": "", "sender": "you", "sender_name": "You",
+                "paired": true, "trusted": true, "id": "", "at": now(),
+            }),
+            outside: None,
+        }
+    }
+
     fn given(&self) -> Result<Map<String, Value>, String> {
         let mut given = Map::new();
         for line in self.inputs.text.lines().filter(|l| !l.trim().is_empty()) {
@@ -546,6 +561,22 @@ impl App {
                 return;
             }
         };
+        let started = match &def.trigger {
+            crate::workflow::definition::Trigger::Message(m) => {
+                let sample = self.wf_test.sample(&m.channel);
+                let when = m.when.trim();
+                if !when.is_empty()
+                    && !crate::workflow::expr::holds(when, MESSAGE, &sample.message)
+                {
+                    self.wf_test.notice = Some(
+                        "This message would not start it: \"Only when\" is not true for it. It runs anyway, to test."
+                            .to_owned(),
+                    );
+                }
+                Some(sample)
+            }
+            _ => None,
+        };
         let go = match through.as_ref() {
             Some(at) => {
                 let last = at.place.first().map_or(at.index, |(step, _)| *step);
@@ -554,9 +585,12 @@ impl App {
                     .memos
                     .as_ref()
                     .map_or_else(Vec::new, |m| m.before(&def, &inputs, last));
-                Go::Through(inputs.clone(), last, done)
+                Go::Through(inputs.clone(), started, last, done)
             }
-            None => Go::Fresh(inputs.clone()),
+            None => match started {
+                Some(m) => Go::Started(inputs.clone(), m),
+                None => Go::Fresh(inputs.clone()),
+            },
         };
         let tried = (through.is_some()).then(|| (def.steps.clone(), inputs));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2289,6 +2323,35 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_test_of_a_workflow_started_by_a_message_reads_the_sample_message() {
+        let db = TempDb::new();
+        let mut app = on_the_page(&db);
+        app.new_workflow();
+        pick_me(&mut app);
+        set(&mut app, &Target::Name, "Echo");
+        app.editor_set_trigger(crate::workflow::editor::TriggerKind::Message);
+        if let Some(ed) = &mut app.wf_editor {
+            ed.trigger.when = TextEdit::new("message.text.contains(\"x\")");
+        }
+        app.editor_add(&Vec::new(), "Tool");
+        set(
+            &mut app,
+            &Target::Param(top(0), "command".into(), ArgKind::Text),
+            "echo said-{{message.text}}",
+        );
+        app.wf_test.message = TextEdit::new("hello");
+        app.test_editor();
+        let out = app.wf_test.result.as_ref().unwrap();
+        assert!(out.output.contains("said-hello"), "{}", out.output);
+        assert!(
+            app.wf_test.notice.as_deref().is_some_and(|n| n.contains("would not start it")),
+            "{:?}",
+            app.wf_test.notice
         );
     }
 

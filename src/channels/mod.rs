@@ -1123,6 +1123,7 @@ impl App {
                 ..
             } => {
                 let text = text.trim();
+                let msg_id = id.clone();
                 let quote = Quote::of(id, text, picture.as_ref().map(|p| p.name.as_str()));
                 // What is said back answers their message.
                 let tell = |s: &mut App, said: &str| {
@@ -1158,6 +1159,17 @@ impl App {
                         move |s, words| match words {
                             Ok(words) => {
                                 let text = voice_text(&caption, &words);
+                                let said = Heard::Message {
+                                    from: from.clone(),
+                                    place: place.clone(),
+                                    id: msg_id,
+                                    at: sent.unwrap_or(at),
+                                    text: text.clone(),
+                                    picture: None,
+                                };
+                                if s.trigger_on(kind, &said, at) {
+                                    return;
+                                }
                                 let prompt = Prompt::from(text.as_str());
                                 s.channel_prompt(kind, &from.id, &place, quote, &text, at, prompt);
                             }
@@ -1936,6 +1948,9 @@ mod tests {
         app.list_workflow(&agent, &wf.id, true);
         app.workflows.push(wf);
         app.publish_workflow("w1").unwrap();
+        assert_eq!(app.listening_on("telegram", None), vec!["Invoices".to_owned()]);
+        assert!(app.listening_on("telegram", Some("w1")).is_empty(), "not itself");
+        assert!(app.listening_on("slack", None).is_empty());
         let generation = app.channels.telegram.generation;
         let _ = said(&mut app);
 

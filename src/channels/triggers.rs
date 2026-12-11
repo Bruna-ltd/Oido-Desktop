@@ -56,6 +56,18 @@ impl App {
     /// Starts the workflow whose trigger fits what `kind` heard at `now`, if one does. True when a
     /// message to the bot was taken by one, so it goes no further.
     pub(super) fn trigger_on(&mut self, kind: Kind, heard: &Heard, now: i64) -> bool {
+        // A voice note is matched by its words, once `hear` has them (see `voice_heard`).
+        // ponytail: so a stranger's voice note never fits an `anyone` trigger; transcribe here too
+        // if that matters.
+        if let Heard::Message {
+            picture: Some(super::Picture { bytes: Ok(b), .. }),
+            ..
+        } = heard
+            && self.voice.ready()
+            && crate::stt::sniff(b)
+        {
+            return false;
+        }
         let Some(seen) = self.seen(kind, heard) else {
             return false;
         };
@@ -142,6 +154,25 @@ impl App {
 
     /// The first published workflow, in the order they went live, whose message trigger fits.
     fn fitting(&self, kind: Kind, seen: &Seen) -> Option<(Saved, MessageTrigger)> {
+        self.live_triggers(kind.as_str())
+            .into_iter()
+            .find(|(_, m)| fits(m, seen))
+            .map(|(w, m)| (w.clone(), m.clone()))
+    }
+
+    /// The names of the other published workflows a message on `channel` can start, oldest
+    /// publication first, leaving out `own`.
+    pub fn listening_on(&self, channel: &str, own: Option<&str>) -> Vec<String> {
+        self.live_triggers(channel)
+            .into_iter()
+            .filter(|(w, _)| Some(w.id.as_str()) != own)
+            .map(|(w, _)| w.name.clone())
+            .collect()
+    }
+
+    /// The published workflows a message on `channel` can start, with their triggers, oldest
+    /// publication first; one paused is left out.
+    fn live_triggers(&self, channel: &str) -> Vec<(&Saved, &MessageTrigger)> {
         let mut live: Vec<(&Saved, i64, &MessageTrigger)> = self
             .workflows
             .iter()
@@ -149,15 +180,13 @@ impl App {
             .filter_map(|w| {
                 let p = w.published.as_ref()?;
                 match &p.definition.trigger {
-                    Trigger::Message(m) if m.channel == kind.as_str() => Some((w, p.at, m)),
+                    Trigger::Message(m) if m.channel == channel => Some((w, p.at, m)),
                     _ => None,
                 }
             })
             .collect();
         live.sort_by_key(|(_, at, _)| *at);
-        live.into_iter()
-            .find(|(_, _, m)| fits(m, seen))
-            .map(|(w, _, m)| (w.clone(), m.clone()))
+        live.into_iter().map(|(w, _, m)| (w, m)).collect()
     }
 
     /// Starts `wf_id` with `p`, or keeps `p` until its run in progress ends. False when the

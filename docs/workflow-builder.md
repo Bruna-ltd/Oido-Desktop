@@ -962,4 +962,18 @@ script's journal still matches a `generate` without fields.
 - Not yet: a voice note's transcript as `message.text` (it has only the caption), the overlap
   warning and the editor's sample message (M3).
 
+**As built M3** (2026-12-11):
+- Voice notes: `trigger_on` leaves a voice note alone while local voice is on; once `hear` has
+  its words it matches again with them as `message.text`, and only goes on to the chat if nothing
+  takes it. Limit: a stranger's voice note never fits (`hear` stops strangers before
+  transcribing); a voice note with voice off matches by its caption.
+- Overlap: the trigger form lists the other published workflows listening on the same channel
+  ("a message that fits more than one starts only the one published first"). It does not work out
+  whether two triggers could really both fit.
+- Testing: the trigger form has "A message to test with". Execute workflow (and run-one-step)
+  give it as `message`, as from you (trusted, so not outside text); when "Only when" is false for
+  it the run still goes, with a note saying a real message like it would not start it.
+  `execute_through` now takes the message too.
+- Still to do: a live test on the real Telegram bot.
+
 T-phases first: small, and M2's reply (`reply: true`) is better with a typed answer to send.

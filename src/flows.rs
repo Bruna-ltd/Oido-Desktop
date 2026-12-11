@@ -438,7 +438,7 @@ pub(crate) enum Go {
     Started(Value, engine::Started),
     Resume(Snapshot, Decision),
     /// Up to and including top-level step `last`, taking the first steps from their memos.
-    Through(Value, usize, Vec<engine::Memo>),
+    Through(Value, Option<engine::Started>, usize, Vec<engine::Memo>),
 }
 
 fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Option<&Watch>) -> Ran {
@@ -728,7 +728,9 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
         Go::Fresh(inputs) => engine::execute(def, &inputs, &env),
         Go::Started(inputs, m) => engine::execute_with(def, &inputs, Some(&m), &env),
         Go::Resume(snapshot, decision) => engine::resume(def, snapshot, decision, &env),
-        Go::Through(inputs, last, done) => engine::execute_through(def, &inputs, last, &done, &env),
+        Go::Through(inputs, m, last, done) => {
+            engine::execute_through(def, &inputs, m.as_ref(), last, &done, &env)
+        }
     };
     if let Some(browser) = &p.browser {
         browser.forget(&tabs);

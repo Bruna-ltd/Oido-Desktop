@@ -1084,6 +1084,29 @@ fn trigger_form(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
                 );
             }
         }
+        let others = s.listening_on(&m.channel, ed.workflow.as_deref());
+        if !others.is_empty() {
+            out = out.child(
+                text(format!(
+                    "Also listening on {}: {}. A message that fits more than one starts only the one published first.",
+                    title_of(&m.channel),
+                    others.join(", ")
+                ))
+                .font(k.ty.caption())
+                .color(c.warning.icon)
+                .wrap(),
+            );
+        }
+        out = out.child(field(
+            "A message to test with (Execute workflow reads it as message.text)",
+            &s.wf_test.message,
+            "wfe-test-message",
+            "invoice 42 from Acme",
+            1,
+            None,
+            k,
+            |s: &mut App| &mut s.wf_test.message,
+        ));
     }
     if matches!(t.kind, TriggerKind::Schedule | TriggerKind::Message) {
         let names: Vec<String> = ed
