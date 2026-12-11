@@ -145,7 +145,7 @@ static PARALLEL_BOXES: [Spec; 1] = [NOTES];
 static FLOW_BOXES: [Spec; 3] = [
     spec(
         "workflow",
-        "Workflow to run (its name)",
+        "Workflow to run",
         "Weekly report",
         1,
         Refs::None,
@@ -1158,6 +1158,8 @@ pub enum Menu {
     Left(Loc),
     /// The choices of one argument of a tool step.
     Param(Loc, String),
+    /// The workflow a `flow` step runs.
+    Flow(Loc),
     /// How it compares.
     Compare(Loc),
 }

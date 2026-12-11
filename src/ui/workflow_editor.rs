@@ -14,7 +14,7 @@ use crate::flow_editor::Complete;
 use crate::picker::Item;
 use crate::workflow::cond;
 use crate::workflow::definition::{
-    FOR_EACH, FieldKind, GENERATE, PARALLEL, SWITCH, TOOL, TRY, WHILE, retried_alone,
+    FLOW, FOR_EACH, FieldKind, GENERATE, PARALLEL, SWITCH, TOOL, TRY, WHILE, retried_alone,
 };
 use crate::workflow::editor::{
     ArgKind, Block, Editor, INPUT_KINDS, KINDS, Loc, Menu, Node, ParamSpec, Part, Place, Refs,
@@ -1842,9 +1842,37 @@ pub(super) fn card(
         if tucked {
             continue;
         }
+        let box_id = format!("wfe-field-{key}-{i}");
+        if n.kind == FLOW && spec.key == "workflow" {
+            let mut options = s.flow_choices();
+            let typed = edit.text.trim();
+            // One it names that is gone, or renamed, still shows.
+            if !typed.is_empty() && !options.contains(&typed) {
+                options.push(typed);
+            }
+            let choose = at.clone();
+            out = out.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(text(spec.label).font(k.ty.small).color(c.text_muted))
+                    .child(row().child(pick(
+                        box_id,
+                        Menu::Flow(at.clone()),
+                        &options,
+                        Some(typed).filter(|t| !t.is_empty()),
+                        "Choose a workflow",
+                        true,
+                        s,
+                        k,
+                        layer,
+                        move |s, name| s.editor_set_field(&choose, i, name),
+                    ))),
+            );
+            continue;
+        }
         let target = Target::Field(at.clone(), i);
         let f_at = at.clone();
-        let box_id = format!("wfe-field-{key}-{i}");
         let complete = (spec.refs != Refs::None).then(|| Complete {
             at: at.clone(),
             key: spec.key.to_owned(),

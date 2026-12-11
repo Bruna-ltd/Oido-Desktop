@@ -1321,6 +1321,29 @@ impl App {
         self.autosave();
     }
 
+    /// Sets text box `i` of the step at `at` to `text`, as a choice from a list.
+    pub fn editor_set_field(&mut self, at: &Loc, i: usize, text: &str) {
+        if let Some(edit) = self
+            .wf_editor
+            .as_mut()
+            .and_then(|e| e.text_mut(&Target::Field(at.clone(), i)))
+        {
+            *edit = TextEdit::new(text);
+        }
+        self.wf_menu = None;
+        self.autosave();
+    }
+
+    /// The saved workflows a `flow` step can run, by name: all but the one being edited.
+    pub fn flow_choices(&self) -> Vec<&str> {
+        let own = self.wf_editor.as_ref().and_then(|e| e.workflow.as_deref());
+        self.workflows
+            .iter()
+            .filter(|w| Some(w.id.as_str()) != own)
+            .map(|w| w.name.as_str())
+            .collect()
+    }
+
     /// The tools a step of the editor's workflow can use, by the name the model knows them by:
     /// the built-in ones a flow may call, TypeSafe's while it is connected, and those of the MCP
     /// servers that are on. Handing a task to an agent is its own kind of step, not a tool to
@@ -2141,6 +2164,30 @@ mod tests {
         app.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
         app.go(Route::Workflows);
         app
+    }
+
+    #[test]
+    fn a_flow_step_picks_its_workflow_from_the_saved_ones_but_not_itself() {
+        let db = TempDb::new();
+        let mut app = on_the_page(&db);
+        app.new_workflow();
+        pick_me(&mut app);
+        set(&mut app, &Target::Name, "Caller");
+        app.editor_add(&Vec::new(), "Execute Workflow");
+        app.autosave();
+        let other = crate::workflow::Saved {
+            id: new_id(),
+            name: "Weekly report".into(),
+            goal: String::new(),
+            definition: Definition::default(),
+            created_at: now(),
+            published: None,
+        };
+        app.workflows.push(other);
+        assert_eq!(app.flow_choices(), vec!["Weekly report"]);
+        app.editor_set_field(&top(0), 0, "Weekly report");
+        let def = app.wf_editor.as_ref().unwrap().definition().unwrap();
+        assert_eq!(def.steps[0].workflow.as_deref(), Some("Weekly report"));
     }
 
     #[cfg(unix)]
