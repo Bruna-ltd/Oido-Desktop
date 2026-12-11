@@ -565,8 +565,7 @@ impl App {
             crate::workflow::definition::Trigger::Message(m) => {
                 let sample = self.wf_test.sample(&m.channel);
                 let when = m.when.trim();
-                if !when.is_empty()
-                    && !crate::workflow::expr::holds(when, MESSAGE, &sample.message)
+                if !when.is_empty() && !crate::workflow::expr::holds(when, MESSAGE, &sample.message)
                 {
                     self.wf_test.notice = Some(
                         "This message would not start it: \"Only when\" is not true for it. It runs anyway, to test."
@@ -2349,7 +2348,10 @@ mod tests {
         let out = app.wf_test.result.as_ref().unwrap();
         assert!(out.output.contains("said-hello"), "{}", out.output);
         assert!(
-            app.wf_test.notice.as_deref().is_some_and(|n| n.contains("would not start it")),
+            app.wf_test
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("would not start it")),
             "{:?}",
             app.wf_test.notice
         );

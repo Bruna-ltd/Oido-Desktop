@@ -277,7 +277,9 @@ fn with_hint(src: &str, why: String) -> String {
 /// an answer that is not true or false, is no. Logged, as no one else would see it.
 pub fn holds(src: &str, name: &str, value: &Value) -> bool {
     let cancel = Arc::new(AtomicBool::new(false));
-    let scope: Scope = [(name.to_owned(), Arc::new(value.clone()))].into_iter().collect();
+    let scope: Scope = [(name.to_owned(), Arc::new(value.clone()))]
+        .into_iter()
+        .collect();
     match Evaluator::new(&cancel).eval_bool(&scope, src) {
         Ok(b) => b,
         Err(why) => {

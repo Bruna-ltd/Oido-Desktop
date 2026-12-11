@@ -363,13 +363,17 @@ fn literal_json(e: &Expr) -> Option<Value> {
         Expr::StringConstant(t, _) => Some(Value::String(t.to_string())),
         Expr::IntegerConstant(n, _) => Some(json!(n)),
         Expr::BoolConstant(b, _) => Some(json!(b)),
-        Expr::Array(items, _) => items.iter().map(literal_json).collect::<Option<_>>().map(Value::Array),
-        Expr::Map(m, _) => m
-            .0
+        Expr::Array(items, _) => items
             .iter()
-            .map(|(k, v)| Some((k.name.to_string(), literal_json(v)?)))
-            .collect::<Option<Map<String, Value>>>()
-            .map(Value::Object),
+            .map(literal_json)
+            .collect::<Option<_>>()
+            .map(Value::Array),
+        Expr::Map(m, _) => {
+            m.0.iter()
+                .map(|(k, v)| Some((k.name.to_string(), literal_json(v)?)))
+                .collect::<Option<Map<String, Value>>>()
+                .map(Value::Object)
+        }
         _ => None,
     }
 }
@@ -389,7 +393,10 @@ fn reply_of(call: &FnCallExpr) -> Option<Result<Vec<Field>, String>> {
     };
     Some(match literal_json(given) {
         Some(Value::Object(m)) => fields_of_map(&m),
-        _ => Err("write the reply fields out as a map: #{ score: \"number\", tags: \"list\" }".to_owned()),
+        _ => Err(
+            "write the reply fields out as a map: #{ score: \"number\", tags: \"list\" }"
+                .to_owned(),
+        ),
     })
 }
 
@@ -402,7 +409,10 @@ fn reply_ty(fields: &[Field]) -> Ty {
         (_, FieldKind::YesNo) => Ty::Bool,
         (_, FieldKind::List) => Ty::List(Box::new(Ty::Str)),
     };
-    Ty::Obj(fields.iter().map(|f| (f.name.clone(), one(f))).collect(), true)
+    Ty::Obj(
+        fields.iter().map(|f| (f.name.clone(), one(f))).collect(),
+        true,
+    )
 }
 
 fn literal(e: &Expr) -> Ty {
@@ -1528,9 +1538,21 @@ mod tests {
             .filter(|m| !m.contains("no tool delegate"))
             .collect();
         assert_eq!(found.len(), 3, "{found:#?}");
-        assert!(found[0].starts_with("line 2: there is no field scroe here; there are: p, score"), "{}", found[0]);
-        assert!(found[1].starts_with("line 4: there is no field totl here; there are: total"), "{}", found[1]);
-        assert!(found[2].starts_with("line 5: the field s is \"date\""), "{}", found[2]);
+        assert!(
+            found[0].starts_with("line 2: there is no field scroe here; there are: p, score"),
+            "{}",
+            found[0]
+        );
+        assert!(
+            found[1].starts_with("line 4: there is no field totl here; there are: total"),
+            "{}",
+            found[1]
+        );
+        assert!(
+            found[2].starts_with("line 5: the field s is \"date\""),
+            "{}",
+            found[2]
+        );
     }
 
     #[test]

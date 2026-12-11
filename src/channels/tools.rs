@@ -16,11 +16,13 @@ use serde_json::{Value, json};
 
 use super::log::{self, Logged, Read};
 use super::send::{self, Note, Upload};
-use super::{Channel, Creds, Kind, Place};
+use super::{Channel, Creds, Kind, Out, Paired, Place};
 use crate::app::App;
 use crate::command::Finish;
 use crate::completion::ToolSpec;
 use crate::mcp::{Auth, Server, Status, Tool, Transport};
+use std::path::Path;
+use std::sync::mpsc::Sender;
 
 pub const SEND_MESSAGE: &str = "send_message";
 pub const SEND_FILE: &str = "send_file";
@@ -130,7 +132,7 @@ fn qualified(kind: Kind, tool: &str) -> String {
 }
 
 /// The channel tool `name` is one of `kind`'s, with the tool's own name.
-fn parse(name: &str) -> Option<(Kind, &str)> {
+fn parse(name: &str) -> Option<(Kind, &'static str)> {
     Kind::ALL.into_iter().find_map(|kind| {
         let rest = name.strip_prefix(&qualified(kind, ""))?;
         [SEND_MESSAGE, SEND_FILE, LIST_CONTACTS, READ_MESSAGES]
@@ -158,17 +160,20 @@ struct Recipient {
     label: String,
 }
 
-/// Who `to` names on `c` (`kind`), or why no one; `bound` is the person carrying the chat on from
+/// Who `to` names on `kind`, paired with `users`, or why no one; `bound` is the person carrying the chat on from
 /// this channel, if anyone; `known` what the channel heard lately, newest first.
 fn recipient(
     kind: Kind,
-    c: &Channel,
+    users: &[Paired],
     to: Option<&str>,
     bound: Option<&str>,
     known: &[Logged],
 ) -> Result<Recipient, String> {
     let person = |id: &str| {
-        let label = c.user(id).map_or_else(|| id.to_owned(), |p| p.name.clone());
+        let label = users
+            .iter()
+            .find(|u| u.id == id)
+            .map_or_else(|| id.to_owned(), |p| p.name.clone());
         Recipient {
             place: Place::private(id),
             label,
@@ -178,7 +183,7 @@ fn recipient(
         if let Some(id) = bound {
             return Ok(person(id));
         }
-        let owners: Vec<_> = c.users.iter().filter(|u| u.trusted).collect();
+        let owners: Vec<_> = users.iter().filter(|u| u.trusted).collect();
         return match owners.as_slice() {
             [one] => Ok(person(&one.id)),
             [] => Err(format!(
@@ -196,7 +201,7 @@ fn recipient(
         };
     };
     let bare = to.strip_prefix('@').unwrap_or(to);
-    if let Some(p) = c.users.iter().find(|u| {
+    if let Some(p) = users.iter().find(|u| {
         u.id == to
             || u.name.eq_ignore_ascii_case(to)
             || u.handle
@@ -368,7 +373,7 @@ impl App {
             .then(|| c.user_of(sid))
             .flatten();
         let to = args.get("to").and_then(Value::as_str);
-        let who = recipient(kind, c, to, bound.as_deref(), &known)?;
+        let who = recipient(kind, &c.users, to, bound.as_deref(), &known)?;
         // Offered only because the chat is carried on from here: for its own person alone.
         if !chosen && bound.as_deref() != Some(who.place.chat.as_str()) {
             return Err(format!(
@@ -377,27 +382,27 @@ impl App {
             ));
         }
         let outbox = c.link.as_ref().map(super::Link::outbox);
-        let not_listening = || format!("the {} bot is not listening now.", kind.title());
         let job: Box<dyn FnOnce() -> String + Send> = match tool {
             SEND_MESSAGE => {
-                let text = args
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .ok_or("`text` is empty.")?
-                    .to_owned();
-                let note = Note {
-                    kind,
-                    to: who.place,
-                    label: who.label,
-                    text,
-                    outbox: outbox.ok_or_else(not_listening)?,
-                };
+                let note = note(kind, who, args, outbox)?;
                 Box::new(move || note.send())
             }
             SEND_FILE => {
-                let upload = self.upload(sid, kind, who, args, outbox)?;
+                // To the person whose message the turn answers, it shows that message.
+                let quote = c
+                    .user_of(sid)
+                    .filter(|u| who.place == super::Place::private(u))
+                    .and_then(|_| c.answering.get(sid).cloned());
+                let upload = upload(
+                    kind,
+                    c.creds.clone(),
+                    c.api.clone(),
+                    &self.workdir_of(sid),
+                    who,
+                    args,
+                    outbox,
+                    quote,
+                )?;
                 Box::new(move || upload.send())
             }
             _ => return Err(format!("{} has no tool called {tool}.", kind.title())),
@@ -550,58 +555,175 @@ impl App {
         self.resolve(sid, call_id, text, true);
         self.start_next_command(sid);
     }
+}
 
-    /// The file a `send_file` call names, checked: in the working folder, and small enough.
-    fn upload(
-        &self,
-        sid: &str,
-        kind: Kind,
-        who: Recipient,
-        args: &Value,
-        outbox: Option<std::sync::mpsc::Sender<super::Out>>,
-    ) -> Result<Upload, String> {
+/// The message a `send_message` call asks for, to `who`, checked.
+fn note(
+    kind: Kind,
+    who: Recipient,
+    args: &Value,
+    outbox: Option<Sender<Out>>,
+) -> Result<Note, String> {
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or("`text` is empty.")?
+        .to_owned();
+    Ok(Note {
+        kind,
+        to: who.place,
+        label: who.label,
+        text,
+        outbox: outbox.ok_or_else(|| not_listening(kind))?,
+    })
+}
+
+fn not_listening(kind: Kind) -> String {
+    format!("the {} bot is not listening now.", kind.title())
+}
+
+/// The file a `send_file` call names, checked: in working folder `root`, and small enough.
+#[allow(clippy::too_many_arguments)]
+fn upload(
+    kind: Kind,
+    creds: Option<Creds>,
+    api: Option<String>,
+    root: &Path,
+    who: Recipient,
+    args: &Value,
+    outbox: Option<Sender<Out>>,
+    quote: Option<super::Quote>,
+) -> Result<Upload, String> {
+    let creds = creds.ok_or_else(|| not_listening(kind))?;
+    let given = args.get("path").and_then(Value::as_str).unwrap_or_default();
+    let path = crate::files::resolve(root, given)?;
+    let meta = std::fs::metadata(&path).map_err(|_| format!("{given} does not exist."))?;
+    if !meta.is_file() {
+        return Err(format!("{given} is not a file."));
+    }
+    let most = send::max_file(kind);
+    if meta.len() > most {
+        return Err(format!(
+            "{given} is {} MB; {} takes files up to {} MB.",
+            meta.len() / (1024 * 1024),
+            kind.title(),
+            most / (1024 * 1024)
+        ));
+    }
+    let name = path
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    Ok(Upload {
+        kind,
+        creds,
+        api,
+        to: who.place,
+        label: who.label,
+        path,
+        name,
+        caption: args
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        outbox,
+        quote,
+    })
+}
+
+/// A channel as a workflow's steps reach it from the run's worker, taken when the run starts: it
+/// needs neither the app nor its database while it runs (`docs/workflow-builder.md`, ADR-15).
+#[derive(Clone)]
+pub(crate) struct Reach {
+    kind: Kind,
+    users: Vec<Paired>,
+    /// What the channel heard lately, so `to` can name a chat by its title.
+    known: Vec<Logged>,
+    creds: Option<Creds>,
+    api: Option<String>,
+    outbox: Option<Sender<Out>>,
+    /// Whom `to` left out means before the owner: who sent the message that started the run.
+    bound: Option<String>,
+}
+
+impl Reach {
+    /// Sends what step call `tool` asks; blocks. What it says, or why it was not sent.
+    pub(crate) fn call(&self, tool: &str, args: &Value, root: &Path) -> Result<String, String> {
+        let to = args.get("to").and_then(Value::as_str);
+        let who = recipient(
+            self.kind,
+            &self.users,
+            to,
+            self.bound.as_deref(),
+            &self.known,
+        )?;
+        let said = match tool {
+            SEND_MESSAGE => note(self.kind, who, args, self.outbox.clone())?.send(),
+            SEND_FILE => upload(
+                self.kind,
+                self.creds.clone(),
+                self.api.clone(),
+                root,
+                who,
+                args,
+                self.outbox.clone(),
+                None,
+            )?
+            .send(),
+            _ => return Err(cannot_run(&qualified(self.kind, tool))),
+        };
+        match said.strip_prefix("Error: ") {
+            Some(why) => Err(why.to_owned()),
+            None => Ok(said),
+        }
+    }
+}
+
+/// Why workflow step tool `name` cannot run.
+fn cannot_run(name: &str) -> String {
+    format!("{name} cannot run in a workflow yet; only send_message and send_file can.")
+}
+
+/// The reach of `all` channel tool `name` uses, with the tool's own name.
+pub(crate) fn reach_for<'a>(all: &'a [Reach], name: &str) -> Option<(&'a Reach, &'static str)> {
+    let (kind, tool) = parse(name)?;
+    all.iter().find(|r| r.kind == kind).map(|r| (r, tool))
+}
+
+/// A run started by `message` (see [`crate::workflow::engine::Started`]) sends to its sender when
+/// `to` is left out, on the channel it came from (ADR-17).
+pub(crate) fn bind(all: &mut [Reach], message: &Value) {
+    let field = |k: &str| {
+        message
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+    };
+    let (Some(channel), Some(sender)) = (field("channel"), field("sender")) else {
+        return;
+    };
+    for r in all.iter_mut().filter(|r| r.kind.as_str() == channel) {
+        r.bound = Some(sender.to_owned());
+    }
+}
+
+impl App {
+    /// How a workflow's step reaches `kind` for channel tool `name`, or why it cannot.
+    pub(crate) fn channel_reach(&self, kind: Kind, name: &str) -> Result<Reach, String> {
+        let tool = parse(name).map(|(_, t)| t);
+        if !matches!(tool, Some(SEND_MESSAGE | SEND_FILE)) {
+            return Err(format!("This workflow uses {}", cannot_run(name)));
+        }
         let c = self.channels.get(kind);
-        let creds = c
-            .creds
-            .clone()
-            .ok_or_else(|| format!("the {} bot is not listening now.", kind.title()))?;
-        let given = args.get("path").and_then(Value::as_str).unwrap_or_default();
-        let path = crate::files::resolve(&self.workdir_of(sid), given)?;
-        let meta = std::fs::metadata(&path).map_err(|_| format!("{given} does not exist."))?;
-        if !meta.is_file() {
-            return Err(format!("{given} is not a file."));
-        }
-        let most = send::max_file(kind);
-        if meta.len() > most {
-            return Err(format!(
-                "{given} is {} MB; {} takes files up to {} MB.",
-                meta.len() / (1024 * 1024),
-                kind.title(),
-                most / (1024 * 1024)
-            ));
-        }
-        let name = path
-            .file_name()
-            .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
-        // To the person whose message the turn answers, it shows that message.
-        let quote = c
-            .user_of(sid)
-            .filter(|u| who.place == super::Place::private(u))
-            .and_then(|_| c.answering.get(sid).cloned());
-        Ok(Upload {
+        Ok(Reach {
             kind,
-            creds,
+            users: c.users.clone(),
+            known: self.channel_log(kind, crate::app::now() - log::KEEP_SECS, SCAN),
+            creds: c.creds.clone(),
             api: c.api.clone(),
-            to: who.place,
-            label: who.label,
-            path,
-            name,
-            caption: args
-                .get("caption")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            outbox,
-            quote,
+            outbox: c.link.as_ref().map(super::Link::outbox),
+            bound: None,
         })
     }
 }
@@ -645,6 +767,32 @@ mod tests {
     }
 
     #[test]
+    fn a_run_started_by_a_message_sends_to_its_sender_on_that_channel_only() {
+        let (tx, rx) = std::sync::mpsc::channel::<Out>();
+        let reach = |kind| Reach {
+            kind,
+            users: vec![person("1", "Ada", None, true)],
+            known: Vec::new(),
+            creds: None,
+            api: None,
+            outbox: Some(tx.clone()),
+            bound: None,
+        };
+        let mut all = vec![reach(Kind::Telegram), reach(Kind::Slack)];
+        bind(&mut all, &json!({"channel": "telegram", "sender": "7"}));
+        assert_eq!(all[0].bound.as_deref(), Some("7"));
+        assert_eq!(all[1].bound, None);
+        let (r, tool) = reach_for(&all, "mcp__telegram__send_message").unwrap();
+        // The channel's thread is gone: said as the step's error, not a hang.
+        drop(rx);
+        let why = r
+            .call(tool, &json!({"text": "hi"}), Path::new("."))
+            .unwrap_err();
+        assert!(why.contains("bot stopped"), "{why}");
+        assert!(reach_for(&all, "mcp__whatsapp__send_message").is_none());
+    }
+
+    #[test]
     fn tool_names_are_told_apart_from_other_servers_and_each_other() {
         assert_eq!(
             qualified(Kind::WhatsApp, SEND_MESSAGE),
@@ -664,15 +812,15 @@ mod tests {
             person("2", "Bob", None, false),
         ]);
         let t = Kind::Telegram;
-        assert_eq!(chat(recipient(t, &c, None, Some("2"), &[])), "2");
-        assert_eq!(chat(recipient(t, &c, Some(" "), None, &[])), "1");
+        assert_eq!(chat(recipient(t, &c.users, None, Some("2"), &[])), "2");
+        assert_eq!(chat(recipient(t, &c.users, Some(" "), None, &[])), "1");
         let none = channel(vec![person("2", "Bob", None, false)]);
-        assert!(chat(recipient(t, &none, None, None, &[])).contains("say who with `to`"));
+        assert!(chat(recipient(t, &none.users, None, None, &[])).contains("say who with `to`"));
         let two = channel(vec![
             person("1", "Ada", None, true),
             person("3", "Cy", None, true),
         ]);
-        assert!(chat(recipient(t, &two, None, None, &[])).contains("Ada, Cy"));
+        assert!(chat(recipient(t, &two.users, None, None, &[])).contains("Ada, Cy"));
     }
 
     #[test]
@@ -680,39 +828,44 @@ mod tests {
         let c = channel(vec![person("1", "Ada Lovelace", Some("ada"), false)]);
         let t = Kind::Telegram;
         for name in ["ada lovelace", "@ada", "ADA", "1"] {
-            assert_eq!(chat(recipient(t, &c, Some(name), None, &[])), "1", "{name}");
+            assert_eq!(
+                chat(recipient(t, &c.users, Some(name), None, &[])),
+                "1",
+                "{name}"
+            );
         }
-        let r = recipient(t, &c, Some("Ada Lovelace"), None, &[]).unwrap();
+        let r = recipient(t, &c.users, Some("Ada Lovelace"), None, &[]).unwrap();
         assert_eq!(r.label, "Ada Lovelace");
         assert_eq!(
-            chat(recipient(t, &c, Some("-1001234"), None, &[])),
+            chat(recipient(t, &c.users, Some("-1001234"), None, &[])),
             "-1001234"
         );
         assert_eq!(
-            chat(recipient(t, &c, Some("@news_room"), None, &[])),
+            chat(recipient(t, &c.users, Some("@news_room"), None, &[])),
             "@news_room"
         );
         assert!(
-            chat(recipient(t, &c, Some("Grace"), None, &[])).starts_with("Error: Grace is no one")
+            chat(recipient(t, &c.users, Some("Grace"), None, &[]))
+                .starts_with("Error: Grace is no one")
         );
 
         let s = Kind::Slack;
         assert_eq!(
-            chat(recipient(s, &c, Some("C0123ABCD"), None, &[])),
+            chat(recipient(s, &c.users, Some("C0123ABCD"), None, &[])),
             "C0123ABCD"
         );
-        assert!(chat(recipient(s, &c, Some("#general"), None, &[])).starts_with("Error:"));
+        assert!(chat(recipient(s, &c.users, Some("#general"), None, &[])).starts_with("Error:"));
 
         let w = Kind::WhatsApp;
         assert_eq!(
-            chat(recipient(w, &c, Some("+357 99 123-456"), None, &[])),
+            chat(recipient(w, &c.users, Some("+357 99 123-456"), None, &[])),
             "35799123456@s.whatsapp.net"
         );
         assert_eq!(
-            chat(recipient(w, &c, Some("123@lid"), None, &[])),
+            chat(recipient(w, &c.users, Some("123@lid"), None, &[])),
             "123@lid"
         );
-        assert!(chat(recipient(w, &c, Some("12"), None, &[])).starts_with("Error:"));
+        assert!(chat(recipient(w, &c.users, Some("12"), None, &[])).starts_with("Error:"));
     }
 
     #[test]
@@ -748,17 +901,17 @@ mod tests {
             heard("35799@s.whatsapp.net", None, "Mom", 10),
         ];
         let w = Kind::WhatsApp;
-        let r = recipient(w, &c, Some("family"), None, &known).unwrap();
+        let r = recipient(w, &c.users, Some("family"), None, &known).unwrap();
         assert_eq!(
             (r.place.chat.as_str(), r.label.as_str()),
             ("g1@g.us", "Family")
         );
         assert_eq!(
-            chat(recipient(w, &c, Some("Mom"), None, &known)),
+            chat(recipient(w, &c.users, Some("Mom"), None, &known)),
             "35799@s.whatsapp.net",
             "a private chat by whom it is with"
         );
-        assert_eq!(chat(recipient(w, &c, Some("ada"), None, &known)), "1");
+        assert_eq!(chat(recipient(w, &c.users, Some("ada"), None, &known)), "1");
     }
 
     #[test]

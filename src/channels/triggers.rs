@@ -132,7 +132,11 @@ impl App {
                         "id": id.clone().unwrap_or_default(), "at": at,
                     }),
                     to_bot: true,
-                    quote: Quote::of(id.clone(), text.trim(), picture.as_ref().map(|p| p.name.as_str())),
+                    quote: Quote::of(
+                        id.clone(),
+                        text.trim(),
+                        picture.as_ref().map(|p| p.name.as_str()),
+                    ),
                     place: Some(place.clone()),
                 })
             }
@@ -199,7 +203,9 @@ impl App {
             let q = self.msg_runs.waiting.entry(wf_id.to_owned()).or_default();
             if q.len() >= QUEUE {
                 q.pop_front();
-                eprintln!("oido: a message waiting for workflow {wf_id} was dropped: too many wait");
+                eprintln!(
+                    "oido: a message waiting for workflow {wf_id} was dropped: too many wait"
+                );
             }
             q.push_back(p);
             return true;
@@ -245,37 +251,43 @@ impl App {
         self.wf_jobs.insert(wf.id.clone(), Arc::clone(&cancel));
         let at = crate::guard::ask::Where::Workflow(wf.id.clone());
         let agent = m.agent.clone();
-        self.approve_unattended(&wf.clone(), &agent.clone(), at, Arc::clone(&cancel), move |app, refused| {
-            if let Some(why) = refused {
-                app.message_run_ended(&wf.id, &p, Err(why));
-                return;
-            }
-            let started = Started {
-                message: p.message.clone(),
-                outside: p.outside,
-            };
-            let (id, ended) = (wf.id.clone(), p.clone());
-            let launched = app.launch_flow_with(
-                &wf,
-                &agent,
-                &m.inputs,
-                Some(started),
-                &p.who,
-                None,
-                cancel,
-                move |app, record, _| {
-                    let result = match record.status {
-                        crate::workflow::RunStatus::Succeeded => Ok(record.output.clone()),
-                        crate::workflow::RunStatus::Stopped => Err("it was stopped".to_owned()),
-                        _ => Err(record.error.clone()),
-                    };
-                    app.message_run_ended(&id, &ended, result);
-                },
-            );
-            if let Err(why) = launched {
-                app.message_run_ended(&wf.id, &p, Err(why));
-            }
-        });
+        self.approve_unattended(
+            &wf.clone(),
+            &agent.clone(),
+            at,
+            Arc::clone(&cancel),
+            move |app, refused| {
+                if let Some(why) = refused {
+                    app.message_run_ended(&wf.id, &p, Err(why));
+                    return;
+                }
+                let started = Started {
+                    message: p.message.clone(),
+                    outside: p.outside,
+                };
+                let (id, ended) = (wf.id.clone(), p.clone());
+                let launched = app.launch_flow_with(
+                    &wf,
+                    &agent,
+                    &m.inputs,
+                    Some(started),
+                    &p.who,
+                    None,
+                    cancel,
+                    move |app, record, _| {
+                        let result = match record.status {
+                            crate::workflow::RunStatus::Succeeded => Ok(record.output.clone()),
+                            crate::workflow::RunStatus::Stopped => Err("it was stopped".to_owned()),
+                            _ => Err(record.error.clone()),
+                        };
+                        app.message_run_ended(&id, &ended, result);
+                    },
+                );
+                if let Err(why) = launched {
+                    app.message_run_ended(&wf.id, &p, Err(why));
+                }
+            },
+        );
     }
 
     /// A run for message `p` ended with its result, or why it failed: the reply goes back, and the
@@ -306,7 +318,11 @@ impl App {
     #[cfg(test)]
     pub(super) fn held_run_ended(&mut self, wf_id: &str) {
         self.wf_jobs.remove(wf_id);
-        let next = self.msg_runs.waiting.get_mut(wf_id).and_then(VecDeque::pop_front);
+        let next = self
+            .msg_runs
+            .waiting
+            .get_mut(wf_id)
+            .and_then(VecDeque::pop_front);
         if let Some(next) = next {
             self.start_or_wait(wf_id, next, crate::app::now());
         }
@@ -335,7 +351,8 @@ fn fits(m: &MessageTrigger, seen: &Seen) -> bool {
         return false;
     }
     if !m.chats.is_empty() {
-        let names = ["chat", "chat_name", "sender_name"].map(|k| msg[k].as_str().unwrap_or_default());
+        let names =
+            ["chat", "chat_name", "sender_name"].map(|k| msg[k].as_str().unwrap_or_default());
         let named = m.chats.iter().any(|c| {
             let c = c.trim().trim_start_matches('#');
             names
@@ -380,9 +397,18 @@ mod tests {
             when: "message.text.contains(\"invoice\")".into(),
             ..m.clone()
         };
-        assert!(fits(&all, &seen(false, false, false, "accounts", "an invoice")));
-        assert!(!fits(&all, &seen(false, false, false, "accounts", "lunch?")));
-        assert!(!fits(&all, &seen(false, false, false, "random", "an invoice")));
+        assert!(fits(
+            &all,
+            &seen(false, false, false, "accounts", "an invoice")
+        ));
+        assert!(!fits(
+            &all,
+            &seen(false, false, false, "accounts", "lunch?")
+        ));
+        assert!(!fits(
+            &all,
+            &seen(false, false, false, "random", "an invoice")
+        ));
         let mine = MessageTrigger {
             from: Senders::Trusted,
             ..m

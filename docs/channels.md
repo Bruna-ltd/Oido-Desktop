@@ -215,8 +215,9 @@ reach anyone.
 
 **Guard.** The sends act and leave the computer, so while outside text is in what the model sees
 (a web page, an untrusted person's message, a contact list, what `read_messages` read) they wait
-for your go-ahead. What a send says back is the app's own words, not outside text. Workflows and team members cannot use
-channel tools yet.
+for your go-ahead. What a send says back is the app's own words, not outside text. A workflow step can call
+`send_message` and `send_file` (see `docs/workflow-builder.md`, ADR-15); `list_contacts`,
+`read_messages` and team members cannot use channel tools yet.
 
 ## Message log
 

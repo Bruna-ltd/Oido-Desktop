@@ -16,9 +16,9 @@ mod mrkdwn;
 mod press;
 mod send;
 pub mod slack;
-pub mod triggers;
 pub mod telegram;
 pub mod tools;
+pub mod triggers;
 pub mod whatsapp;
 
 pub use log::Logged;
@@ -474,7 +474,7 @@ pub struct Channel {
     /// The held calls cards sent here answer by their code, by its number.
     holds: HashMap<u64, approve::Hold>,
     next_code: u64,
-    link: Option<Link>,
+    pub(crate) link: Option<Link>,
     /// The open database's folder, where a channel keeps a session of its own (WhatsApp);
     /// `None` for a database in memory.
     folder: Option<std::path::PathBuf>,
@@ -1952,8 +1952,14 @@ mod tests {
         app.list_workflow(&agent, &wf.id, true);
         app.workflows.push(wf);
         app.publish_workflow("w1").unwrap();
-        assert_eq!(app.listening_on("telegram", None), vec!["Invoices".to_owned()]);
-        assert!(app.listening_on("telegram", Some("w1")).is_empty(), "not itself");
+        assert_eq!(
+            app.listening_on("telegram", None),
+            vec!["Invoices".to_owned()]
+        );
+        assert!(
+            app.listening_on("telegram", Some("w1")).is_empty(),
+            "not itself"
+        );
         assert!(app.listening_on("slack", None).is_empty());
         let generation = app.channels.telegram.generation;
         let _ = said(&mut app);
@@ -1998,9 +2004,15 @@ mod tests {
         assert!(app.msg_runs.paused.is_empty());
         app.channel_heard(T, generation, vec![heard(ADA, "invoice y", now())]);
         assert!(app.msg_runs.paused.contains("w1"));
-        assert!(seen.recv().unwrap().contains("invoice y"), "the chat got it");
+        assert!(
+            seen.recv().unwrap().contains("invoice y"),
+            "the chat got it"
+        );
         app.publish_workflow("w1").unwrap();
-        assert!(app.msg_runs.paused.is_empty(), "publishing again turns it back on");
+        assert!(
+            app.msg_runs.paused.is_empty(),
+            "publishing again turns it back on"
+        );
 
         // One that hears every message only watches: it runs, and the chat still answers.
         if let Trigger::Message(m) = &mut app.workflows[0].definition.trigger {
@@ -2008,12 +2020,26 @@ mod tests {
         }
         app.publish_workflow("w1").unwrap();
         let _ = said(&mut app);
-        let runs = |app: &App| app.store.as_ref().unwrap().list_workflow_runs("w1", 100).unwrap().len();
+        let runs = |app: &App| {
+            app.store
+                .as_ref()
+                .unwrap()
+                .list_workflow_runs("w1", 100)
+                .unwrap()
+                .len()
+        };
         let before = runs(&app);
         app.channel_heard(T, generation, vec![heard(ADA, "invoice z", now())]);
-        assert!(seen.recv().unwrap().contains("invoice z"), "the chat got it");
+        assert!(
+            seen.recv().unwrap().contains("invoice z"),
+            "the chat got it"
+        );
         assert_eq!(runs(&app), before + 1, "and the workflow ran");
-        assert_eq!(said(&mut app), vec!["Watched, so me".to_owned()], "no reply from the run");
+        assert_eq!(
+            said(&mut app),
+            vec!["Watched, so me".to_owned()],
+            "no reply from the run"
+        );
     }
 
     #[test]

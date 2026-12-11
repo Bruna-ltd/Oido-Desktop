@@ -108,6 +108,8 @@ pub(crate) struct Prep {
     pub ask: Vec<String>,
     /// The MCP tools the workflow calls, each with how to reach its server.
     pub mcp: Vec<McpTool>,
+    /// The channels its steps send on (see [`crate::channels::tools::Reach`]).
+    pub channels: Vec<crate::channels::tools::Reach>,
     /// The workflows its `flow` steps run, those they run too, and so on.
     pub flows: Vec<Saved>,
     /// The team members its `delegate` steps hand tasks to.
@@ -540,6 +542,18 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
                 }
                 return done;
             }
+            if let Some((reach, tool)) = crate::channels::tools::reach_for(&p.channels, name) {
+                return match reach.call(tool, args, &p.shell_dir) {
+                    Ok(said) => ToolOutcome {
+                        value: Value::String(said),
+                        ..ToolOutcome::default()
+                    },
+                    Err(why) => ToolOutcome {
+                        error: Some(why),
+                        ..ToolOutcome::default()
+                    },
+                };
+            }
             if let Some(m) = p.mcp.iter().find(|m| m.name == name) {
                 // An extension's tool with fields answers with them; a server's answer that is JSON
                 // is read as JSON, so later steps can use its fields.
@@ -819,6 +833,7 @@ impl App {
             blocked: agent.blocked.clone(),
             ask: Vec::new(),
             mcp: Vec::new(),
+            channels: Vec::new(),
             flows: Vec::new(),
             crew: Vec::new(),
             outside: None,
@@ -861,10 +876,11 @@ impl App {
                 ));
             }
             if let crate::mcp::Transport::Channel(kind) = server.transport {
-                return Err(format!(
-                    "This workflow uses {name}, and {} tools cannot run in a workflow yet.",
-                    kind.title()
-                ));
+                let reach = self.channel_reach(kind, name)?;
+                if crate::channels::tools::reach_for(&prep.channels, name).is_none() {
+                    prep.channels.push(reach);
+                }
+                continue;
             }
             let account = if server.is_extension() {
                 match self
@@ -1276,7 +1292,10 @@ impl App {
             Some(sid) => crate::guard::ask::Where::Chat(sid.to_owned()),
             None => crate::guard::ask::Where::Workflow(wf.id.clone()),
         };
-        let prep = self.prep_run(def, Some(&wf.id), agent_id, at, &wf.name)?;
+        let mut prep = self.prep_run(def, Some(&wf.id), agent_id, at, &wf.name)?;
+        if let Some(s) = &started {
+            crate::channels::tools::bind(&mut prep.channels, &s.message);
+        }
         let record = RunRecord {
             id: new_id(),
             workflow_id: wf.id.clone(),
@@ -2510,6 +2529,66 @@ mod tests {
             .unwrap();
         assert!(why.contains("no MCP server offers"), "{why}");
         let _ = std::fs::remove_file(script);
+    }
+
+    #[test]
+    fn a_step_sends_on_a_channel_to_the_owner_and_only_sends_are_allowed() {
+        use crate::channels::{Link, Out, Paired};
+        let db = TempDb::new();
+        let (mut app, _seen) = app_with_server(&db, vec![]);
+        app.channels.telegram.bot = Some("oido_bot".into());
+        app.channels.telegram.users.push(Paired {
+            id: "42".into(),
+            name: "Ada".into(),
+            handle: None,
+            agent: None,
+            trusted: true,
+        });
+        app.rebuild_channel_servers();
+        let (tx, rx) = std::sync::mpsc::channel::<Out>();
+        let (told_tx, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for out in rx {
+                if let Out::Tell { to, text, reply } = out {
+                    reply.answer(Ok(()));
+                    let _ = told_tx.send((to.chat, text));
+                }
+            }
+        });
+        app.channels.telegram.link = Some(Link::new(Arc::new(AtomicBool::new(false)), tx));
+        let step = |tool: &str| Step {
+            id: "tell".into(),
+            kind: "tool".into(),
+            tool: Some(tool.into()),
+            args: json!({"text": "Done."}).as_object().cloned(),
+            ..Step::default()
+        };
+        save_workflow(
+            &mut app,
+            vec![step("mcp__telegram__send_message")],
+            json!({}),
+        );
+        app.go(Route::Workflows);
+        app.run_open_workflow();
+        let run = &app.wf_runs[0];
+        assert_eq!(run.status, RunStatus::Succeeded, "{}", run.error);
+        assert_eq!(
+            told.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap(),
+            ("42".to_owned(), "Done.".to_owned())
+        );
+
+        let w = save_workflow(
+            &mut app,
+            vec![step("mcp__telegram__list_contacts")],
+            json!({}),
+        );
+        let me = app.current().unwrap().id.clone();
+        let why = app
+            .prepare_flow(&me, Some(&w.id), &w.definition)
+            .err()
+            .unwrap();
+        assert!(why.contains("cannot run in a workflow yet"), "{why}");
     }
 
     #[test]

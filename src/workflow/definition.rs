@@ -728,8 +728,9 @@ impl Check<'_> {
             ));
         }
         if m.chats.len() > MAX_CHATS || m.chats.iter().any(|c| c.trim().is_empty()) {
-            self.bad
-                .push(format!("trigger: name up to {MAX_CHATS} chats, none of them empty"));
+            self.bad.push(format!(
+                "trigger: name up to {MAX_CHATS} chats, none of them empty"
+            ));
         }
         if !m.when.trim().is_empty()
             && let Err(why) = expr::check(&[MESSAGE], &m.when)
@@ -755,11 +756,8 @@ impl Check<'_> {
                 .push(format!("{at}: the reply fields must have different names"));
         }
         for f in s.reply.iter().filter(|f| f.kind == FieldKind::Choice) {
-            let distinct: BTreeSet<String> = f
-                .options
-                .iter()
-                .map(|o| o.trim().to_lowercase())
-                .collect();
+            let distinct: BTreeSet<String> =
+                f.options.iter().map(|o| o.trim().to_lowercase()).collect();
             if f.options.is_empty()
                 || f.options.len() > MAX_OPTIONS
                 || distinct.len() != f.options.len()
@@ -1565,8 +1563,10 @@ mod tests {
         let step = |v: Value| serde_json::from_value::<Definition>(json!({"steps": [v]})).unwrap();
         let reply = json!([{"name": "total", "kind": "number"}]);
         let agent = |background: bool| {
-            step(json!({"id": "a", "kind": "tool", "tool": "delegate", "reply": reply,
-                        "args": {"agent": "Ann", "task": "t", "background": background}}))
+            step(
+                json!({"id": "a", "kind": "tool", "tool": "delegate", "reply": reply,
+                        "args": {"agent": "Ann", "task": "t", "background": background}}),
+            )
         };
         assert!(validate(&agent(false)).is_ok());
         let why = validate(&agent(true)).unwrap_err().join(" ");
@@ -1583,11 +1583,18 @@ mod tests {
         let got = map(json!({"n": "number", "due": "text?", "p": ["low", "high"]})).unwrap();
         let by = |n: &str| got.iter().find(|f| f.name == n).unwrap();
         assert_eq!((by("n").kind, by("n").optional), (FieldKind::Number, false));
-        assert_eq!((by("due").kind, by("due").optional), (FieldKind::Text, true));
+        assert_eq!(
+            (by("due").kind, by("due").optional),
+            (FieldKind::Text, true)
+        );
         assert_eq!(by("p").kind, FieldKind::Choice);
         assert_eq!(by("p").options, ["low", "high"]);
         assert!(map(json!({"x": "date"})).unwrap_err().contains("yes_no"));
-        assert!(map(json!({"x": ["a", "A"]})).unwrap_err().contains("different"));
+        assert!(
+            map(json!({"x": ["a", "A"]}))
+                .unwrap_err()
+                .contains("different")
+        );
         assert!(map(json!({"x": 3})).is_err());
         let back = fields_of_map(&map_of_fields(&got)).unwrap();
         assert_eq!(back, got);
@@ -1605,7 +1612,10 @@ mod tests {
         let Trigger::Message(m) = &d.trigger else {
             panic!("{:?}", d.trigger)
         };
-        assert_eq!((m.from, m.heard, m.reply), (Senders::Anyone, Heard::All, true));
+        assert_eq!(
+            (m.from, m.heard, m.reply),
+            (Senders::Anyone, Heard::All, true)
+        );
         assert!(validate(&d).is_ok(), "{:?}", validate(&d));
         let back: Definition = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
         assert_eq!(back, d);
@@ -1639,12 +1649,24 @@ mod tests {
         let why = validate(&with(msg, "message")).unwrap_err().join(" ");
         assert!(why.contains("started the run"), "{why}");
         // Without the trigger, `message` is a name like any other.
-        assert!(validate(&serde_json::from_value::<Definition>(json!({"steps": [
-            {"id": "a", "kind": "code", "script": "1", "bind": "message"}
-        ]})).unwrap()).is_ok());
-        let bad = with(json!({"message": {"channel": "irc", "when": "message.("}}), "n");
+        assert!(
+            validate(
+                &serde_json::from_value::<Definition>(json!({"steps": [
+                    {"id": "a", "kind": "code", "script": "1", "bind": "message"}
+                ]}))
+                .unwrap()
+            )
+            .is_ok()
+        );
+        let bad = with(
+            json!({"message": {"channel": "irc", "when": "message.("}}),
+            "n",
+        );
         let why = validate(&bad).unwrap_err().join(" ");
-        assert!(why.contains("\"irc\" is not a channel") && why.contains("when"), "{why}");
+        assert!(
+            why.contains("\"irc\" is not a channel") && why.contains("when"),
+            "{why}"
+        );
     }
 
     #[test]

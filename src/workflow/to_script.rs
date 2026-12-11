@@ -647,7 +647,10 @@ mod tests {
             crate::workflow::script::parse_problems(&src).is_empty(),
             "{src}"
         );
-        assert!(src.contains(r#"generate("Rate", (), #{ n: "number", p: ["a", "b"] })"#), "{src}");
+        assert!(
+            src.contains(r#"generate("Rate", (), #{ n: "number", p: ["a", "b"] })"#),
+            "{src}"
+        );
         assert!(src.contains(r#"reply: #{ due: "text?" }"#), "{src}");
     }
 

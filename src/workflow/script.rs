@@ -667,7 +667,9 @@ impl Dispatch<'_, '_> {
                         }
                         fields
                     }
-                    Some(_) => return Err("reply is a map of fields: #{ total: \"number\" }".to_owned()),
+                    Some(_) => {
+                        return Err("reply is a map of fields: #{ total: \"number\" }".to_owned());
+                    }
                     None => Vec::new(),
                 };
                 let args = &args;
@@ -1094,7 +1096,9 @@ mod tests {
         let model = |_: &str, _: &str| -> engine::Answer { Ok((String::new(), Usage::default())) };
         let seen = std::sync::Mutex::new(Vec::new());
         let tool = |_: &str, a: &Value, outside: Option<&str>| {
-            seen.lock().unwrap_or_else(|e| e.into_inner()).push(outside.map(str::to_owned));
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(outside.map(str::to_owned));
             ToolOutcome {
                 value: json!({"stdout": a["command"]}),
                 ..ToolOutcome::default()
@@ -1132,7 +1136,11 @@ mod tests {
         assert_eq!(out.output, "7 high true 5");
         let (_, args, _) = &seen[0];
         assert!(args.get("reply").is_none(), "{args}");
-        assert!(args["task"].as_str().is_some_and(|t| t.contains("- total: a number")));
+        assert!(
+            args["task"]
+                .as_str()
+                .is_some_and(|t| t.contains("- total: a number"))
+        );
         let (out, _) = go(r#"generate("x", (), #{ a: "date" })"#, json!({}));
         let Ending::Failed { error, .. } = &out.ending else {
             panic!("{:?}", out.ending)

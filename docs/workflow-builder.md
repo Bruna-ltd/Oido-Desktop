@@ -881,6 +881,27 @@ trailing `?` means optional. The same map on `delegate(#{agent, task, reply})`. 
 - Nested objects as a field kind (`of` already holds what was *found* for the editor; asking for
   them is a later step if lists of text prove too thin).
 
+## Channel sends from steps (ADR-15)
+
+A step can call a connected channel's `send_message` or `send_file` (`mcp__telegram__send_message`),
+like any MCP tool. `list_contacts` and `read_messages` are refused before the run starts, for now.
+
+- **Taken at the start, not asked of the app.** When a run starts, `prepare_flow` copies what each
+  channel it uses needs: the paired people, recent chats from the log (so `to` can name one by its
+  title), the sign-in, and the channel's outbox. The run's worker sends from that copy
+  (`channels::tools::Reach`), with no access to the app or the database. Asking the UI thread for
+  each call would need a second request-and-answer path and could block. The cost is that someone
+  paired or unpaired mid-run is not seen until the next run. If the bot stops, the send fails as
+  the step's error: "the Telegram bot stopped".
+- **One set of rules for `to`.** Chats and steps use the same recipient lookup and the same checks
+  for messages and files.
+- **`to` left out.** In a run started by a message, it means whoever sent that message on that
+  channel. Otherwise it means the one paired person marked as trusted, as in chats.
+- **No extra permission.** As with other MCP tools, the agent does not need to have been given the
+  channel's tools. The approval before the run covers them. The chat-only rule ("reaches only the
+  person you talk to") does not apply, since no chat is involved. A file is looked for in the
+  agent's working folder, and the guard's blocked places apply to it.
+
 ## Phases (ADR-13, ADR-14)
 
 | | What | Proof |

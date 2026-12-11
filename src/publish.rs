@@ -289,11 +289,15 @@ mod tests {
         app.channels.telegram.bot = Some("oido_bot".into());
         app.publish_workflow(&id).unwrap();
         let agent = app.current().unwrap().id.clone();
-        let Some(Trigger::Message(live)) = app.workflows[0].live().map(|d| d.trigger.clone()) else {
+        let Some(Trigger::Message(live)) = app.workflows[0].live().map(|d| d.trigger.clone())
+        else {
             panic!("no message trigger went live");
         };
         assert_eq!(live.agent, agent, "it runs as one of the workflow's agents");
-        assert!(app.schedules.is_empty(), "a message trigger makes no schedule");
+        assert!(
+            app.schedules.is_empty(),
+            "a message trigger makes no schedule"
+        );
 
         // A trigger a newer Oido wrote is kept, and not published.
         app.workflows[0].definition.trigger = Trigger::Newer(serde_json::json!({"webhook": {}}));

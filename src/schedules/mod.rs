@@ -296,12 +296,16 @@ impl App {
         let at = crate::guard::ask::Where::Chat(sid.to_owned());
         let stop = Arc::clone(&fired.cancel);
         let agent_id = s.agent_id.clone();
-        self.approve_unattended(&wf.clone(), &agent_id.clone(), at, stop, move |app, refused| {
-            match refused {
+        self.approve_unattended(
+            &wf.clone(),
+            &agent_id.clone(),
+            at,
+            stop,
+            move |app, refused| match refused {
                 None => app.start_fired(&wf, &agent_id, fired),
                 Some(told) => app.fail_fired(&wf.id, &fired, &told),
-            }
-        });
+            },
+        );
     }
 
     /// Asks once, at `at` and where the agent's approvals go, before an unattended run of `wf` by

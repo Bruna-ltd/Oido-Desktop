@@ -10,8 +10,8 @@ use serde_json::{Map, Value};
 use super::cond::{self, Op};
 use super::definition::{
     Branch, CODE, CONTINUE, Case, DECIDE, Definition, FLOW, FOR_EACH, Field, FieldKind, GENERATE,
-    IF, Input, PARALLEL, SET, STEP_TOOLS, SWITCH, Step, TOOL, TRY, Trigger, WAIT, WHILE, each_step,
-    MESSAGE_CHANNELS, MessageTrigger, plain, retried_alone, validate,
+    IF, Input, MESSAGE_CHANNELS, MessageTrigger, PARALLEL, SET, STEP_TOOLS, SWITCH, Step, TOOL,
+    TRY, Trigger, WAIT, WHILE, each_step, plain, retried_alone, validate,
 };
 use super::{Published, Saved};
 use crate::schedules::form::TimingForm;
@@ -787,11 +787,7 @@ impl Node {
             }
             GENERATE => {
                 n.set_field("instruction", text(&s.instruction));
-                n.reply = s
-                    .reply
-                    .iter()
-                    .map(ReplyRow::of)
-                    .collect();
+                n.reply = s.reply.iter().map(ReplyRow::of).collect();
             }
             DECIDE => {
                 n.set_field("question", text(&s.question));
@@ -3326,7 +3322,9 @@ mod tests {
         e.trigger.message.heard = Heard::All;
         e.trigger.chats = TextEdit::new(" C1 \n\n#general ");
         e.trigger.when = TextEdit::new(" message.text.len() > 3 ");
-        e.trigger.inputs.insert("folder".into(), TextEdit::new("inbox"));
+        e.trigger
+            .inputs
+            .insert("folder".into(), TextEdit::new("inbox"));
         let def = e.definition().unwrap();
         let Trigger::Message(m) = &def.trigger else {
             panic!("not a message trigger: {:?}", def.trigger);

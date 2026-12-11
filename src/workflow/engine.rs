@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 
 use super::definition::{
     CODE, CONTINUE, DECIDE, DEFAULT_ROUNDS, Definition, FLOW, FOR_EACH, Field, FieldKind, GENERATE,
-    IF, INLINE_WAIT, MESSAGE, MAX_FLOW_DEPTH, MAX_ROUNDS, PARALLEL, SET, SWITCH, Step, TOOL, TRY, WAIT,
-    WHILE, bound_in, branch, case_branch, child, describe, reads, retried_alone,
+    IF, INLINE_WAIT, MAX_FLOW_DEPTH, MAX_ROUNDS, MESSAGE, PARALLEL, SET, SWITCH, Step, TOOL, TRY,
+    WAIT, WHILE, bound_in, branch, case_branch, child, describe, reads, retried_alone,
 };
 use super::expr::Evaluator;
 use super::pause::{Decision, Frame, Snapshot, intern, span, unix_now};
@@ -2020,7 +2020,10 @@ mod tests {
         let tools = fakes.tools.borrow();
         let task = tools[0].1["task"].as_str().unwrap();
         assert!(task.starts_with("Total the invoices"), "{task}");
-        assert!(task.contains("- total: a number") && task.ends_with("these fields."), "{task}");
+        assert!(
+            task.contains("- total: a number") && task.ends_with("these fields."),
+            "{task}"
+        );
         assert_eq!(tools[1].1["command"], "echo 42 EUR");
         drop(tools);
         // It answers in prose: the agent runs once, and a shaping call takes the fields out.
@@ -2066,14 +2069,20 @@ mod tests {
             flow: &flow,
             progress: None,
         };
-        for (outside, want) in [(None, None), (Some("a stranger's message"), Some("a stranger's message"))] {
+        for (outside, want) in [
+            (None, None),
+            (Some("a stranger's message"), Some("a stranger's message")),
+        ] {
             let started = Started {
                 message: json!({"text": "hi there"}),
                 outside,
             };
             let out = execute_with(&d, &json!({}), Some(&started), &env);
             assert_eq!(out.ending, Ending::Succeeded, "{:?}", out.ending);
-            assert_eq!(fakes.tools.borrow().last().unwrap().1["command"], "echo 'hi there'");
+            assert_eq!(
+                fakes.tools.borrow().last().unwrap().1["command"],
+                "echo 'hi there'"
+            );
             assert_eq!(fakes.outside.borrow().last().unwrap().as_deref(), want);
         }
     }
@@ -2096,13 +2105,21 @@ mod tests {
             kind: FieldKind::Number,
             ..Field::default()
         }];
-        assert!(read_reply(r#"{"n": null}"#, &num).unwrap_err().contains("missing"));
+        assert!(
+            read_reply(r#"{"n": null}"#, &num)
+                .unwrap_err()
+                .contains("missing")
+        );
         for odd in ["0x1A", "1e999", "NaN", "inf"] {
-            assert!(read_reply(&format!(r#"{{"n": "{odd}"}}"#), &num).is_err(), "{odd}");
+            assert!(
+                read_reply(&format!(r#"{{"n": "{odd}"}}"#), &num).is_err(),
+                "{odd}"
+            );
         }
-        assert!(shaped_message("m", &fields).contains(
-            "- priority: exactly one of [\"Low\",\"Urgent\"] (a JSON string)"
-        ));
+        assert!(
+            shaped_message("m", &fields)
+                .contains("- priority: exactly one of [\"Low\",\"Urgent\"] (a JSON string)")
+        );
         assert!(shaped_message("m", &fields).contains("- due: text (a JSON string), or null"));
     }
 

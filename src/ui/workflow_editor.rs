@@ -852,7 +852,11 @@ fn trigger_form(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
     use crate::workflow::definition::{Heard, MESSAGE_CHANNELS, Senders};
     let c = &k.c;
     let t = &ed.trigger;
-    let kinds = [TriggerKind::Manual, TriggerKind::Schedule, TriggerKind::Message];
+    let kinds = [
+        TriggerKind::Manual,
+        TriggerKind::Schedule,
+        TriggerKind::Message,
+    ];
     let mut out = col()
         .w_full()
         .gap(14.0)
@@ -932,8 +936,9 @@ fn trigger_form(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
                 k,
                 layer,
                 |s, picked| {
-                    if let Some(kind) =
-                        crate::channels::Kind::ALL.into_iter().find(|k| k.title() == picked)
+                    if let Some(kind) = crate::channels::Kind::ALL
+                        .into_iter()
+                        .find(|k| k.title() == picked)
                     {
                         s.editor_message_trigger(|m| m.channel = kind.as_str().to_owned());
                     }
@@ -1061,13 +1066,16 @@ fn trigger_form(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
                         Switch::new(m.reply)
                             .label(label)
                             .hide_label()
-                            .on_toggle(|s: &mut App| s.editor_message_trigger(|m| m.reply = !m.reply))
+                            .on_toggle(|s: &mut App| {
+                                s.editor_message_trigger(|m| m.reply = !m.reply)
+                            })
                             .build(k)
                             .key("wfe-trigger-reply"),
                     )
                     .child(text(label).font(k.ty.small).color(c.text_muted)),
             );
-            if m.chats.is_empty() && t.chats.text.trim().is_empty() && t.when.text.trim().is_empty() {
+            if m.chats.is_empty() && t.chats.text.trim().is_empty() && t.when.text.trim().is_empty()
+            {
                 out = out.child(
                     text(format!(
                         "Every message to the bot on {} from {} will run this instead of reaching the chat.",
@@ -2219,16 +2227,18 @@ fn reply_fields(at: &Loc, n: &Node, key: &str, s: &App, k: &Kit, layer: &mut Vec
                         1,
                         None,
                         k,
-                        move |s: &mut App| {
-                            s.editor_text(&Target::ReplyOptions(opts_at.clone(), i))
-                        },
+                        move |s: &mut App| s.editor_text(&Target::ReplyOptions(opts_at.clone(), i)),
                     ))
                 }))
                 .child(
                     row()
                         .center_y()
                         .gap(6.0)
-                        .pt(if row_.kind == FieldKind::Choice { 18.0 } else { 0.0 })
+                        .pt(if row_.kind == FieldKind::Choice {
+                            18.0
+                        } else {
+                            0.0
+                        })
                         .child(
                             Switch::new(row_.optional)
                                 .label(label)
