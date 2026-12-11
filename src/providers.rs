@@ -12,6 +12,20 @@ use crate::picker::{Group, PickerState};
 
 /// The id Studio gives a user-added server before it has a name; the form's slot for "new".
 pub const NEW_SERVER: &str = "llama-server:new";
+/// The form's slot for a new System One server: one that answers typed questions (Cloudflare's
+/// clef shape) instead of chatting. Its id says its kind, as a chat server's does.
+pub const NEW_SYSTEM_ONE: &str = "systemone:new";
+const SYSTEM_ONE: &str = "systemone:";
+
+/// Whether `id` is a person's own System One server.
+pub fn is_system_one(id: &str) -> bool {
+    id.starts_with(SYSTEM_ONE)
+}
+
+/// Whether `id` is the form's slot for a server not yet added, of either kind.
+pub fn is_new_server(id: &str) -> bool {
+    id == NEW_SERVER || id == NEW_SYSTEM_ONE
+}
 
 /// How a provider is asked: with its own API key, or with a subscription (Claude Pro/Max, or a
 /// ChatGPT plan).
@@ -88,7 +102,7 @@ pub const CODEX: &str = "codex";
 
 /// Whether a provider's models can run an agent's chat, and so are listed, refreshed and picked.
 pub fn serves_chat(id: &str) -> bool {
-    id != TYPESAFE
+    id != TYPESAFE && !is_system_one(id)
 }
 
 const BUILT_IN: [(&str, &str, &str); 11] = [
@@ -220,6 +234,21 @@ impl Providers {
 
 /// Users paste whatever the endpoint page shows (often the full `/v1/chat/completions` URL).
 /// Reduce it to the `/v1` root the backend appends `/models` and `/chat/completions` onto.
+/// Server `id`'s URL from what was typed: a chat server's as [`normalize_server_url`] makes it, a
+/// System One server's as given (it is posted to as it is), with a scheme.
+pub fn server_url(id: &str, raw: &str) -> String {
+    if !is_system_one(id) {
+        return normalize_server_url(raw);
+    }
+    let url = raw.trim().trim_end_matches('/');
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        url.to_owned()
+    } else {
+        format!("http://{url}")
+    }
+}
+
 pub fn normalize_server_url(raw: &str) -> String {
     let mut url = raw.trim().trim_end_matches('/').to_owned();
     let lower = url.to_ascii_lowercase();
@@ -287,7 +316,7 @@ impl Providers {
     pub fn groups(&self) -> Vec<Group> {
         self.list
             .iter()
-            .filter(|p| p.connected)
+            .filter(|p| p.connected && serves_chat(&p.id))
             .filter_map(|p| {
                 let models = self.models.get(&p.id)?.models.clone();
                 (!models.is_empty()).then(|| Group {
@@ -326,6 +355,10 @@ impl Providers {
 
     /// Whether a connected provider's list is old enough to ask again. Offline, the saved one stays.
     pub fn is_stale(&self, id: &str, now: i64) -> bool {
+        if is_system_one(id) {
+            // What it runs decides its tools: asked again only while that is not known.
+            return self.models.get(id).is_none_or(|m| m.models.is_empty());
+        }
         if !serves_chat(id) {
             return false;
         }
@@ -375,7 +408,7 @@ impl Providers {
         self.code = TextEdit::new("");
         self.open = Some(id.to_owned());
         // The first field takes focus, as Studio's `autoFocus` does.
-        if id == NEW_SERVER || custom {
+        if is_new_server(id) || custom {
             self.name.focused = true;
         } else {
             self.key.focused = true;
@@ -388,7 +421,7 @@ impl Providers {
 
     pub fn can_save(&self, id: &str) -> bool {
         let (name, url) = (self.name.text.trim(), self.url.text.trim());
-        if id == NEW_SERVER {
+        if is_new_server(id) {
             !name.is_empty() && !url.is_empty()
         } else {
             !name.is_empty() || !url.is_empty() || !self.key.text.trim().is_empty()
@@ -433,12 +466,14 @@ impl Providers {
         self.error = Some(why);
     }
 
-    /// The id a server named `name` would get: its slug, made unique among the saved ones.
-    pub fn new_server_id(&self, name: &str) -> String {
+    /// The id a server named `name` would get from form slot `new` ([`NEW_SERVER`] or
+    /// [`NEW_SYSTEM_ONE`], which gives its kind): its slug, made unique among the saved ones.
+    pub fn new_server_id(&self, new: &str, name: &str) -> String {
+        let kind = new.strip_suffix("new").unwrap_or("llama-server:");
         let slug = slug(name.trim());
-        let id = format!("llama-server:{slug}");
+        let id = format!("{kind}{slug}");
         if slug.is_empty() || self.get(&id).is_some() {
-            format!("llama-server:{slug}-{}", self.list.len())
+            format!("{kind}{slug}-{}", self.list.len())
         } else {
             id
         }
@@ -454,15 +489,15 @@ impl Providers {
             self.name.text.trim().to_owned(),
             self.url.text.trim().to_owned(),
         );
-        let saved = if id == NEW_SERVER {
-            let id = self.new_server_id(&name);
+        let saved = if is_new_server(id) {
+            let id = self.new_server_id(id, &name);
             self.list.push(Provider {
                 id: id.clone(),
                 label: name,
                 color: SERVER_COLOR,
                 connected: true,
                 key_masked: None,
-                base_url: Some(normalize_server_url(&url)),
+                base_url: Some(server_url(&id, &url)),
                 custom: true,
                 auth: ProviderAuth::ApiKey,
             });
@@ -473,7 +508,7 @@ impl Providers {
                 p.label = name;
             }
             if !url.is_empty() {
-                p.base_url = Some(normalize_server_url(&url));
+                p.base_url = Some(server_url(id, &url));
             }
             (id.to_owned(), false)
         };
@@ -730,6 +765,35 @@ mod tests {
         assert_eq!(s.base_url.as_deref(), Some("http://box.local:9000/v1"));
         p.disconnect("llama-server:my-box");
         assert!(p.get("llama-server:my-box").is_none());
+    }
+
+    #[test]
+    fn a_system_one_server_keeps_its_url_as_typed_and_serves_no_chat() {
+        let mut p = init();
+        p.toggle(NEW_SYSTEM_ONE);
+        p.name = TextEdit::new("Bruna");
+        p.url = TextEdit::new("https://ai.example.com/e/oido/v1/run/");
+        assert_eq!(
+            p.save_server(NEW_SYSTEM_ONE),
+            Some(("systemone:bruna".to_owned(), true))
+        );
+        let s = p.get("systemone:bruna").unwrap();
+        assert_eq!(
+            s.base_url.as_deref(),
+            Some("https://ai.example.com/e/oido/v1/run")
+        );
+        assert!(s.custom && is_system_one(&s.id) && !serves_chat(&s.id));
+        assert!(serves_chat("llama-server:bruna"));
+        assert!(p.is_stale("systemone:bruna", 0), "not known what it runs");
+        let job = |id: &str, name: &str| ModelInfo {
+            id: id.into(),
+            name: name.into(),
+            caps: Default::default(),
+            context: None,
+        };
+        p.set_models("systemone:bruna", vec![job("clef", "questions")], 0);
+        assert!(!p.is_stale("systemone:bruna", 1_000_000), "known, kept");
+        assert_eq!(p.new_server_id(NEW_SERVER, "Bruna"), "llama-server:bruna");
     }
 
     fn waiting(id: &str, cancel: &Arc<AtomicBool>) -> SigningIn {

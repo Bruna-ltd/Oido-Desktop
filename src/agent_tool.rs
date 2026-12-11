@@ -573,12 +573,14 @@ impl App {
             "Every agent has these tools, without choosing them: {}",
             own.join("; ")
         ));
-        if self.typesafe_connected() {
-            let typesafe: Vec<String> = crate::typesafe::specs()
-                .into_iter()
-                .map(|t| t.name)
-                .chain([crate::connector::jev::NAME.to_owned()])
-                .collect();
+        let answerers = self.answerers();
+        let typesafe: Vec<String> = crate::typesafe::specs()
+            .into_iter()
+            .map(|t| t.name)
+            .chain([crate::connector::jev::NAME.to_owned()])
+            .filter(|n| answerers.can(n))
+            .collect();
+        if !typesafe.is_empty() {
             out.push(format!(
                 "TypeSafe tools that can be given: {}",
                 typesafe.join(", ")

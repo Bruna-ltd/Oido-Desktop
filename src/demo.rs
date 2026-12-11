@@ -2064,6 +2064,10 @@ pub static SCENES: &[Scene] = &[
         s.route = Route::Providers;
         s.providers.toggle(NEW_SERVER);
     }),
+    ("system-one-form", |s| {
+        s.route = Route::Providers;
+        s.providers.toggle(crate::providers::NEW_SYSTEM_ONE);
+    }),
     ("models", |s| {
         demo_models(s);
         s.route = Route::Providers;

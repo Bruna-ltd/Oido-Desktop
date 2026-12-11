@@ -481,7 +481,7 @@ impl App {
         let mut tools = crate::delegate::tools_for(
             agent,
             &skills,
-            self.typesafe_connected(),
+            self.answerers(),
             &crate::mcp::specs(&self.mcp.servers),
         );
         self.without_memory_off(&mut tools);
@@ -1028,15 +1028,15 @@ impl App {
         }
         // Found before the chat is borrowed. Only a tool this call offered counts: a name copied
         // from earlier in the chat, or one another agent has, is refused like a made-up one. A
-        // TypeSafe tool while TypeSafe is off goes on to be refused saying so, without running.
+        // TypeSafe tool no one can answer now goes on to be refused saying so, without running.
         let offered = self.live.get(sid).and_then(|l| l.request.as_ref());
-        let typesafe_off = !self.typesafe_connected();
+        let answerers = self.answerers();
         let known_calls: Vec<bool> = calls
             .iter()
             .map(|c| match offered {
                 Some(request) => {
                     request.tools.iter().any(|t| t.name == c.name)
-                        || typesafe_off && crate::tools::needs_typesafe(&c.name)
+                        || crate::tools::needs_typesafe(&c.name) && !answerers.can(&c.name)
                 }
                 None => self.tool_known(&c.name),
             })
@@ -1683,20 +1683,80 @@ impl App {
             .is_some_and(|p| p.connected)
     }
 
-    /// The agent put a question to TypeSafe: it is asked in the background like a command, so the
-    /// answer goes back to the agent when it arrives. Always handles the call, even to refuse it.
-    fn start_typesafe_call(&mut self, sid: &str, call_id: &str, name: &str, args: &str) {
-        let key = match (&self.store, self.typesafe_connected()) {
-            (Some(db), true) => db
-                .provider_key(crate::providers::TYPESAFE)
-                .map_err(|e| e.to_string())
-                .and_then(|k| k.ok_or_else(|| "TypeSafe has no saved key.".to_owned())),
-            _ => Err("TypeSafe is not connected.".to_owned()),
+    /// What the connected System One backends can answer, without reading keys: what tools can
+    /// be offered.
+    pub fn answerers(&self) -> crate::typesafe::Answerers {
+        crate::typesafe::Answerers {
+            typesafe: self.typesafe_connected(),
+            questions: self.system_one_with(crate::typesafe::QUESTIONS).is_some(),
+            fields: self.system_one_with(crate::typesafe::FIELDS).is_some(),
+        }
+    }
+
+    /// The first connected System One server with a model for `family` (`questions` or
+    /// `fields`, saved as the model's name when it was checked), and that model's id.
+    fn system_one_with(&self, family: &str) -> Option<(&crate::providers::Provider, &str)> {
+        self.providers
+            .list
+            .iter()
+            .filter(|p| p.connected && crate::providers::is_system_one(&p.id))
+            .find_map(|p| {
+                let m = self.providers.models.get(&p.id)?;
+                let model = m.models.iter().find(|i| i.name == family)?;
+                Some((p, model.id.as_str()))
+            })
+    }
+
+    /// The connected System One backends with their keys, read from the keyring. TypeSafe
+    /// connected without a saved key counts as not connected.
+    pub fn backends(&self) -> Result<crate::typesafe::Backends, String> {
+        use crate::typesafe::Backend;
+        let db = self
+            .store
+            .as_ref()
+            .ok_or("there is no database to read the keys from")?;
+        let key = |id: &str| {
+            db.provider_key(id)
+                .map_err(|e| format!("the key could not be read: {e}"))
         };
-        let key = match key {
-            Ok(key) => key,
+        let typesafe = match self.typesafe_connected() {
+            true => key(crate::providers::TYPESAFE)?
+                .map(|k| Backend::typesafe(crate::typesafe::BASE, &k)),
+            false => None,
+        };
+        let server = |family: &str| -> Result<Option<Backend>, String> {
+            let Some((p, model)) = self.system_one_with(family) else {
+                return Ok(None);
+            };
+            let k = key(&p.id)?;
+            let url = p.base_url.as_deref().unwrap_or_default();
+            let k = k.as_deref().map_or("", String::as_str);
+            Ok(Some(Backend::server(url, k, &p.label, model)))
+        };
+        Ok(crate::typesafe::Backends {
+            typesafe,
+            questions: server(crate::typesafe::QUESTIONS)?,
+            fields: server(crate::typesafe::FIELDS)?,
+        })
+    }
+
+    /// Who answers System One tool `name` now, or why no one can, for the agent.
+    pub fn backend_for(&self, name: &str) -> Result<crate::typesafe::Backend, String> {
+        self.backends()?
+            .for_tool(name)
+            .cloned()
+            .ok_or_else(|| crate::typesafe::Answerers::why_not(name).to_owned())
+    }
+
+    /// The agent put a question to TypeSafe or a System One server: it is asked in the background
+    /// like a command, so the answer goes back to the agent when it arrives. Always handles the
+    /// call, even to refuse it.
+    fn start_typesafe_call(&mut self, sid: &str, call_id: &str, name: &str, args: &str) {
+        let to = match self.backend_for(name) {
+            Ok(to) => to,
             Err(why) => {
-                let told = format!("Error: {why} The person can connect it on the Providers page.");
+                let told =
+                    format!("Error: {why}. The person can connect one on the Providers page.");
                 self.resolve(sid, call_id, told, true);
                 self.start_next_command(sid);
                 return;
@@ -1712,15 +1772,12 @@ impl App {
             .map(std::path::PathBuf::from);
         self.spawn(
             move || {
-                let told = crate::typesafe::run(
-                    crate::typesafe::BASE,
-                    &key,
-                    root.as_deref(),
-                    &name,
-                    &args,
-                );
+                let told = crate::typesafe::run(&to, root.as_deref(), &name, &args);
                 if cancel.load(Ordering::Relaxed) {
-                    crate::command::Finish::Stopped("Stopped before TypeSafe answered.".into())
+                    crate::command::Finish::Stopped(format!(
+                        "Stopped before {} answered.",
+                        to.label
+                    ))
                 } else {
                     crate::command::Finish::Done(told)
                 }

@@ -22,6 +22,9 @@ pub enum Wire {
     /// `GET {base}/models` with a Bearer key, answering `{"models":[{"name":..}]}`. Those are
     /// System One models, not chat models: asking only proves the key works.
     TypeSafe,
+    /// A person's own System One server: it has no list, so it is posted one small clef question
+    /// at its URL as given (see [`check_system_one`]).
+    SystemOne,
     /// `GET {base}/models?client_version=..` with a ChatGPT plan's token, answering
     /// `{"models":[{"slug":..}]}`: the models the plan can run in Codex.
     Codex,
@@ -43,7 +46,11 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 pub fn endpoint(id: &str, custom: bool, base_url: Option<&str>) -> Option<Endpoint> {
     if custom {
         return base_url.map(|b| Endpoint {
-            wire: Wire::Server,
+            wire: if crate::providers::is_system_one(id) {
+                Wire::SystemOne
+            } else {
+                Wire::Server
+            },
             base: b.trim_end_matches('/').to_owned(),
         });
     }
@@ -109,6 +116,9 @@ pub fn fetch(ep: &Endpoint, credential: Option<&Credential>) -> Result<Vec<Model
         .http_status_as_error(false)
         .build()
         .into();
+    if ep.wire == Wire::SystemOne {
+        return check_system_one(&agent, ep, credential);
+    }
     let mut raws = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
@@ -189,7 +199,8 @@ pub struct Request {
 fn page_request(ep: &Endpoint, credential: Option<&Credential>, cursor: Option<&str>) -> Request {
     let mut headers = Vec::new();
     let url = match ep.wire {
-        Wire::OpenAi | Wire::Server | Wire::TypeSafe => {
+        // A System One server is never listed (see `fetch`).
+        Wire::OpenAi | Wire::Server | Wire::TypeSafe | Wire::SystemOne => {
             if let Some(c) = credential.filter(|c| !c.token().is_empty()) {
                 headers.push(("Authorization", format!("Bearer {}", c.token())));
             }
@@ -262,6 +273,125 @@ fn get(agent: &ureq::Agent, wire: Wire, req: &Request) -> Result<String, Error> 
     }
 }
 
+/// What a System One server is asked when connected, one per model it may run: tiny, so they
+/// cost next to nothing.
+const PROBES: [(&str, &str); 2] = [
+    (
+        crate::typesafe::CLEF,
+        r#"{"model":"clef","state":"hello","questions":{"q":{"type":"noul","instructions":"Is this a greeting?"}}}"#,
+    ),
+    (
+        crate::typesafe::CLAIRIC,
+        r#"{"model":"clairic","state":"hello","fields":{"greeting":{"type":"boolean"}}}"#,
+    ),
+];
+
+/// The System One models a server runs: from its `{url}/models` list when it has one (each
+/// entry's `family` is `questions` or `fields`, else its id starts `clef` or `clairic`), otherwise
+/// by asking it each of [`PROBES`]. A refused key or no answer at all is an error, and so is a
+/// server that runs neither.
+fn check_system_one(
+    agent: &ureq::Agent,
+    ep: &Endpoint,
+    credential: Option<&Credential>,
+) -> Result<Vec<ModelInfo>, Error> {
+    let auth = credential
+        .filter(|c| !c.token().is_empty())
+        .map(|c| format!("Bearer {}", c.token()));
+    let mut call = agent.get(&format!("{}/models", ep.base));
+    if let Some(a) = &auth {
+        call = call.header("Authorization", a.as_str());
+    }
+    let mut resp = call.call().map_err(|_| Error::Unreachable)?;
+    match resp.status().as_u16() {
+        401 | 403 => return Err(Error::Rejected),
+        200..=299 => {
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            let listed = system_one_models(&body);
+            if !listed.is_empty() {
+                return Ok(listed);
+            }
+        }
+        _ => {}
+    }
+    probe_system_one(agent, ep, credential)
+}
+
+/// A System One model as saved: its id, and its job (`questions` or `fields`) as its name.
+fn system_one_model(id: &str, family: &str) -> ModelInfo {
+    ModelInfo {
+        id: id.to_owned(),
+        name: family.to_owned(),
+        caps: Caps::default(),
+        context: None,
+    }
+}
+
+/// The clef and clairic models in a `{"data":[{"id","family"}]}` list.
+fn system_one_models(body: &str) -> Vec<ModelInfo> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    v.get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?;
+            let family = match m.get("family").and_then(Value::as_str) {
+                Some(f @ (crate::typesafe::QUESTIONS | crate::typesafe::FIELDS)) => f,
+                _ => crate::typesafe::family_of(id)?,
+            };
+            Some(system_one_model(id, family))
+        })
+        .collect()
+}
+
+/// Asks a System One server each of [`PROBES`] and lists the models that answered, each answer
+/// having `answers` (bare, or in Cloudflare's `result` wrapper).
+fn probe_system_one(
+    agent: &ureq::Agent,
+    ep: &Endpoint,
+    credential: Option<&Credential>,
+) -> Result<Vec<ModelInfo>, Error> {
+    let mut models = Vec::new();
+    let mut last = String::new();
+    for (model, probe) in PROBES {
+        let mut call = agent
+            .post(&ep.base)
+            .header("Content-Type", "application/json");
+        if let Some(c) = credential.filter(|c| !c.token().is_empty()) {
+            call = call.header("Authorization", &format!("Bearer {}", c.token()));
+        }
+        let mut resp = call.send(probe).map_err(|_| Error::Unreachable)?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|_| Error::Unreachable)?;
+        if matches!(status, 401 | 403) {
+            return Err(Error::Rejected);
+        }
+        let answered = (200..300).contains(&status)
+            && serde_json::from_str::<Value>(&body).is_ok_and(|v| {
+                v.get("answers")
+                    .or_else(|| v.pointer("/result/answers"))
+                    .is_some()
+            });
+        if answered {
+            models.extend(crate::typesafe::family_of(model).map(|f| system_one_model(model, f)));
+        } else {
+            last = format!("HTTP {status}");
+        }
+    }
+    if models.is_empty() {
+        return Err(Error::Unexpected(format!(
+            "it answered neither a clef question nor a clairic field, {last}"
+        )));
+    }
+    Ok(models)
+}
+
 /// One page of a list, and the cursor for the next, if there is one.
 fn parse_page(wire: Wire, body: &str) -> Result<(Vec<RawModel>, Option<String>), Error> {
     let v: Value = serde_json::from_str(body).map_err(|_| Error::Unexpected("not JSON".into()))?;
@@ -275,7 +405,7 @@ fn parse_page(wire: Wire, body: &str) -> Result<(Vec<RawModel>, Option<String>),
             list("data")?.iter().filter_map(openai_model).collect(),
             None,
         )),
-        Wire::TypeSafe => {
+        Wire::TypeSafe | Wire::SystemOne => {
             // The list must be there for the key to count as checked, but it is not for agents.
             list("models")?;
             Ok((Vec::new(), None))
@@ -472,6 +602,61 @@ mod tests {
             endpoint("typesafe", false, None).unwrap().wire,
             Wire::TypeSafe
         );
+    }
+
+    #[test]
+    fn a_system_one_server_is_read_from_its_list_or_else_asked() {
+        let ids = |got: Result<Vec<ModelInfo>, Error>| -> Vec<(String, String)> {
+            got.unwrap().into_iter().map(|m| (m.id, m.name)).collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let list = r#"{"data":[{"id":"clairic-flash","family":"fields"},{"id":"clef","family":"questions"},{"id":"decider","family":"questions"},{"id":"llama"}],"object":"list"}"#;
+        let (base, seen) = serve(vec![(200, list)]);
+        let ep = endpoint("systemone:mine", true, Some(&format!("{base}/v1/run"))).unwrap();
+        assert_eq!(ep.wire, Wire::SystemOne);
+        assert_eq!(
+            ids(fetch(&ep, Some(&Credential::key("k")))),
+            [
+                pair("clairic-flash", "fields"),
+                pair("clef", "questions"),
+                pair("decider", "questions")
+            ]
+        );
+        let request = seen.recv().unwrap();
+        assert!(request.starts_with("get /v1/run/models "), "{request}");
+        assert!(request.contains("authorization: bearer k"), "{request}");
+
+        let ok = r#"{"answers":{"q":{"type":"noul","noul":0.9}}}"#;
+        let (base, seen) = serve(vec![(404, "{}"), (200, ok), (422, "{}")]);
+        let ep = at(Wire::SystemOne, &format!("{base}/v1/run"));
+        assert_eq!(ids(fetch(&ep, None)), [pair("clef", "questions")]);
+        let _ = seen.recv().unwrap();
+        let probe = seen.recv().unwrap();
+        assert!(probe.starts_with("post /v1/run "), "{probe}");
+        assert!(probe.contains(r#""model":"clef""#), "{probe}");
+        assert!(seen.recv().unwrap().contains(r#""model":"clairic""#));
+
+        let (base, _) = serve(vec![
+            (200, r#"{"data":[]}"#),
+            (400, r#"{"error":"unknown model"}"#),
+            (200, r#"{"result":{"answers":{}},"success":true}"#),
+        ]);
+        let ep = at(Wire::SystemOne, &base);
+        assert_eq!(
+            ids(fetch(&ep, None)),
+            [pair("clairic", "fields")],
+            "Cloudflare's wrapper"
+        );
+        let (base, _) = serve(vec![(401, "{}")]);
+        assert_eq!(
+            fetch(&at(Wire::SystemOne, &base), None),
+            Err(Error::Rejected)
+        );
+        let (base, _) = serve(vec![(404, "{}"), (200, r#"{"data":[]}"#), (500, "{}")]);
+        assert!(matches!(
+            fetch(&at(Wire::SystemOne, &base), None),
+            Err(Error::Unexpected(_))
+        ));
     }
 
     #[test]

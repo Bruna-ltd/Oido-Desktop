@@ -172,8 +172,7 @@ impl App {
         self.spawn(
             move || {
                 crate::typesafe::probabilities(
-                    crate::typesafe::BASE,
-                    &key,
+                    &crate::typesafe::Backend::typesafe(crate::typesafe::BASE, &key),
                     text.as_str(),
                     &QUESTIONS[..asked],
                     SCORE_WAIT,

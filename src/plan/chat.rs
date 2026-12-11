@@ -253,8 +253,7 @@ fn decide(s: &Setup, store: &Store) -> bool {
         return true;
     }
     match typesafe::probability(
-        typesafe::BASE,
-        s.key,
+        &typesafe::Backend::typesafe(typesafe::BASE, s.key),
         s.message,
         MULTI_STEP_QUESTION,
         TIMEOUT,

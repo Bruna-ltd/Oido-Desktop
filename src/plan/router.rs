@@ -202,7 +202,12 @@ fn parse(body: &str) -> Result<Answers, String> {
 /// it or retries, and does not treat it as "clarify". Blocks on the network, so call it from a
 /// worker thread.
 pub fn classify(base: &str, key: &str, turn: &Turn) -> Result<Handler, String> {
-    let body = typesafe::systemone(base, key, &request(turn), false, TIMEOUT)?;
+    let body = typesafe::systemone(
+        &typesafe::Backend::typesafe(base, key),
+        &request(turn),
+        false,
+        TIMEOUT,
+    )?;
     Ok(route(turn, &parse(&body)?))
 }
 

@@ -95,10 +95,10 @@ fn notifier(sid: String, id: String) -> impl Fn(Note) {
 pub fn tools_for(
     agent: &Agent,
     skills: &[crate::skills::Skill],
-    typesafe: bool,
+    answerers: crate::typesafe::Answerers,
     mcp: &[ToolSpec],
 ) -> Vec<ToolSpec> {
-    let mut all = tools::offered(&agent.tools, typesafe, mcp);
+    let mut all = tools::offered(&agent.tools, answerers, mcp);
     let mut skills = skills.to_vec();
     for s in crate::skills::built_in_for(&all) {
         if !skills.iter().any(|c| c.name == s.name) {
@@ -156,8 +156,13 @@ const BULK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Whether `message` is a list-and-judge task. Any failure counts as no, so the run goes on as it
 /// would without this. Blocks on the network.
 pub(crate) fn is_bulk(base: &str, key: &str, message: &str) -> bool {
-    crate::typesafe::probability(base, key, message, BULK_QUESTION, BULK_WAIT)
-        .is_ok_and(|p| p > BULK_YES)
+    crate::typesafe::probability(
+        &crate::typesafe::Backend::typesafe(base, key),
+        message,
+        BULK_QUESTION,
+        BULK_WAIT,
+    )
+    .is_ok_and(|p| p > BULK_YES)
 }
 
 /// `tools` for a list-and-judge task: the ones that read (MCP tools, the web) are left out, so the
@@ -241,9 +246,7 @@ enum Route {
         tool: String,
         account: crate::extensions::google::Account,
     },
-    TypeSafe {
-        key: zeroize::Zeroizing<String>,
-    },
+    TypeSafe(crate::typesafe::Backend),
     Browser(crate::connector::Connector),
 }
 
@@ -288,13 +291,9 @@ fn run_route(job: &Job, route: &Route, call: &Call) -> String {
             }
             told(out.result)
         }
-        Route::TypeSafe { key } => crate::typesafe::run(
-            crate::typesafe::BASE,
-            key,
-            job.prep.workdir.as_deref(),
-            &call.name,
-            &call.args,
-        ),
+        Route::TypeSafe(to) => {
+            crate::typesafe::run(to, job.prep.workdir.as_deref(), &call.name, &call.args)
+        }
         Route::Browser(connector) => connector.run(&job.run.id, &call.args),
     }
 }
@@ -988,7 +987,7 @@ impl App {
     fn worker_tools(&self, agent: &Agent) -> Kit {
         let offered = tools::offered(
             &agent.tools,
-            self.typesafe_connected(),
+            self.answerers(),
             &crate::mcp::specs(&self.mcp.servers),
         );
         let mut missing = tools::missing(&agent.tools, &offered, &self.mcp.servers);
@@ -998,7 +997,7 @@ impl App {
             let route = if spec.name == crate::connector::NAME {
                 Ok(Route::Browser(self.connector.clone()))
             } else if crate::typesafe::is_tool(&spec.name) {
-                self.typesafe_key().map(|key| Route::TypeSafe { key })
+                self.backend_for(&spec.name).map(Route::TypeSafe)
             } else if crate::mcp::is_tool(&spec.name) {
                 self.mcp_route(&spec.name)
             } else {

@@ -993,7 +993,7 @@ fn tools_field(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     .all_tools()
                     .iter()
                     .filter(|t| !crate::tools::is_builtin(&t.name))
-                    .filter(|t| s.typesafe_connected() || !crate::tools::needs_typesafe(&t.name))
+                    .filter(|t| !crate::tools::needs_typesafe(&t.name) || s.answerers().can(&t.name))
                     .map(|t| {
                         let shown = crate::tools::shown(&t.name, &s.mcp.servers);
                         Item {
@@ -1009,7 +1009,8 @@ fn tools_field(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 edit: |s| &mut s.roster.form.tool_picker,
                 toggle: |s, name| s.roster.toggle_tool(name),
                 single: false,
-                on_open: None,
+                // A System One server not yet known to run clef or clairic is asked again.
+                on_open: Some(std::rc::Rc::new(App::models_opened)),
             },
         ))
 }

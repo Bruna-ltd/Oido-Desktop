@@ -174,8 +174,7 @@ impl App {
                 if first && let Some(key) = &job.typesafe {
                     let ask = |state: &str, qs: &[(&str, &str)]| {
                         crate::typesafe::probabilities(
-                            crate::typesafe::BASE,
-                            key,
+                            &crate::typesafe::Backend::typesafe(crate::typesafe::BASE, key),
                             state,
                             qs,
                             std::time::Duration::from_secs(60),
@@ -308,8 +307,7 @@ impl App {
                 let used = RefCell::new(Usage::default());
                 let score = match &job.typesafe {
                     Some(key) => crate::typesafe::probabilities(
-                        crate::typesafe::BASE,
-                        key,
+                        &crate::typesafe::Backend::typesafe(crate::typesafe::BASE, key),
                         make_script::judge_state(&job.goal, &o),
                         &make_script::JUDGE_QUESTIONS,
                         std::time::Duration::from_secs(60),
@@ -477,7 +475,7 @@ impl App {
         };
         let offered = crate::tools::offered(
             &agent.tools,
-            self.typesafe_connected(),
+            self.answerers(),
             &crate::mcp::specs(&self.mcp.servers),
         );
         crate::workflow::script::uses(code)
@@ -720,8 +718,7 @@ mod probe {
         let seen = std::sync::Mutex::new(Vec::new());
         let ask = |state: &str, qs: &[(&str, &str)]| {
             let got = crate::typesafe::probabilities(
-                crate::typesafe::BASE,
-                &key,
+                &crate::typesafe::Backend::typesafe(crate::typesafe::BASE, &key),
                 state,
                 qs,
                 std::time::Duration::from_secs(60),
@@ -881,8 +878,7 @@ mod probe {
         let mut wrong = Vec::new();
         for (label, should, o) in &cases {
             let p = crate::typesafe::probabilities(
-                crate::typesafe::BASE,
-                &key,
+                &crate::typesafe::Backend::typesafe(crate::typesafe::BASE, &key),
                 make_script::judge_state(GOAL, o),
                 &make_script::JUDGE_QUESTIONS,
                 std::time::Duration::from_secs(60),

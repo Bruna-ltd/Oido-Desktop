@@ -17,6 +17,8 @@ pub const YES_NO: &str = "typesafe_yes_no";
 pub const CHOOSE: &str = "typesafe_choose";
 pub const SCORE: &str = "typesafe_score";
 pub const LOCATE: &str = "typesafe_locate";
+/// Pulls typed fields out of text and images, with a System One server's clairic.
+pub const EXTRACT: &str = "extract_fields";
 
 pub const BASE: &str = "https://api.typesafe.ai/v1";
 pub const MODEL: &str = "jev-latest";
@@ -27,8 +29,153 @@ const Q: &str = "q";
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IMAGES: usize = 4;
 
+/// The model a System One server answers questions with (Cloudflare's `clef`).
+pub const CLEF: &str = "clef";
+/// The model a System One server pulls out fields with (Cloudflare's `clairic`).
+pub const CLAIRIC: &str = "clairic";
+/// A System One model's job, as a server's `/models` list says it (`family`): answering
+/// questions (clef's kind) or pulling out fields (clairic's).
+pub const QUESTIONS: &str = "questions";
+pub const FIELDS: &str = "fields";
+
+/// A model's job from its id, for a server that does not say: `clef…` questions, `clairic…`
+/// fields.
+pub fn family_of(id: &str) -> Option<&'static str> {
+    if id.starts_with(CLEF) {
+        Some(QUESTIONS)
+    } else if id.starts_with(CLAIRIC) {
+        Some(FIELDS)
+    } else {
+        None
+    }
+}
+/// clef refuses an image over 4 MiB.
+const MAX_CLEF_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn is_tool(name: &str) -> bool {
-    matches!(name, YES_NO | CHOOSE | SCORE | LOCATE)
+    matches!(name, YES_NO | CHOOSE | SCORE | LOCATE | EXTRACT)
+}
+
+/// Whether a person's own System One server can answer `tool`: yes/no, choose and score. Finding
+/// a box, and Jev, need TypeSafe itself.
+pub fn server_answers(tool: &str) -> bool {
+    matches!(tool, YES_NO | CHOOSE | SCORE)
+}
+
+/// How a backend is asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// TypeSafe's `{base}/systemone`, images as assets.
+    TypeSafe,
+    /// A server taking Cloudflare's clef body at its URL as given, images as data URLs.
+    Clef,
+}
+
+/// Where System One questions go: what kind of service, its address and its key (blank for a
+/// server that needs none), and its name for errors.
+#[derive(Clone)]
+pub struct Backend {
+    pub kind: Kind,
+    pub url: String,
+    pub key: zeroize::Zeroizing<String>,
+    pub label: String,
+    /// For a server, the model its list named for this job (`clef`, `clairic-flash`, …), sent in
+    /// place of the default. Blank for TypeSafe.
+    pub model: String,
+}
+
+impl std::fmt::Debug for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Backend")
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Backend {
+    /// TypeSafe at `base` ([`BASE`] outside tests).
+    pub fn typesafe(base: &str, key: &str) -> Backend {
+        Backend {
+            kind: Kind::TypeSafe,
+            url: base.to_owned(),
+            key: zeroize::Zeroizing::new(key.to_owned()),
+            label: "TypeSafe".to_owned(),
+            model: String::new(),
+        }
+    }
+
+    /// A person's own clef-compatible server at `url`, asking `model` (blank: the default).
+    pub fn server(url: &str, key: &str, label: &str, model: &str) -> Backend {
+        Backend {
+            kind: Kind::Clef,
+            url: url.to_owned(),
+            key: zeroize::Zeroizing::new(key.to_owned()),
+            label: label.to_owned(),
+            model: model.to_owned(),
+        }
+    }
+}
+
+/// The backends that are connected, by what they answer: your own server's clef answers the
+/// questions, TypeSafe the rest; only a clairic server pulls out fields.
+#[derive(Clone, Default, Debug)]
+pub struct Backends {
+    pub typesafe: Option<Backend>,
+    /// A server with clef.
+    pub questions: Option<Backend>,
+    /// A server with clairic.
+    pub fields: Option<Backend>,
+}
+
+impl Backends {
+    /// Who answers `tool`, if anyone can.
+    pub fn for_tool(&self, tool: &str) -> Option<&Backend> {
+        if tool == EXTRACT {
+            self.fields.as_ref()
+        } else if server_answers(tool) {
+            self.questions.as_ref().or(self.typesafe.as_ref())
+        } else {
+            self.typesafe.as_ref()
+        }
+    }
+}
+
+/// What the connected backends can answer, without their keys: enough to decide what tools to
+/// offer.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Answerers {
+    pub typesafe: bool,
+    /// A server with clef is connected.
+    pub questions: bool,
+    /// A server with clairic is connected.
+    pub fields: bool,
+}
+
+impl Answerers {
+    /// Whether `tool`, one that needs TypeSafe or a server (see
+    /// [`crate::tools::needs_typesafe`]), can be answered now.
+    pub fn can(self, tool: &str) -> bool {
+        if tool == EXTRACT {
+            self.fields
+        } else if server_answers(tool) {
+            self.typesafe || self.questions
+        } else {
+            self.typesafe
+        }
+    }
+
+    /// Why `tool` can't be answered now, for the agent.
+    pub fn why_not(tool: &str) -> &'static str {
+        if tool == EXTRACT {
+            "no System One server with clairic is connected"
+        } else if server_answers(tool) {
+            "neither TypeSafe nor a System One server is connected"
+        } else {
+            "TypeSafe is not connected"
+        }
+    }
 }
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -89,15 +236,38 @@ pub fn specs() -> Vec<ToolSpec> {
             json!({"question": {"type": "string", "description": "What to find, and in which image, for example: the coffee mug in `image_1`. For a screenshot, a first step toward clicking on something."}}),
             &["question", "images"],
         ),
+        ToolSpec {
+            name: EXTRACT.into(),
+            description: "Pull typed values out of a text or images (invoices, emails, forms, screenshots) with a System One model, instead of reading them yourself. Each field comes back as `value` (null when the input does not say) with a `confidence` (0 to 1); estimates also give `median`, `p10` and `p90`. Each `text` field costs a pass of its own, so prefer other types where they fit.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "The text to read the fields from. Optional when images are given."},
+                    "images": images,
+                    "fields": {
+                        "type": "object",
+                        "description": "What to pull out, by name (letters, digits, `_`, `.`, `-`; starting with a letter or `_`). Each is an object with `type` and usually `instructions` (what it should hold). Types: `text`; `number` (optional `unit`, `decimals`, `integer`); `compute` (a value worked out from the input, e.g. a total); `date`, `time`, `datetime`, `duration` (`unit`: seconds to years); `boolean`; `enum` (with `enum`: the allowed values); `list` (`items`: \"text\", \"number\", \"date\", or {\"type\":\"object\",\"properties\":{…}}); `object` (`properties`: name to a text, number, boolean or enum spec); `estimate` (`min`, `max`, optional `step`). Example: {\"total\": {\"type\": \"number\", \"unit\": \"USD\", \"decimals\": 2}, \"due\": {\"type\": \"date\", \"instructions\": \"When payment is due\"}}.",
+                        "additionalProperties": {"type": "object"}
+                    }
+                },
+                "required": ["fields"]
+            }),
+        },
     ]
 }
 
-/// What a call is, for lists: the question it asks.
+/// What a call is, for lists: the question it asks, or the fields it pulls out.
 pub fn summary(args: &str) -> String {
-    serde_json::from_str::<Value>(args)
-        .ok()
-        .and_then(|v| v.get("question").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| args.to_owned())
+    let Ok(v) = serde_json::from_str::<Value>(args) else {
+        return args.to_owned();
+    };
+    if let Some(fields) = v.get("fields").and_then(Value::as_object) {
+        let names: Vec<&str> = fields.keys().map(String::as_str).collect();
+        return format!("Fields: {}", names.join(", "));
+    }
+    v.get("question")
+        .and_then(Value::as_str)
+        .map_or_else(|| args.to_owned(), str::to_owned)
 }
 
 /// An image ready to send: its format and its bytes, base64, and the size the file really has
@@ -197,8 +367,10 @@ fn read_pictures(root: Option<&Path>, paths: &[String]) -> Result<Vec<Picture>, 
         .collect()
 }
 
-/// The `/systemone` request for a call, or what is wrong with its arguments.
-fn request(name: &str, v: &Value, pictures: &[Picture]) -> Result<Value, String> {
+/// The request `kind` takes for a call, or what is wrong with its arguments.
+fn request(kind: Kind, name: &str, v: &Value, pictures: &[Picture]) -> Result<Value, String> {
+    // clef takes 2 to 10 levels; TypeSafe also takes 1.
+    let fewest = if kind == Kind::Clef { 2 } else { 1 };
     let text = |key: &str| {
         v.get(key)
             .and_then(Value::as_str)
@@ -206,6 +378,9 @@ fn request(name: &str, v: &Value, pictures: &[Picture]) -> Result<Value, String>
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    if name == EXTRACT {
+        return fields_request(v, text("content"), pictures);
+    }
     let question = text("question").ok_or("`question` is required and must be text.")?;
     let q = match name {
         YES_NO => json!({"type": "noul", "instructions": question}),
@@ -221,8 +396,10 @@ fn request(name: &str, v: &Value, pictures: &[Picture]) -> Result<Value, String>
             let levels = v
                 .get("levels")
                 .and_then(Value::as_array)
-                .filter(|l| (1..=10).contains(&l.len()))
-                .ok_or("`levels` is required: 1 to 10 descriptions, lowest first.")?;
+                .filter(|l| (fewest..=10).contains(&l.len()))
+                .ok_or(format!(
+                    "`levels` is required: {fewest} to 10 descriptions, lowest first."
+                ))?;
             json!({"type": "score", "instructions": question, "criteria": levels})
         }
         LOCATE => {
@@ -234,6 +411,9 @@ fn request(name: &str, v: &Value, pictures: &[Picture]) -> Result<Value, String>
         other => return Err(format!("{other} is not a TypeSafe tool.")),
     };
     let content = text("content");
+    if kind == Kind::Clef {
+        return clef_request(q, content, pictures);
+    }
     let mut request = json!({"model": MODEL, "questions": {Q: q}});
     if pictures.is_empty() {
         request["state"] = json!(content.ok_or("`content` is required and must be text.")?);
@@ -253,6 +433,105 @@ fn request(name: &str, v: &Value, pictures: &[Picture]) -> Result<Value, String>
     request["state"] = Value::Object(state);
     request["assets"] = Value::Object(assets);
     Ok(request)
+}
+
+/// clef's body for question `q`: the text as `state`, images as data URLs in order.
+fn clef_request(q: Value, content: Option<String>, pictures: &[Picture]) -> Result<Value, String> {
+    if pictures.is_empty() && content.is_none() {
+        return Err("`content` is required and must be text.".into());
+    }
+    let images = data_urls(pictures)?;
+    let mut request = json!({
+        "model": CLEF,
+        "state": content.unwrap_or_default(),
+        "questions": {Q: q},
+    });
+    if !images.is_empty() {
+        request["images"] = json!(images);
+    }
+    Ok(request)
+}
+
+/// Images as clef and clairic take them: data URLs, each at most 4 MiB.
+fn data_urls(pictures: &[Picture]) -> Result<Vec<String>, String> {
+    pictures
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            // Base64 is 4 characters per 3 bytes.
+            if p.data.len() / 4 * 3 > MAX_CLEF_IMAGE_BYTES {
+                return Err(format!(
+                    "image_{} is over 4 MiB, which is too large.",
+                    i + 1
+                ));
+            }
+            let mime = if p.format == "png" { "png" } else { "jpeg" };
+            Ok(format!("data:image/{mime};base64,{}", p.data))
+        })
+        .collect()
+}
+
+/// clairic's body for an [`EXTRACT`] call: the fields as the agent wrote them (the server checks
+/// them and says what is wrong), the text as `state`, images as data URLs.
+fn fields_request(
+    v: &Value,
+    content: Option<String>,
+    pictures: &[Picture],
+) -> Result<Value, String> {
+    let fields = v
+        .get("fields")
+        .and_then(Value::as_object)
+        .filter(|f| !f.is_empty())
+        .ok_or("`fields` is required: an object of field names and their specs.")?;
+    if pictures.is_empty() && content.is_none() {
+        return Err("`content` is required and must be text, unless images are given.".into());
+    }
+    let mut request = json!({
+        "model": CLAIRIC,
+        "state": content.unwrap_or_default(),
+        "fields": fields,
+    });
+    let images = data_urls(pictures)?;
+    if !images.is_empty() {
+        request["images"] = json!(images);
+    }
+    Ok(request)
+}
+
+/// What clairic says about each field, for the agent: the value and how sure it is, plus a best
+/// guess or an estimate's spread where given. Spans, decoders and token counts are left out.
+fn fields_answer(body: &str) -> Result<String, String> {
+    const KEPT: [&str; 7] = [
+        "value",
+        "confidence",
+        "guess",
+        "median",
+        "p10",
+        "p90",
+        "failure_reason",
+    ];
+    let v: Value = serde_json::from_str(body).map_err(|_| "the reply was not JSON.")?;
+    let answers = v
+        .get("answers")
+        .and_then(Value::as_object)
+        .ok_or("the reply had no answers.")?;
+    let mut out: Map<String, Value> = answers
+        .iter()
+        .map(|(name, a)| {
+            let kept: Map<String, Value> = KEPT
+                .iter()
+                .filter_map(|k| a.get(*k).map(|x| ((*k).to_owned(), x.clone())))
+                .collect();
+            (name.clone(), Value::Object(kept))
+        })
+        .collect();
+    if v.get("truncated").and_then(Value::as_bool) == Some(true) {
+        out.insert(
+            "_note".into(),
+            json!("Some answers were cut short or invalid; check them."),
+        );
+    }
+    Ok(Value::Object(out).to_string())
 }
 
 /// The answer to give the agent, from the service's reply. For a box, `looked_in` is the size of
@@ -293,14 +572,13 @@ fn answer(body: &str, looked_in: Option<(u32, u32)>) -> Result<String, String> {
 /// How likely it is that `question` is true of `content`, from 0 to 1. Blocks on the network, so
 /// call it from a worker thread.
 pub fn probability(
-    base: &str,
-    key: &str,
+    to: &Backend,
     content: &str,
     question: &str,
     timeout: Duration,
 ) -> Result<f64, String> {
     let args = json!({"content": content, "question": question});
-    let body = systemone(base, key, &request(YES_NO, &args, &[])?, false, timeout)?;
+    let body = systemone(to, &request(to.kind, YES_NO, &args, &[])?, false, timeout)?;
     let answer: Value = serde_json::from_str(&answer(&body, None)?).map_err(|e| e.to_string())?;
     answer["yes_probability"]
         .as_f64()
@@ -311,8 +589,7 @@ pub fn probability(
 /// named fields the questions name in backticks), in one request, in the order asked. Blocks on the
 /// network, so call it from a worker thread.
 pub fn probabilities(
-    base: &str,
-    key: &str,
+    to: &Backend,
     state: impl Into<Value>,
     questions: &[(&str, &str)],
     timeout: Duration,
@@ -321,8 +598,9 @@ pub fn probabilities(
         .iter()
         .map(|(id, q)| ((*id).to_owned(), json!({"type": "noul", "instructions": q})))
         .collect();
-    let request = json!({"model": MODEL, "state": state.into(), "questions": asked});
-    let body = systemone(base, key, &request, false, timeout)?;
+    let model = if to.kind == Kind::Clef { CLEF } else { MODEL };
+    let request = json!({"model": model, "state": state.into(), "questions": asked});
+    let body = systemone(to, &request, false, timeout)?;
     let v: Value = serde_json::from_str(&body).map_err(|_| "the reply was not JSON.")?;
     questions
         .iter()
@@ -334,24 +612,21 @@ pub fn probabilities(
         .collect()
 }
 
-/// Asks TypeSafe, in words for the agent: the answer as JSON, or `Error: …`. Images are read from
+/// Asks `to`, in words for the agent: the answer as JSON, or `Error: …`. Images are read from
 /// inside `root`, the agent's working folder. Blocks on the network and the disk, so call it from
 /// a worker thread.
-pub fn run(base: &str, key: &str, root: Option<&Path>, name: &str, args: &str) -> String {
-    ask(base, key, root, name, args).unwrap_or_else(|why| format!("Error: {why}"))
+pub fn run(to: &Backend, root: Option<&Path>, name: &str, args: &str) -> String {
+    ask(to, root, name, args).unwrap_or_else(|why| format!("Error: {why}"))
 }
 
-fn ask(
-    base: &str,
-    key: &str,
-    root: Option<&Path>,
-    name: &str,
-    args: &str,
-) -> Result<String, String> {
+fn ask(to: &Backend, root: Option<&Path>, name: &str, args: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(args).map_err(|_| "the arguments were not JSON.")?;
     let pictures = read_pictures(root, &image_paths(&v)?)?;
-    let request = request(name, &v, &pictures)?;
-    let body = systemone(base, key, &request, !pictures.is_empty(), TIMEOUT)?;
+    let request = request(to.kind, name, &v, &pictures)?;
+    let body = systemone(to, &request, !pictures.is_empty(), TIMEOUT)?;
+    if name == EXTRACT {
+        return fields_answer(&body);
+    }
     answer(&body, (name == LOCATE).then(|| pictures[0].size))
 }
 
@@ -369,33 +644,46 @@ const BUSY: [u16; 3] = [429, 503, 529];
 const RETRIES: u32 = 2;
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
 
-/// Posts one `/systemone` request and gives back the reply's body, or what went wrong in words for
-/// the agent. `images`: the request holds images, which TypeSafe takes only when told so. Blocks on
-/// the network, at most `timeout`.
+/// Posts one request to `to` and gives back the reply's body, or what went wrong in words for the
+/// agent. `images`: the request holds images, which TypeSafe takes only when told so. A reply
+/// wrapped as Cloudflare's API wraps it (`{"result": …}`) is unwrapped. Blocks on the network, at
+/// most `timeout`.
 pub fn systemone(
-    base: &str,
-    key: &str,
+    to: &Backend,
     request: &Value,
     images: bool,
     timeout: Duration,
 ) -> Result<String, String> {
-    let body = request.to_string();
+    let who = &to.label;
+    let url = match to.kind {
+        Kind::TypeSafe => format!("{}/systemone", to.url),
+        Kind::Clef => to.url.clone(),
+    };
+    let unreachable = || format!("{who} could not be reached.");
+    let body = match (to.kind, request) {
+        (Kind::Clef, Value::Object(o)) if !to.model.is_empty() => {
+            let mut o = o.clone();
+            o.insert("model".into(), json!(to.model));
+            Value::Object(o).to_string()
+        }
+        _ => request.to_string(),
+    };
     let mut attempt = 0;
     let (status, text) = loop {
         let mut call = AGENT
-            .post(&format!("{base}/systemone"))
+            .post(&url)
             .config()
             .timeout_global(Some(timeout))
             .build()
-            .header("Content-Type", "application/json")
-            .header("Authorization", &format!("Bearer {key}"));
-        if images {
+            .header("Content-Type", "application/json");
+        if !to.key.is_empty() {
+            call = call.header("Authorization", &format!("Bearer {}", to.key.as_str()));
+        }
+        if images && to.kind == Kind::TypeSafe {
             // Images are off unless each request that has one says so.
             call = call.header("TypeSafe-Danger-Zone-Images", "true");
         }
-        let mut resp = call
-            .send(body.as_str())
-            .map_err(|_| "TypeSafe could not be reached.".to_owned())?;
+        let mut resp = call.send(body.as_str()).map_err(|_| unreachable())?;
         let status = resp.status().as_u16();
         if BUSY.contains(&status) && attempt < RETRIES {
             std::thread::sleep(RETRY_PAUSE * 2u32.pow(attempt));
@@ -405,14 +693,27 @@ pub fn systemone(
         let text = resp
             .body_mut()
             .read_to_string()
-            .map_err(|_| "TypeSafe could not be reached.".to_owned())?;
+            .map_err(|_| unreachable())?;
         break (status, text);
     };
     match status {
-        200..=299 => Ok(text),
-        401 | 403 => Err("TypeSafe did not accept the key. The person can connect it again on the Providers page.".into()),
-        400 | 413 | 422 => Err(format!("TypeSafe refused the question: {}", detail(&text))),
-        other => Err(format!("TypeSafe answered HTTP {other}.")),
+        200..=299 => Ok(unwrapped(text)),
+        401 | 403 => Err(format!(
+            "{who} did not accept the key. The person can connect it again on the Providers page."
+        )),
+        400 | 413 | 422 => Err(format!("{who} refused the question: {}", detail(&text))),
+        other => Err(format!("{who} answered HTTP {other}.")),
+    }
+}
+
+/// The model's own reply out of Cloudflare's `{"result": …, "success": …}` wrapper; any other
+/// body as it is.
+fn unwrapped(text: String) -> String {
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(mut o)) if !o.contains_key("answers") && o.contains_key("result") => {
+            o.remove("result").map_or(text, |r| r.to_string())
+        }
+        _ => text,
     }
 }
 
@@ -429,6 +730,7 @@ mod tests {
 
     fn req(name: &str, args: &str) -> Result<Value, String> {
         request(
+            Kind::TypeSafe,
             name,
             &serde_json::from_str(args).unwrap_or(Value::Null),
             &[],
@@ -483,7 +785,15 @@ mod tests {
         ] {
             assert!(req(name, args).is_err(), "{name} {args}");
         }
-        assert!(run("http://127.0.0.1:1", "k", None, YES_NO, "{}").starts_with("Error: "));
+        assert!(
+            run(
+                &Backend::typesafe("http://127.0.0.1:1", "k"),
+                None,
+                YES_NO,
+                "{}"
+            )
+            .starts_with("Error: ")
+        );
     }
 
     #[test]
@@ -505,7 +815,12 @@ mod tests {
         )]);
         let args = r#"{"content":"hello","question":"Is it spam?"}"#;
         assert_eq!(
-            run(&format!("{base}/v1"), "ts-key", None, YES_NO, args),
+            run(
+                &Backend::typesafe(&format!("{base}/v1"), "ts-key"),
+                None,
+                YES_NO,
+                args
+            ),
             r#"{"yes_probability":0.1}"#
         );
         let request = seen.recv().unwrap();
@@ -517,8 +832,104 @@ mod tests {
         assert!(request.contains(r#""type":"noul""#), "{request}");
 
         let (base, _) = serve(vec![(401, "{}")]);
-        let told = run(&format!("{base}/v1"), "bad", None, YES_NO, args);
+        let told = run(
+            &Backend::typesafe(&format!("{base}/v1"), "bad"),
+            None,
+            YES_NO,
+            args,
+        );
         assert!(told.contains("did not accept the key"), "{told}");
+    }
+
+    #[test]
+    fn a_system_one_server_is_posted_clefs_body_at_its_url_and_its_wrapper_is_taken_off() {
+        let (base, seen) = serve(vec![(
+            200,
+            r#"{"result":{"model":"clef","answers":{"q":{"type":"noul","noul":0.7}}},"success":true}"#,
+        )]);
+        let to = Backend::server(&format!("{base}/e/x/v1/run"), "s-key", "Mine", "");
+        let args = r#"{"content":"hello","question":"Is it spam?"}"#;
+        assert_eq!(run(&to, None, YES_NO, args), r#"{"yes_probability":0.7}"#);
+        let request = seen.recv().unwrap();
+        assert!(request.starts_with("post /e/x/v1/run "), "{request}");
+        assert!(request.contains("authorization: bearer s-key"), "{request}");
+        assert!(request.contains(r#""model":"clef""#), "{request}");
+        assert!(request.contains(r#""state":"hello""#), "{request}");
+        assert!(!request.contains("danger-zone"), "{request}");
+
+        let (base, seen) = serve(vec![(500, "{}")]);
+        let told = run(&Backend::server(&base, "", "Mine", ""), None, YES_NO, args);
+        assert_eq!(told, "Error: Mine answered HTTP 500.");
+        assert!(
+            !seen.recv().unwrap().contains("authorization"),
+            "no key, no header"
+        );
+    }
+
+    #[test]
+    fn clef_takes_images_as_data_urls_and_needs_two_levels() {
+        let dir = folder();
+        let pics = read_pictures(Some(&dir), &["a.png".into()]).unwrap();
+        let args = json!({"question": "Is it dark?"});
+        let sent = request(Kind::Clef, YES_NO, &args, &pics).unwrap();
+        assert_eq!(sent["state"], "");
+        assert!(sent.get("assets").is_none());
+        let url = sent["images"][0].as_str().unwrap();
+        assert!(url.starts_with("data:image/png;base64,iVBOR"), "{url}");
+        let one = json!({"content": "c", "question": "Rate", "levels": ["bad"]});
+        assert!(
+            request(Kind::Clef, SCORE, &one, &[])
+                .unwrap_err()
+                .contains("2 to 10")
+        );
+        assert!(request(Kind::TypeSafe, SCORE, &one, &[]).is_ok());
+        assert!(request(Kind::Clef, YES_NO, &json!({"question": "q"}), &[]).is_err());
+    }
+
+    #[test]
+    fn your_own_server_answers_questions_and_typesafe_finds_boxes() {
+        let both = Backends {
+            typesafe: Some(Backend::typesafe(BASE, "t")),
+            questions: Some(Backend::server("http://s/run", "", "Mine", "")),
+            fields: None,
+        };
+        let kind = |b: &Backends, tool| b.for_tool(tool).map(|b| b.kind);
+        assert_eq!(kind(&both, YES_NO), Some(Kind::Clef));
+        assert_eq!(kind(&both, LOCATE), Some(Kind::TypeSafe));
+        let server = Backends {
+            typesafe: None,
+            ..both.clone()
+        };
+        assert_eq!(kind(&server, SCORE), Some(Kind::Clef));
+        assert_eq!(kind(&server, LOCATE), None);
+        assert_eq!(kind(&server, EXTRACT), None, "fields need clairic");
+        let typesafe = Backends {
+            questions: None,
+            ..both
+        };
+        assert_eq!(kind(&typesafe, CHOOSE), Some(Kind::TypeSafe));
+    }
+
+    #[test]
+    fn fields_go_to_clairic_as_written_and_come_back_trimmed() {
+        let (base, seen) = serve(vec![(
+            200,
+            r#"{"model":"clairic-27b","answers":{"total":{"type":"number","value":1080,"confidence":0.99,"span":[4,8],"decoder":"x","tokens":3},"po":{"type":"text","value":null,"p_null":1}},"truncated":true,"usage":{"input_tokens":9,"output_tokens":0}}"#,
+        )]);
+        let to = Backend::server(&format!("{base}/v1/run"), "", "Mine", "clairic-flash");
+        let args = r#"{"content":"Due $1080","fields":{"total":{"type":"number","unit":"USD"},"po":{"type":"text"}}}"#;
+        let told: Value = serde_json::from_str(&run(&to, None, EXTRACT, args)).unwrap();
+        assert_eq!(told["total"], json!({"value": 1080, "confidence": 0.99}));
+        assert_eq!(told["po"], json!({"value": null}));
+        assert!(told["_note"].is_string(), "truncated is said");
+        let request = seen.recv().unwrap();
+        assert!(
+            request.contains(r#""model":"clairic-flash""#),
+            "the listed model, {request}"
+        );
+        assert!(request.contains(r#""unit":"usd""#), "{request}");
+        assert!(run(&to, None, EXTRACT, r#"{"content":"x"}"#).contains("`fields` is required"));
+        assert_eq!(summary(args), "Fields: po, total");
     }
 
     #[test]
@@ -528,8 +939,7 @@ mod tests {
             r#"{"answers":{"b":{"type":"noul","noul":0.2},"a":{"type":"noul","noul":0.9}}}"#,
         )]);
         let got = probabilities(
-            &format!("{base}/v1"),
-            "k",
+            &Backend::typesafe(&format!("{base}/v1"), "k"),
             "the run",
             &[("a", "Did it work?"), ("b", "Is it reusable?")],
             TIMEOUT,
@@ -542,8 +952,7 @@ mod tests {
         );
         let (base, _) = serve(vec![(200, r#"{"answers":{"a":{"noul":0.9}}}"#)]);
         let half = probabilities(
-            &format!("{base}/v1"),
-            "k",
+            &Backend::typesafe(&format!("{base}/v1"), "k"),
             "x",
             &[("a", "?"), ("b", "?")],
             TIMEOUT,
@@ -558,8 +967,7 @@ mod tests {
             r#"{"answers":{"q":{"type":"noul","noul":0.85}}}"#,
         )]);
         let p = probability(
-            &format!("{base}/v1"),
-            "k",
+            &Backend::typesafe(&format!("{base}/v1"), "k"),
             "list my mail",
             "Is it?",
             TIMEOUT,
@@ -567,19 +975,40 @@ mod tests {
         assert_eq!(p, Ok(0.85));
         assert!(seen.recv().unwrap().contains("list my mail"));
         let (base, _) = serve(vec![(500, "{}")]);
-        assert!(probability(&format!("{base}/v1"), "k", "x", "q", TIMEOUT).is_err());
+        assert!(
+            probability(
+                &Backend::typesafe(&format!("{base}/v1"), "k"),
+                "x",
+                "q",
+                TIMEOUT
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn a_busy_answer_is_asked_again_and_gives_up_after_two_retries() {
         let ok = r#"{"answers":{"q":{"type":"noul","noul":0.4}}}"#;
         let (base, seen) = serve(vec![(503, "{}"), (429, "{}"), (200, ok)]);
-        let p = probability(&format!("{base}/v1"), "k", "x", "q", TIMEOUT);
+        let p = probability(
+            &Backend::typesafe(&format!("{base}/v1"), "k"),
+            "x",
+            "q",
+            TIMEOUT,
+        );
         assert_eq!(p, Ok(0.4));
         assert_eq!(seen.try_iter().count(), 3);
 
         let (base, seen) = serve(vec![(529, "{}"), (529, "{}"), (529, "{}"), (200, ok)]);
-        assert!(probability(&format!("{base}/v1"), "k", "x", "q", TIMEOUT).is_err());
+        assert!(
+            probability(
+                &Backend::typesafe(&format!("{base}/v1"), "k"),
+                "x",
+                "q",
+                TIMEOUT
+            )
+            .is_err()
+        );
         assert_eq!(seen.try_iter().count(), 3, "two retries, then the error");
     }
 
@@ -591,7 +1020,7 @@ mod tests {
         assert_eq!((pics[0].format, pics[1].format), ("png", "jpg"));
 
         let args = json!({"question": "Is `image_1` a cat?", "images": ["a.png"]});
-        let sent = request(YES_NO, &args, &pics[..1]).unwrap();
+        let sent = request(Kind::TypeSafe, YES_NO, &args, &pics[..1]).unwrap();
         let reference = sent["state"]["image_1"].as_str().unwrap();
         assert_eq!(sent["assets"][reference]["type"], "image");
         assert_eq!(sent["assets"][reference]["data_base64"], pics[0].data);
@@ -648,8 +1077,7 @@ mod tests {
             r#"{"answers":{"q":{"type":"box","box":{"top":0.2,"bottom":0.6,"left":0.1,"right":0.5},"confidence":0.9}}}"#,
         )]);
         let told = run(
-            &format!("{base}/v1"),
-            "ts-key",
+            &Backend::typesafe(&format!("{base}/v1"), "ts-key"),
             Some(&dir),
             LOCATE,
             r#"{"question":"the mug in `image_1`","images":["a.png"]}"#,

@@ -248,9 +248,8 @@ pub fn run(
         Err(why) => return format!("Error: {why}"),
     };
     let mut browser = ChatBrowser { connector, chat };
-    let mut ask = |request: &Value| {
-        crate::typesafe::systemone(crate::typesafe::BASE, key, request, false, ASK_TIMEOUT)
-    };
+    let to = crate::typesafe::Backend::typesafe(crate::typesafe::BASE, key);
+    let mut ask = |request: &Value| crate::typesafe::systemone(&to, request, false, ASK_TIMEOUT);
     let out = Drive::new(&call, commits, cancel).run(&mut browser, &mut ask);
     let noops = {
         let mut m = connector.mem(chat);
