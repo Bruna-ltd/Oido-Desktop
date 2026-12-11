@@ -938,4 +938,28 @@ script's journal still matches a `generate` without fields.
   Only when, the reply switch, the "every message will run this" warning, and the inputs. The
   graph's start node shows a chat icon. Scene `workflow-trigger-message`.
 
+**As built M2** (2026-12-11), in `src/channels/triggers.rs`:
+- The hook is in `channel_heard`, after the message is logged and before `hear`: a message to the
+  bot that a trigger takes never reaches pairing, codes or the agent's chat. So a stranger whose
+  message fits an `anyone` trigger is not asked to pair. No "Started workflow X" line goes in the
+  chat: the chat never has the message.
+- What a run reads as `message` is built from `Heard::Message` (to the bot; `chat_name` empty) or
+  `Heard::Overheard` (the log's row). `paired`/`trusted` come from the channel's paired people;
+  `outside` is set unless `trusted`.
+- Matching: published workflows whose live trigger is a message on that channel, oldest
+  publication first; `heard`, `from`, `chats` (chat id, chat title or the sender's name, ignoring
+  case and a leading `#`), then `when` through `expr::holds` (an error is no, and is logged).
+  Messages older than 10 minutes (heard on reconnect after Oido was closed) start nothing.
+- Starting: `approve_unattended` (moved out of `fire_workflow`, which now uses it too) asks once at
+  the workflow when its steps use a tool the agent approves; then `launch_flow_with` runs the
+  published copy with `Go::Started`. The run is filed like any other, `started_by` reading
+  "Telegram: Ann in Accounts".
+- One run at a time through `wf_jobs`; up to 10 messages wait (oldest dropped). 30 starts in an
+  hour pause the trigger (`MessageRuns.paused`) with a desktop notification (toasts are not on
+  main yet); the message that tripped it goes on to the chat. Publishing again clears it.
+- Reply: the run's output (or "Done." when empty, or "⚠️ X failed: why") goes back quoting the
+  message, to the place it came from.
+- Not yet: a voice note's transcript as `message.text` (it has only the caption), the overlap
+  warning and the editor's sample message (M3).
+
 T-phases first: small, and M2's reply (`reply: true`) is better with a typed answer to send.

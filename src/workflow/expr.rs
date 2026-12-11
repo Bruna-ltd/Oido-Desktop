@@ -193,6 +193,7 @@ impl Evaluator {
     }
 
     /// A condition: the answer must be true or false. A number or text is not guessed at.
+    /// (See also [`holds`], for one value outside a run.)
     pub fn eval_bool(&self, scope: &Scope, src: &str) -> Result<bool, String> {
         match self.eval(scope, src)? {
             Value::Bool(b) => Ok(b),
@@ -272,6 +273,20 @@ fn with_hint(src: &str, why: String) -> String {
 
 /// Whether `src` reads as a script and names only `visible` values (and what it declares).
 /// Nothing is run.
+/// Whether condition `src` holds with `name` standing for `value`, outside a run: an error, or
+/// an answer that is not true or false, is no. Logged, as no one else would see it.
+pub fn holds(src: &str, name: &str, value: &Value) -> bool {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let scope: Scope = [(name.to_owned(), Arc::new(value.clone()))].into_iter().collect();
+    match Evaluator::new(&cancel).eval_bool(&scope, src) {
+        Ok(b) => b,
+        Err(why) => {
+            eprintln!("oido: a trigger's condition {src:?} could not be checked: {why}");
+            false
+        }
+    }
+}
+
 pub fn check_script(visible: &[&str], src: &str) -> Result<(), String> {
     if src.trim().is_empty() {
         return Err("it is empty".to_owned());

@@ -293,29 +293,44 @@ impl App {
         };
         // Its steps using a tool the agent chose to approve, it waits for your go-ahead once, before
         // it starts, on a card in the fire's chat and where the agent's approvals go.
-        let Some((agent_name, to, found)) = self.roster.agent_ref(&s.agent_id).and_then(|a| {
-            let found = self.workflow_asks(&a.id, &wf, &a.approvals.asking())?;
-            Some((a.name.clone(), a.approvals.to, found))
-        }) else {
-            self.start_fired(&wf, &s.agent_id, fired);
-            return;
-        };
-        let asker = self
-            .asker(crate::guard::ask::Where::Chat(sid.to_owned()), &agent_name)
-            .sending_to(Some(to));
-        let args = serde_json::json!({ "name": wf.name }).to_string();
+        let at = crate::guard::ask::Where::Chat(sid.to_owned());
         let stop = Arc::clone(&fired.cancel);
         let agent_id = s.agent_id.clone();
+        self.approve_unattended(&wf.clone(), &agent_id.clone(), at, stop, move |app, refused| {
+            match refused {
+                None => app.start_fired(&wf, &agent_id, fired),
+                Some(told) => app.fail_fired(&wf.id, &fired, &told),
+            }
+        });
+    }
+
+    /// Asks once, at `at` and where the agent's approvals go, before an unattended run of `wf` by
+    /// `agent_id` whose steps use a tool the agent chose to approve; then `then` hears `None` to go
+    /// on, or why it was refused. With nothing to ask, `then` is called at once.
+    pub(crate) fn approve_unattended(
+        &mut self,
+        wf: &crate::workflow::Saved,
+        agent_id: &str,
+        at: crate::guard::ask::Where,
+        stop: Arc<AtomicBool>,
+        then: impl FnOnce(&mut App, Option<String>) + Send + 'static,
+    ) {
+        let Some((agent_name, to, found)) = self.roster.agent_ref(agent_id).and_then(|a| {
+            let found = self.workflow_asks(&a.id, wf, &a.approvals.asking())?;
+            Some((a.name.clone(), a.approvals.to, found))
+        }) else {
+            then(self, None);
+            return;
+        };
+        let asker = self.asker(at, &agent_name).sending_to(Some(to));
+        let args = serde_json::json!({ "name": wf.name }).to_string();
         self.spawn(
             move || {
                 let shown = crate::guard::Hidden::default();
                 let tool = crate::tools::RUN_WORKFLOW;
                 crate::guard::unattended(&asker, tool, &args, Some(&shown), &found, &stop).1
             },
-            move |app, refused| match refused {
-                None => app.start_fired(&wf, &agent_id, fired),
-                Some(told) => app.fail_fired(&wf.id, &fired, &told),
-            },
+            then,
         );
     }
 

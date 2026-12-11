@@ -85,7 +85,9 @@ impl App {
             definition: live,
             at,
         };
-        self.store_publication(id, Some(published), schedule)
+        self.store_publication(id, Some(published), schedule)?;
+        self.trigger_republished(id);
+        Ok(())
     }
 
     /// Takes workflow `id` down: nothing runs it for real until it is published again. Its draft

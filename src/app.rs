@@ -151,6 +151,8 @@ pub struct App {
     pub wf_run: usize,
     pub wf_inputs: Vec<(String, TextEdit)>,
     pub wf_jobs: std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// What workflows started by a message keep while the app runs: queues, counts, pauses.
+    pub msg_runs: crate::channels::triggers::MessageRuns,
     pub wf_notice: Option<String>,
     /// The Workflows page's search box and how its list is ordered.
     pub wf_search: rune::TextEdit,
@@ -434,6 +436,7 @@ impl App {
             wf_run: 0,
             wf_inputs: Vec::new(),
             wf_jobs: std::collections::HashMap::new(),
+            msg_runs: Default::default(),
             wf_notice: None,
             wf_search: rune::TextEdit::new(""),
             wf_mapper: crate::flow_editor::Mapper::default(),

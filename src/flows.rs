@@ -434,6 +434,8 @@ pub(crate) type Watch = Arc<dyn Fn(Vec<crate::workflow::engine::StepLog>) + Send
 /// How a run begins: from the top with its inputs, or from where a paused one stopped.
 pub(crate) enum Go {
     Fresh(Value),
+    /// Fresh, started by a message, which it reads as `message`.
+    Started(Value, engine::Started),
     Resume(Snapshot, Decision),
     /// Up to and including top-level step `last`, taking the first steps from their memos.
     Through(Value, usize, Vec<engine::Memo>),
@@ -724,6 +726,7 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
     };
     let outcome = match go {
         Go::Fresh(inputs) => engine::execute(def, &inputs, &env),
+        Go::Started(inputs, m) => engine::execute_with(def, &inputs, Some(&m), &env),
         Go::Resume(snapshot, decision) => engine::resume(def, snapshot, decision, &env),
         Go::Through(inputs, last, done) => engine::execute_through(def, &inputs, last, &done, &env),
     };
@@ -1227,6 +1230,28 @@ impl App {
     where
         D: FnOnce(&mut App, &RunRecord, Finish) + Send + 'static,
     {
+        self.launch_flow_with(wf, agent_id, given, None, started_by, chat, cancel, done)
+    }
+
+    /// [`Self::launch_flow`], as started by a message when `started` is one.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each caller says who started it, where it asks and what follows"
+    )]
+    pub(crate) fn launch_flow_with<D>(
+        &mut self,
+        wf: &Saved,
+        agent_id: &str,
+        given: &Map<String, Value>,
+        started: Option<engine::Started>,
+        started_by: &str,
+        chat: Option<&str>,
+        cancel: Arc<AtomicBool>,
+        done: D,
+    ) -> Result<(), String>
+    where
+        D: FnOnce(&mut App, &RunRecord, Finish) + Send + 'static,
+    {
         let def = wf.live().ok_or_else(|| {
             format!(
                 "The workflow {:?} is not published. Publish it in the editor first.",
@@ -1279,7 +1304,10 @@ impl App {
         self.spawn_flow(
             prep,
             def.clone(),
-            Go::Fresh(inputs),
+            match started {
+                Some(m) => Go::Started(inputs, m),
+                None => Go::Fresh(inputs),
+            },
             cancel,
             None,
             move |app, outcome| {

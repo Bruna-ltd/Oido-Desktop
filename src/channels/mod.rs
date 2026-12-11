@@ -16,6 +16,7 @@ mod mrkdwn;
 mod press;
 mod send;
 pub mod slack;
+pub mod triggers;
 pub mod telegram;
 pub mod tools;
 pub mod whatsapp;
@@ -1054,6 +1055,10 @@ impl App {
         let at = now();
         for h in heard {
             self.log_heard(kind, &h, at);
+            // A message to the bot that starts a workflow is the workflow's, not the chat's.
+            if self.trigger_on(kind, &h, at) {
+                continue;
+            }
             if !matches!(h, Heard::Overheard(_)) {
                 self.hear(kind, h, at);
             }
@@ -1899,6 +1904,84 @@ mod tests {
             app.channels.telegram.chats.is_empty(),
             "no chat was opened for it"
         );
+    }
+
+    #[test]
+    fn a_message_that_fits_a_published_trigger_runs_its_workflow_and_the_result_goes_back() {
+        use crate::workflow::definition::{Definition, MessageTrigger, Trigger};
+        let db = TempDb::new();
+        let (mut app, seen) = paired(
+            &db,
+            vec![text_stream("From the agent"), text_stream("Paused, so me")],
+        );
+        let agent = app.current().unwrap().id.clone();
+        let mut def: Definition = serde_json::from_value(json!({"steps": [
+            {"id": "c", "kind": "code", "script": "\"Got \" + message.text + \" from \" + message.sender_name"}
+        ]}))
+        .unwrap();
+        def.trigger = Trigger::Message(MessageTrigger {
+            channel: "telegram".into(),
+            when: "message.text.starts_with(\"invoice\")".into(),
+            reply: true,
+            ..MessageTrigger::default()
+        });
+        let wf = crate::workflow::Saved {
+            id: "w1".into(),
+            name: "Invoices".into(),
+            definition: def,
+            created_at: now(),
+            ..crate::workflow::Saved::default()
+        };
+        app.save("w", |db| db.insert_workflow(&wf));
+        app.list_workflow(&agent, &wf.id, true);
+        app.workflows.push(wf);
+        app.publish_workflow("w1").unwrap();
+        let generation = app.channels.telegram.generation;
+        let _ = said(&mut app);
+
+        // It fits: the workflow answers, quoting the message, and the agent never hears it.
+        let mut h = heard(ADA, "invoice 7", now());
+        if let Heard::Message { id, .. } = &mut h {
+            *id = Some("m7".into());
+        }
+        app.channel_heard(T, generation, vec![h]);
+        let sent = std::mem::take(&mut app.channels.telegram.sent);
+        let reply = sent.iter().find_map(|o| match o {
+            Out::Say { text, quote, .. } => Some((text.clone(), quote.clone())),
+            _ => None,
+        });
+        let Some((text, quote)) = reply else {
+            panic!("no reply went back: {sent:?}");
+        };
+        assert!(text.starts_with("Got invoice 7 from"), "{text}");
+        assert!(quote.is_some(), "it quotes the message it answers");
+        assert!(seen.try_recv().is_err(), "the agent was not asked");
+        assert_eq!(app.wf_runs.len(), 0, "the page's list is not touched");
+        assert!(app.wf_jobs.is_empty(), "the run is over");
+
+        // It does not fit: the agent's chat gets it as before.
+        app.channel_heard(T, generation, vec![heard(ADA, "lunch?", now())]);
+        assert!(seen.recv().unwrap().contains("lunch?"));
+        assert_eq!(said(&mut app), vec!["From the agent".to_owned()]);
+
+        // While it runs already, a message waits, and goes when the run ends.
+        app.wf_jobs.insert("w1".into(), Default::default());
+        app.channel_heard(T, generation, vec![heard(ADA, "invoice 8", now())]);
+        assert!(said(&mut app).is_empty(), "it waits");
+        app.held_run_ended("w1");
+        assert!(said(&mut app)[0].starts_with("Got invoice 8"));
+
+        // Too many runs in an hour: it pauses itself, and the message goes on to the chat.
+        for _ in 0..28 {
+            app.channel_heard(T, generation, vec![heard(ADA, "invoice x", now())]);
+        }
+        assert_eq!(said(&mut app).len(), 28);
+        assert!(app.msg_runs.paused.is_empty());
+        app.channel_heard(T, generation, vec![heard(ADA, "invoice y", now())]);
+        assert!(app.msg_runs.paused.contains("w1"));
+        assert!(seen.recv().unwrap().contains("invoice y"), "the chat got it");
+        app.publish_workflow("w1").unwrap();
+        assert!(app.msg_runs.paused.is_empty(), "publishing again turns it back on");
     }
 
     #[test]
