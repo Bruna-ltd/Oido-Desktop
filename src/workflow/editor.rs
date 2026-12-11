@@ -1064,19 +1064,22 @@ pub struct InputRow {
 }
 
 /// Leaves `node` holding only the way down to the step at `index` of the list `place` names, and
-/// that step last in its list.
+/// that step last in its list. Of a `parallel` step only the branch on the way runs; the other
+/// blocks of an `if`, `switch` or `try` stay, since only one of them runs anyway, and emptied they
+/// would not be a workflow that can run.
 fn cut_after(node: &mut Node, place: &[(usize, usize)], index: usize) {
-    let Some(&(_, block)) = place.first() else {
+    let Some(&(_, mut block)) = place.first() else {
         return;
     };
-    for (b, other) in node.blocks.iter_mut().enumerate() {
-        if b != block {
-            other.steps.clear();
-        }
+    if node.kind == PARALLEL && block < node.blocks.len() {
+        let kept = node.blocks.swap_remove(block);
+        node.blocks = vec![kept];
+        block = 0;
     }
     let Some(list) = node.blocks.get_mut(block).map(|b| &mut b.steps) else {
         return;
     };
+    let before = list.len();
     match place.get(1) {
         Some(&(next, _)) => {
             list.truncate(next + 1);
@@ -1085,6 +1088,10 @@ fn cut_after(node: &mut Node, place: &[(usize, usize)], index: usize) {
             }
         }
         None => list.truncate(index + 1),
+    }
+    // What a loop collects may be made by a step cut away: then it gives what its last step gave.
+    if list.len() < before {
+        node.set_field("collect", "");
     }
 }
 
@@ -3472,6 +3479,37 @@ mod tests {
         // A step that is not finished is said so, by what is wrong with it.
         let bad = e.definition_through(&at(vec![(1, 0)], 1)).unwrap_err();
         assert!(bad.iter().any(|p| p.contains("needs a tool")), "{bad:?}");
+    }
+
+    #[test]
+    fn a_step_in_a_branch_or_a_loop_runs_alone_though_the_rest_needs_what_is_cut() {
+        let e = Editor::from_saved(&saved(json!({"steps": [
+            {"id": "both", "kind": "parallel", "bind": "r", "branches": [
+                {"name": "mail", "steps": [{"id": "m", "kind": "tool", "tool": "shell", "args": {"command": "a"}}]},
+                {"name": "cal", "steps": [{"id": "c", "kind": "tool", "tool": "shell", "args": {"command": "b"}}]}
+            ]},
+            {"id": "each", "kind": "for_each", "over": "[1]", "collect": "kept", "steps": [
+                {"id": "first", "kind": "tool", "tool": "shell", "args": {"command": "c"}},
+                {"id": "keep", "kind": "tool", "tool": "shell", "bind": "kept", "args": {"command": "d"}}
+            ]},
+            {"id": "pick", "kind": "if", "cond": "true", "then": [
+                {"id": "yes", "kind": "tool", "tool": "shell", "args": {"command": "e"}}
+            ], "else": [
+                {"id": "no", "kind": "tool", "tool": "shell", "args": {"command": "f"}}
+            ]}
+        ]})));
+        let at = |place: Vec<(usize, usize)>, index| Loc { place, index };
+        // Only the branch the step is in runs; the other is not emptied into a fault.
+        let cal = e.definition_through(&at(vec![(0, 1)], 0)).unwrap();
+        assert_eq!(cal.steps[0].branches.len(), 1);
+        assert_eq!(cal.steps[0].branches[0].name, "cal");
+        // A loop cut short gives what its last step gave, not what a cut step was to make.
+        let first = e.definition_through(&at(vec![(1, 0)], 0)).unwrap();
+        assert_eq!(first.steps[1].collect.as_deref().unwrap_or(""), "");
+        let whole = e.definition_through(&at(vec![(1, 0)], 1)).unwrap();
+        assert_eq!(whole.steps[1].collect.as_deref(), Some("kept"));
+        // A step in the else of an if.
+        assert!(e.definition_through(&at(vec![(2, 1)], 0)).is_ok());
     }
 
     #[test]
