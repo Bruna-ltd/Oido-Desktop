@@ -876,9 +876,8 @@ impl App {
                 ));
             }
             if let crate::mcp::Transport::Channel(kind) = server.transport {
-                let reach = self.channel_reach(kind, name)?;
                 if crate::channels::tools::reach_for(&prep.channels, name).is_none() {
-                    prep.channels.push(reach);
+                    prep.channels.push(self.channel_reach(kind));
                 }
                 continue;
             }
@@ -2578,17 +2577,43 @@ mod tests {
             ("42".to_owned(), "Done.".to_owned())
         );
 
+        // Lists and reads come from what the channel heard, taken when the run starts.
+        app.save("log", |db| {
+            db.log_channel_message(
+                crate::channels::Kind::Telegram,
+                &crate::channels::Logged {
+                    chat: "42".into(),
+                    chat_name: None,
+                    sender: "42".into(),
+                    sender_name: "Ada".into(),
+                    at: now(),
+                    text: "Lunch at one?".into(),
+                    file: None,
+                    msg_id: Some("m1".into()),
+                },
+            )
+        });
+        let tool_step = |id: &str, tool: &str, bind: &str| Step {
+            id: id.into(),
+            kind: "tool".into(),
+            tool: Some(tool.into()),
+            args: Some(Default::default()),
+            bind: Some(bind.into()),
+            ..Step::default()
+        };
         let w = save_workflow(
             &mut app,
-            vec![step("mcp__telegram__list_contacts")],
+            vec![
+                tool_step("who", "mcp__telegram__list_contacts", "who"),
+                tool_step("read", "mcp__telegram__read_messages", "heard"),
+            ],
             json!({}),
         );
-        let me = app.current().unwrap().id.clone();
-        let why = app
-            .prepare_flow(&me, Some(&w.id), &w.definition)
-            .err()
-            .unwrap();
-        assert!(why.contains("cannot run in a workflow yet"), "{why}");
+        app.wf_open = Some(w.id.clone());
+        app.run_open_workflow();
+        let run = app.wf_runs.iter().find(|r| r.workflow_id == w.id).unwrap();
+        assert_eq!(run.status, RunStatus::Succeeded, "{}", run.error);
+        assert!(run.output.contains("Lunch at one?"), "{}", run.output);
     }
 
     #[test]

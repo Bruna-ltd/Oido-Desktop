@@ -883,15 +883,18 @@ trailing `?` means optional. The same map on `delegate(#{agent, task, reply})`. 
 
 ## Channel sends from steps (ADR-15)
 
-A step can call a connected channel's `send_message` or `send_file` (`mcp__telegram__send_message`),
-like any MCP tool. `list_contacts` and `read_messages` are refused before the run starts, for now.
+A step can call any of a connected channel's tools (`mcp__telegram__send_message`, `send_file`,
+`list_contacts`, `read_messages`), like any MCP tool. What a list or read gives back is outside
+text, the same as any MCP tool's result.
 
 - **Taken at the start, not asked of the app.** When a run starts, `prepare_flow` copies what each
   channel it uses needs: the paired people, recent chats from the log (so `to` can name one by its
   title), the sign-in, and the channel's outbox. The run's worker sends from that copy
   (`channels::tools::Reach`), with no access to the app or the database. Asking the UI thread for
   each call would need a second request-and-answer path and could block. The cost is that someone
-  paired or unpaired mid-run is not seen until the next run. If the bot stops, the send fails as
+  paired or unpaired mid-run is not seen until the next run, and `read_messages` sees only what
+  was heard before the run started. A run started by a message already has that message. On
+  Slack, reading a chat also asks Slack for its history, from the worker. If the bot stops, the send fails as
   the step's error: "the Telegram bot stopped".
 - **One set of rules for `to`.** Chats and steps use the same recipient lookup and the same checks
   for messages and files.

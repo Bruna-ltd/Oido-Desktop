@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::log::{self, Logged, Read};
 use super::send::{self, Note, Upload};
-use super::{Channel, Creds, Kind, Out, Paired, Place};
+use super::{Creds, Kind, Out, Paired, Place};
 use crate::app::App;
 use crate::command::Finish;
 use crate::completion::ToolSpec;
@@ -267,10 +267,10 @@ fn raw_id(kind: Kind, to: &str) -> Option<String> {
     }
 }
 
-/// Whom `c` reaches, in words for the model: the people paired, and the chats in `heard` (newest
-/// first).
-fn contacts(kind: Kind, c: &Channel, heard: &[Logged]) -> String {
-    let mut out = paired(kind, c);
+/// Whom `kind` reaches, in words for the model: the people paired (`users`), and the chats in
+/// `heard` (newest first).
+fn contacts(kind: Kind, users: &[Paired], heard: &[Logged]) -> String {
+    let mut out = paired(kind, users);
     let recent = log::chats(heard, RECENT_CHATS);
     if !recent.is_empty() {
         out.push_str("\n\nChats heard lately, most recent first:");
@@ -287,17 +287,16 @@ fn contacts(kind: Kind, c: &Channel, heard: &[Logged]) -> String {
     out
 }
 
-/// The people paired on `c`, in words for the model.
-fn paired(kind: Kind, c: &Channel) -> String {
-    if c.users.is_empty() {
+/// The people paired on `kind`, in words for the model.
+fn paired(kind: Kind, users: &[Paired]) -> String {
+    if users.is_empty() {
         return format!(
             "No one is paired on {} yet. {}",
             kind.title(),
             to_hint(kind)
         );
     }
-    let lines: Vec<String> = c
-        .users
+    let lines: Vec<String> = users
         .iter()
         .map(|u| {
             let handle = u
@@ -444,109 +443,12 @@ impl App {
         tool: &str,
         args: &Value,
     ) -> Result<(), String> {
-        let now = crate::app::now();
-        let heard = self.channel_log(kind, now - log::KEEP_SECS, SCAN);
+        let heard = self.channel_log(kind, crate::app::now() - log::KEEP_SECS, SCAN);
         let c = self.channels.get(kind);
-        let slack = match &c.creds {
-            Some(Creds::Slack(tokens)) => Some((tokens.clone(), c.api.clone())),
-            _ => None,
-        };
-        let base = |api: &Option<String>| api.clone().unwrap_or_else(|| super::slack::API.into());
-        if tool == LIST_CONTACTS {
-            let text = contacts(kind, c, &heard);
-            let Some((tokens, api)) = slack else {
-                self.answer_now(sid, call_id, text);
-                return Ok(());
-            };
-            let job = move || match super::slack::directory(&base(&api), &tokens.bot) {
-                Ok(super::slack::Directory { people, channels }) => format!(
-                    "{text}\n\nIn the workspace:\n{}\n\nChannels the app is in:\n{}",
-                    list(
-                        people
-                            .iter()
-                            .map(|(id, name, handle)| format!("- {name} (@{handle}): id {id}"))
-                    ),
-                    list(
-                        channels
-                            .iter()
-                            .map(|(id, name)| format!("- {name}: id {id}"))
-                    )
-                ),
-                Err(e) => format!(
-                    "{text}\n\n(Slack's list of people and channels could not be read: {e}.)"
-                ),
-            };
-            self.run_channel_job(sid, call_id, "Stopped.", Box::new(job));
-            return Ok(());
+        match read(kind, &c.users, heard, &c.creds, &c.api, tool, args)? {
+            Answer::Now(text) => self.answer_now(sid, call_id, text),
+            Answer::Later(job) => self.run_channel_job(sid, call_id, "Stopped.", job),
         }
-        let text = |key: &str| {
-            args.get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-        };
-        let read = Read {
-            chat: text("chat"),
-            from: text("from"),
-            since: log::since(text("since"), now)?,
-            limit: Read::limit(args.get("limit").and_then(Value::as_u64)),
-        };
-        let mut where_ = format!("on {}", kind.title());
-        if let Some(chat) = read.chat {
-            where_.push_str(&format!(" in {chat}"));
-        }
-        if let Some(from) = read.from {
-            where_.push_str(&format!(" from {from}"));
-        }
-        where_.push_str(&format!(" since {}", log::stamp(read.since)));
-        let empty = format!(
-            "Nothing {where_}. Oido keeps what {} brings it while it runs, for 30 days{}.",
-            kind.title(),
-            match kind {
-                Kind::Telegram =>
-                    "; in a group the bot sees every message only with its privacy mode off (BotFather, /setprivacy)",
-                Kind::Slack => "; in channels only where the app was added",
-                Kind::WhatsApp => "",
-            }
-        );
-        // On Slack a chat is read from Slack itself, which keeps what came before Oido heard it.
-        let live = slack.zip(read.chat).and_then(|(slack, chat)| {
-            heard
-                .iter()
-                .find(|m| log::in_chat(m, chat))
-                .map(|m| (m.chat.clone(), m.chat_name.clone()))
-                .or_else(|| raw_id(Kind::Slack, chat).map(|id| (id, None)))
-                .map(|place| (slack, place))
-        });
-        let logged = read.pick(heard);
-        let Some(((tokens, api), (id, title))) = live else {
-            self.answer_now(sid, call_id, log::render(&logged, &where_, &empty));
-            return Ok(());
-        };
-        let (since, limit, from) = (read.since, read.limit, read.from.map(str::to_owned));
-        let job = move || match super::slack::history(
-            &base(&api),
-            &tokens.bot,
-            &id,
-            title.as_deref(),
-            since,
-            limit,
-        ) {
-            Ok(all) => {
-                let read = Read {
-                    chat: None,
-                    from: from.as_deref(),
-                    since,
-                    limit,
-                };
-                log::render(&read.pick(all), &where_, &empty)
-            }
-            Err(e) => format!(
-                "{}\n\n(Slack's own history could not be read: {e}. This is what Oido heard.)",
-                log::render(&logged, &where_, &empty)
-            ),
-        };
-        self.run_channel_job(sid, call_id, "Stopped.", Box::new(job));
         Ok(())
     }
 
@@ -555,6 +457,123 @@ impl App {
         self.resolve(sid, call_id, text, true);
         self.start_next_command(sid);
     }
+}
+
+/// What a list or read gives back: at once, or from a job that asks the channel too.
+enum Answer {
+    Now(String),
+    Later(Box<dyn FnOnce() -> String + Send>),
+}
+
+/// `list_contacts` or `read_messages` on `kind`, from what the channel `heard` lately, and on Slack
+/// from Slack too.
+fn read(
+    kind: Kind,
+    users: &[Paired],
+    heard: Vec<Logged>,
+    creds: &Option<Creds>,
+    api: &Option<String>,
+    tool: &str,
+    args: &Value,
+) -> Result<Answer, String> {
+    let now = crate::app::now();
+    let slack = match creds {
+        Some(Creds::Slack(tokens)) => Some((tokens.clone(), api.clone())),
+        _ => None,
+    };
+    let base = |api: &Option<String>| api.clone().unwrap_or_else(|| super::slack::API.into());
+    if tool == LIST_CONTACTS {
+        let text = contacts(kind, users, &heard);
+        let Some((tokens, api)) = slack else {
+            return Ok(Answer::Now(text));
+        };
+        let job = move || match super::slack::directory(&base(&api), &tokens.bot) {
+            Ok(super::slack::Directory { people, channels }) => format!(
+                "{text}\n\nIn the workspace:\n{}\n\nChannels the app is in:\n{}",
+                list(
+                    people
+                        .iter()
+                        .map(|(id, name, handle)| format!("- {name} (@{handle}): id {id}"))
+                ),
+                list(
+                    channels
+                        .iter()
+                        .map(|(id, name)| format!("- {name}: id {id}"))
+                )
+            ),
+            Err(e) => {
+                format!("{text}\n\n(Slack's list of people and channels could not be read: {e}.)")
+            }
+        };
+        return Ok(Answer::Later(Box::new(job)));
+    }
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    };
+    let read = Read {
+        chat: text("chat"),
+        from: text("from"),
+        since: log::since(text("since"), now)?,
+        limit: Read::limit(args.get("limit").and_then(Value::as_u64)),
+    };
+    let mut where_ = format!("on {}", kind.title());
+    if let Some(chat) = read.chat {
+        where_.push_str(&format!(" in {chat}"));
+    }
+    if let Some(from) = read.from {
+        where_.push_str(&format!(" from {from}"));
+    }
+    where_.push_str(&format!(" since {}", log::stamp(read.since)));
+    let empty = format!(
+        "Nothing {where_}. Oido keeps what {} brings it while it runs, for 30 days{}.",
+        kind.title(),
+        match kind {
+            Kind::Telegram =>
+                "; in a group the bot sees every message only with its privacy mode off (BotFather, /setprivacy)",
+            Kind::Slack => "; in channels only where the app was added",
+            Kind::WhatsApp => "",
+        }
+    );
+    // On Slack a chat is read from Slack itself, which keeps what came before Oido heard it.
+    let live = slack.zip(read.chat).and_then(|(slack, chat)| {
+        heard
+            .iter()
+            .find(|m| log::in_chat(m, chat))
+            .map(|m| (m.chat.clone(), m.chat_name.clone()))
+            .or_else(|| raw_id(Kind::Slack, chat).map(|id| (id, None)))
+            .map(|place| (slack, place))
+    });
+    let logged = read.pick(heard);
+    let Some(((tokens, api), (id, title))) = live else {
+        return Ok(Answer::Now(log::render(&logged, &where_, &empty)));
+    };
+    let (since, limit, from) = (read.since, read.limit, read.from.map(str::to_owned));
+    let job = move || match super::slack::history(
+        &base(&api),
+        &tokens.bot,
+        &id,
+        title.as_deref(),
+        since,
+        limit,
+    ) {
+        Ok(all) => {
+            let read = Read {
+                chat: None,
+                from: from.as_deref(),
+                since,
+                limit,
+            };
+            log::render(&read.pick(all), &where_, &empty)
+        }
+        Err(e) => format!(
+            "{}\n\n(Slack's own history could not be read: {e}. This is what Oido heard.)",
+            log::render(&logged, &where_, &empty)
+        ),
+    };
+    Ok(Answer::Later(Box::new(job)))
 }
 
 /// The message a `send_message` call asks for, to `who`, checked.
@@ -648,8 +667,23 @@ pub(crate) struct Reach {
 }
 
 impl Reach {
-    /// Sends what step call `tool` asks; blocks. What it says, or why it was not sent.
+    /// Does what step call `tool` asks; blocks. What it gives back, or why it failed.
     pub(crate) fn call(&self, tool: &str, args: &Value, root: &Path) -> Result<String, String> {
+        if tool == LIST_CONTACTS || tool == READ_MESSAGES {
+            let heard = self.known.clone();
+            return match read(
+                self.kind,
+                &self.users,
+                heard,
+                &self.creds,
+                &self.api,
+                tool,
+                args,
+            )? {
+                Answer::Now(text) => Ok(text),
+                Answer::Later(job) => Ok(job()),
+            };
+        }
         let to = args.get("to").and_then(Value::as_str);
         let who = recipient(
             self.kind,
@@ -671,18 +705,13 @@ impl Reach {
                 None,
             )?
             .send(),
-            _ => return Err(cannot_run(&qualified(self.kind, tool))),
+            _ => return Err(format!("{} has no tool called {tool}.", self.kind.title())),
         };
         match said.strip_prefix("Error: ") {
             Some(why) => Err(why.to_owned()),
             None => Ok(said),
         }
     }
-}
-
-/// Why workflow step tool `name` cannot run.
-fn cannot_run(name: &str) -> String {
-    format!("{name} cannot run in a workflow yet; only send_message and send_file can.")
 }
 
 /// The reach of `all` channel tool `name` uses, with the tool's own name.
@@ -709,14 +738,10 @@ pub(crate) fn bind(all: &mut [Reach], message: &Value) {
 }
 
 impl App {
-    /// How a workflow's step reaches `kind` for channel tool `name`, or why it cannot.
-    pub(crate) fn channel_reach(&self, kind: Kind, name: &str) -> Result<Reach, String> {
-        let tool = parse(name).map(|(_, t)| t);
-        if !matches!(tool, Some(SEND_MESSAGE | SEND_FILE)) {
-            return Err(format!("This workflow uses {}", cannot_run(name)));
-        }
+    /// How a workflow's steps reach `kind`.
+    pub(crate) fn channel_reach(&self, kind: Kind) -> Reach {
         let c = self.channels.get(kind);
-        Ok(Reach {
+        Reach {
             kind,
             users: c.users.clone(),
             known: self.channel_log(kind, crate::app::now() - log::KEEP_SECS, SCAN),
@@ -724,7 +749,7 @@ impl App {
             api: c.api.clone(),
             outbox: c.link.as_ref().map(super::Link::outbox),
             bound: None,
-        })
+        }
     }
 }
 
@@ -742,7 +767,7 @@ fn list(lines: impl Iterator<Item = String>) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::channels::Paired;
+    use crate::channels::Channel;
 
     fn person(id: &str, name: &str, handle: Option<&str>, trusted: bool) -> Paired {
         Paired {
@@ -874,10 +899,10 @@ mod tests {
             person("1", "Ada", Some("ada"), true),
             person("2", "Bob", None, false),
         ]);
-        let said = contacts(Kind::Slack, &c, &[]);
+        let said = contacts(Kind::Slack, &c.users, &[]);
         assert!(said.contains("- Ada (@ada): id 1, the owner"), "{said}");
         assert!(said.contains("- Bob: id 2\n"), "{said}");
-        assert!(contacts(Kind::Slack, &channel(Vec::new()), &[]).starts_with("No one is paired"));
+        assert!(contacts(Kind::Slack, &[], &[]).starts_with("No one is paired"));
     }
 
     fn heard(chat: &str, title: Option<&str>, who: &str, at: i64) -> Logged {
@@ -921,7 +946,7 @@ mod tests {
             heard("g", Some("Family"), "Mom", 20),
             heard("g", Some("Family"), "Dad", 10),
         ];
-        let said = contacts(Kind::WhatsApp, &c, &known);
+        let said = contacts(Kind::WhatsApp, &c.users, &known);
         assert!(said.contains("Chats heard lately"), "{said}");
         assert!(
             said.contains("- Family: chat id g, 2 messages, last "),
