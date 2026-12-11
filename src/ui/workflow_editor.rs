@@ -1084,6 +1084,14 @@ fn trigger_form(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
                 );
             }
         }
+        if m.heard == Heard::All {
+            out = out.child(
+                text("It only watches: messages to the bot still reach the chat, and a run sends no reply.")
+                    .font(k.ty.caption())
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
         let others = s.listening_on(&m.channel, ed.workflow.as_deref());
         if !others.is_empty() {
             out = out.child(

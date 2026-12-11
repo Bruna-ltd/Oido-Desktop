@@ -1924,7 +1924,11 @@ mod tests {
         let db = TempDb::new();
         let (mut app, seen) = paired(
             &db,
-            vec![text_stream("From the agent"), text_stream("Paused, so me")],
+            vec![
+                text_stream("From the agent"),
+                text_stream("Paused, so me"),
+                text_stream("Watched, so me"),
+            ],
         );
         let agent = app.current().unwrap().id.clone();
         let mut def: Definition = serde_json::from_value(json!({"steps": [
@@ -1997,6 +2001,19 @@ mod tests {
         assert!(seen.recv().unwrap().contains("invoice y"), "the chat got it");
         app.publish_workflow("w1").unwrap();
         assert!(app.msg_runs.paused.is_empty(), "publishing again turns it back on");
+
+        // One that hears every message only watches: it runs, and the chat still answers.
+        if let Trigger::Message(m) = &mut app.workflows[0].definition.trigger {
+            m.heard = crate::workflow::definition::Heard::All;
+        }
+        app.publish_workflow("w1").unwrap();
+        let _ = said(&mut app);
+        let runs = |app: &App| app.store.as_ref().unwrap().list_workflow_runs("w1", 100).unwrap().len();
+        let before = runs(&app);
+        app.channel_heard(T, generation, vec![heard(ADA, "invoice z", now())]);
+        assert!(seen.recv().unwrap().contains("invoice z"), "the chat got it");
+        assert_eq!(runs(&app), before + 1, "and the workflow ran");
+        assert_eq!(said(&mut app), vec!["Watched, so me".to_owned()], "no reply from the run");
     }
 
     #[test]

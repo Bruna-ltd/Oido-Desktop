@@ -974,6 +974,9 @@ script's journal still matches a `generate` without fields.
   give it as `message`, as from you (trusted, so not outside text); when "Only when" is false for
   it the run still goes, with a note saying a real message like it would not start it.
   `execute_through` now takes the message too.
+- After the first live try: a trigger that hears every message only watches. It runs, but
+  never takes a message to the bot from the chat and never replies (no double answer). Only a
+  to-the-bot trigger takes the message and answers it.
 - Still to do: a live test on the real Telegram bot.
 
 T-phases first: small, and M2's reply (`reply: true`) is better with a typed answer to send.

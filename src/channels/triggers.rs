@@ -79,6 +79,9 @@ impl App {
             return false;
         };
         let trusted = seen.message["trusted"].as_bool() == Some(true);
+        // Only a trigger for messages to the bot takes one from the chat (and answers it); one
+        // that hears every message watches, and the chat still answers.
+        let takes = seen.to_bot && m.heard == Hears::ToBot;
         let who = format!(
             "{}: {}{}",
             kind.title(),
@@ -92,14 +95,14 @@ impl App {
         let pending = Pending {
             kind,
             outside: (!trusted).then_some("a message from someone other than you"),
-            reply: (seen.to_bot && m.reply)
+            reply: (takes && m.reply)
                 .then(|| seen.place.clone().map(|p| (p, seen.quote.clone())))
                 .flatten(),
             message: seen.message,
             who,
         };
         let taken = self.start_or_wait(&wf.id, pending, now);
-        seen.to_bot && taken
+        takes && taken
     }
 
     /// What `heard` is as a run reads it: a message to the bot or one only seen, never a command
