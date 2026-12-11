@@ -698,6 +698,11 @@ pub static SCENES: &[Scene] = &[
     ("settings-browser", |s| {
         s.route = Route::Settings;
     }),
+    ("settings-voice", |s| {
+        s.route = Route::Settings;
+        s.voice.on = true;
+        s.voice.model = crate::stt::Model::Downloading(312_000_000);
+    }),
     ("extensions", |s| {
         s.ext.account = crate::extensions::AccountView {
             client_id: "1234-abcd.apps.googleusercontent.com".into(),

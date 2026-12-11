@@ -242,6 +242,8 @@ pub struct App {
     pub setup_look_done: bool,
     /// This app's own updates: on their own or not, and where they stand.
     pub updates: crate::update::Updates,
+    /// Settings → Voice notes: on or off, and the speech model (docs/voice-notes.md).
+    pub voice: crate::stt::Voice,
     /// Model prices, the catalog's and yours, for working out cost; and whether the catalog is
     /// being fetched.
     pub prices: crate::usage::Prices,
@@ -483,6 +485,7 @@ impl App {
             theme_open: false,
             setup_look_done: false,
             updates: crate::update::Updates::new(persist::auto_update(store.as_ref())),
+            voice: crate::stt::Voice::load(store.as_ref()),
             schedules: Vec::new(),
             firing: std::collections::HashMap::new(),
             run_schedules: persist::run_schedules(store.as_ref()),
