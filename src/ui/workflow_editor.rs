@@ -1365,7 +1365,17 @@ fn finishing(s: &App, c: &Complete, edit: &TextEdit, k: &Kit, layer: &mut Vec<El
         .build(k, layer);
 }
 
-/// [`field`] that also finishes the names typed in it, when it is given what it may name.
+/// What a box does with a key before its editor does; true when it took the key.
+type KeyHook = Box<dyn Fn(&mut App, &rune::KeyEvent) -> bool>;
+
+/// The key hook of a box that finishes the names typed in it, when it is given what it may name.
+fn completes(complete: Option<Complete>) -> Option<KeyHook> {
+    complete.map(|c| {
+        Box::new(move |s: &mut App, key: &rune::KeyEvent| s.wf_complete_key(&c, key)) as KeyHook
+    })
+}
+
+/// [`field`] that also hears keys first, as a box that finishes names does (see [`completes`]).
 #[allow(clippy::too_many_arguments)]
 fn field_with(
     label: &str,
@@ -1374,7 +1384,7 @@ fn field_with(
     hint: &str,
     lines: usize,
     names: Option<El>,
-    complete: Option<Complete>,
+    keys: Option<KeyHook>,
     k: &Kit,
     f: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static,
 ) -> El {
@@ -1413,10 +1423,8 @@ fn field_with(
                     .caret(c.text_base, k.selection())
                     .label(label.to_owned())
                     .on_edit(f);
-                match complete {
-                    Some(c) => {
-                        input.on_input_key(move |s: &mut App, key, _| s.wf_complete_key(&c, key))
-                    }
+                match keys {
+                    Some(hook) => input.on_input_key(move |s: &mut App, key, _| hook(s, key)),
                     None => input,
                 }
             }),
@@ -1890,7 +1898,7 @@ pub(super) fn card(
             spec.hint,
             spec.lines,
             None,
-            complete,
+            completes(complete),
             k,
             move |s: &mut App| s.editor_text(&Target::Field(f_at.clone(), i)),
         ));
@@ -2163,7 +2171,7 @@ fn tool_params(s: &App, at: &Loc, n: &Node, key: &str, k: &Kit, layer: &mut Vec<
                     &p.about,
                     p.lines,
                     None,
-                    complete,
+                    completes(complete),
                     k,
                     move |s: &mut App| {
                         s.editor_text(&Target::Param(at_for.clone(), name.clone(), kind))
@@ -2451,13 +2459,18 @@ fn inside(
         let name_at = at.clone();
         let rm = at.clone();
         head = head
-            .child(col().grow(1.0).child(field(
+            .child(col().grow(1.0).child(field_with(
                 "Name",
                 &block.when,
                 &format!("wfe-branch-{key}-{b}"),
                 "fetch",
                 1,
                 None,
+                // A branch's name is how its result is read, so a space typed in it is an underscore.
+                Some({
+                    let at = Target::When(name_at.clone(), b);
+                    Box::new(move |s: &mut App, key: &rune::KeyEvent| s.editor_name_key(&at, key))
+                }),
                 k,
                 move |s: &mut App| s.editor_text(&Target::When(name_at.clone(), b)),
             )))

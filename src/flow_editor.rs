@@ -1763,6 +1763,19 @@ impl App {
         self.autosave();
     }
 
+    /// A key in a box that holds a name: a space typed goes in as an underscore. True when it took
+    /// the key.
+    pub fn editor_name_key(&mut self, which: &Target, key: &rune::KeyEvent) -> bool {
+        let m = key.mods;
+        match &key.key {
+            rune::Key::Text(t) if t.contains(' ') && !(m.cmd || m.ctrl || m.alt) => {
+                self.editor_text(which).insert(&t.replace(' ', "_"));
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn editor_insert(&mut self, which: &Target, braces: bool, name: &str) {
         let text = if braces {
             format!("{{{{{name}}}}}")
@@ -2164,6 +2177,36 @@ mod tests {
         app.roster.current_mut().unwrap().tools = vec![crate::tools::SHELL.into()];
         app.go(Route::Workflows);
         app
+    }
+
+    #[test]
+    fn a_space_in_a_branch_name_becomes_an_underscore_typed_or_pasted() {
+        let db = TempDb::new();
+        let mut app = on_the_page(&db);
+        app.new_workflow();
+        pick_me(&mut app);
+        app.editor_add(&Vec::new(), "Parallel");
+        let name = Target::When(top(0), 0);
+        set(&mut app, &name, "ClickUp");
+        app.editor_text(&name).set_caret(7);
+        let space = rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        };
+        assert!(app.editor_name_key(&name, &space));
+        assert_eq!(app.editor_text(&name).text, "ClickUp_");
+        let enter = rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        };
+        assert!(
+            !app.editor_name_key(&name, &enter),
+            "other keys go to the box"
+        );
+        // One pasted, or kept from before, is saved with underscores.
+        set(&mut app, &name, "ClickUp OidoDesktop");
+        let def = app.wf_editor.as_ref().unwrap().draft("w", 0).definition;
+        assert_eq!(def.steps[0].branches[0].name, "ClickUp_OidoDesktop");
     }
 
     #[test]

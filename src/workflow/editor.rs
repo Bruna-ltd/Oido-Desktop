@@ -1003,7 +1003,8 @@ impl Node {
                 s.on_error = self.go_on.then(|| CONTINUE.to_owned());
                 for b in &self.blocks {
                     s.branches.push(Branch {
-                        name: b.when.text.trim().to_owned(),
+                        // Pasted in, or kept from before spaces were typed as underscores.
+                        name: b.when.text.trim().replace(' ', "_"),
                         steps: steps(b, bad, at),
                     });
                 }
