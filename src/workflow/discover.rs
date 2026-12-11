@@ -68,6 +68,7 @@ pub fn read(reply: &str, result: &Value) -> Result<Vec<Field>, String> {
             name: name.to_owned(),
             kind,
             of: inside(value, 0),
+            ..Field::default()
         });
         if out.len() == MAX_FIELDS {
             break;
@@ -103,6 +104,7 @@ fn inside(value: &Value, depth: usize) -> Vec<Field> {
                 _ => FieldKind::Text,
             },
             of: inside(v, depth + 1),
+            ..Field::default()
         })
         .collect()
 }

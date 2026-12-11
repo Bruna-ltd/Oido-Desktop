@@ -269,19 +269,29 @@ fn shaped_message(message: &str, fields: &[Field]) -> String {
         .iter()
         .map(|f| {
             let kind = match f.kind {
-                FieldKind::Text => "text (a JSON string)",
-                FieldKind::Number => "a number (a JSON number)",
-                FieldKind::YesNo => "yes or no (true or false)",
-                FieldKind::List => "a list of text (a JSON array of strings)",
+                FieldKind::Text => "text (a JSON string)".to_owned(),
+                FieldKind::Number => "a number (a JSON number)".to_owned(),
+                FieldKind::YesNo => "yes or no (true or false)".to_owned(),
+                FieldKind::List => "a list of text (a JSON array of strings)".to_owned(),
+                FieldKind::Choice => format!(
+                    "exactly one of {} (a JSON string)",
+                    serde_json::to_string(&f.options).unwrap_or_default()
+                ),
             };
-            format!("- {}: {kind}", f.name)
+            let optional = if f.optional {
+                ", or null when there is none"
+            } else {
+                ""
+            };
+            format!("- {}: {kind}{optional}", f.name)
         })
         .collect();
     format!("{message}\n\nREPLY FIELDS:\n{}", lines.join("\n"))
 }
 
 /// The object a reply holds, with each field of the kind it was asked for. A number written as
-/// text, "yes" for true and a single value for a list are taken as meant; anything else is said.
+/// text, "yes" for true, a single value for a list and a choice in other case are taken as meant;
+/// an optional field left out is null; anything else is said.
 fn read_reply(text: &str, fields: &[Field]) -> Result<Value, String> {
     let (from, to) = match (text.find('{'), text.rfind('}')) {
         (Some(a), Some(b)) if a < b => (a, b),
@@ -294,11 +304,32 @@ fn read_reply(text: &str, fields: &[Field]) -> Result<Value, String> {
     };
     let mut made = Map::new();
     for f in fields {
-        let v = given
-            .get(&f.name)
-            .ok_or_else(|| format!("the field {:?} is missing", f.name))?;
+        let v = match given.get(&f.name) {
+            Some(v) if !v.is_null() => v,
+            _ if f.optional => {
+                made.insert(f.name.clone(), Value::Null);
+                continue;
+            }
+            _ => return Err(format!("the field {:?} is missing", f.name)),
+        };
         let wrong = || format!("the field {:?} is not {}", f.name, f.kind.label());
         let value = match (f.kind, v) {
+            (FieldKind::Choice, Value::String(_) | Value::Number(_) | Value::Bool(_)) => {
+                let said = template::as_text(v);
+                let said = said.trim();
+                let option = f
+                    .options
+                    .iter()
+                    .find(|o| o.trim().eq_ignore_ascii_case(said))
+                    .ok_or_else(|| {
+                        format!(
+                            "the field {:?} is {said:?}, not one of {}",
+                            f.name,
+                            f.options.join(", ")
+                        )
+                    })?;
+                Value::String(option.clone())
+            }
             (FieldKind::Text, Value::String(t)) => Value::String(t.clone()),
             (FieldKind::Text, Value::Number(_) | Value::Bool(_)) => {
                 Value::String(template::as_text(v))
@@ -1882,6 +1913,34 @@ mod tests {
             .map(|(_, a)| a["command"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(said, ["echo good b"]);
+    }
+
+    #[test]
+    fn a_choice_takes_its_option_as_written_and_an_optional_field_left_out_is_null() {
+        let fields: Vec<Field> = serde_json::from_value(json!([
+            {"name": "priority", "kind": "choice", "options": ["Low", "Urgent"]},
+            {"name": "due", "optional": true},
+            {"name": "n", "kind": "number", "optional": true}
+        ]))
+        .unwrap();
+        let got = read_reply(r#"{"priority": " urgent ", "n": null}"#, &fields).unwrap();
+        assert_eq!(got, json!({"priority": "Urgent", "due": null, "n": null}));
+        let why = read_reply(r#"{"priority": "soon"}"#, &fields).unwrap_err();
+        assert!(why.contains("not one of Low, Urgent"), "{why}");
+        // Required still means required, and odd numbers are refused.
+        let num = [Field {
+            name: "n".into(),
+            kind: FieldKind::Number,
+            ..Field::default()
+        }];
+        assert!(read_reply(r#"{"n": null}"#, &num).unwrap_err().contains("missing"));
+        for odd in ["0x1A", "1e999", "NaN", "inf"] {
+            assert!(read_reply(&format!(r#"{{"n": "{odd}"}}"#), &num).is_err(), "{odd}");
+        }
+        assert!(shaped_message("m", &fields).contains(
+            "- priority: exactly one of [\"Low\",\"Urgent\"] (a JSON string)"
+        ));
+        assert!(shaped_message("m", &fields).contains("- due: text (a JSON string), or null"));
     }
 
     #[test]

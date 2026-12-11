@@ -126,6 +126,7 @@ fn field_rows(
                 FieldKind::Number => "number",
                 FieldKind::YesNo => "yes or no",
                 FieldKind::List => "list",
+                FieldKind::Choice => "one of a list",
             }
             .to_owned(),
             branch,
@@ -327,8 +328,9 @@ mod tests {
             of: vec![Field {
                 name: "from".into(),
                 kind: FieldKind::Text,
-                of: Vec::new(),
+                ..Field::default()
             }],
+            ..Field::default()
         }];
         let r = rows("mail", None, &fields, &HashSet::new());
         assert_eq!(r.len(), 2);
@@ -383,8 +385,9 @@ mod tests {
             of: vec![Field {
                 name: "subject".into(),
                 kind: FieldKind::Text,
-                of: Vec::new(),
+                ..Field::default()
             }],
+            ..Field::default()
         }];
         // One press selects; a second soon after opens it; selecting another closes it.
         app.press_step(second.clone());

@@ -149,10 +149,18 @@ pub enum FieldKind {
     YesNo,
     /// A list of text.
     List,
+    /// One of the field's `options`.
+    Choice,
 }
 
 impl FieldKind {
-    pub const ALL: [FieldKind; 4] = [Self::Text, Self::Number, Self::YesNo, Self::List];
+    pub const ALL: [FieldKind; 5] = [
+        Self::Text,
+        Self::Number,
+        Self::YesNo,
+        Self::List,
+        Self::Choice,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -160,6 +168,7 @@ impl FieldKind {
             Self::Number => "number",
             Self::YesNo => "yes or no",
             Self::List => "list of text",
+            Self::Choice => "one of a list",
         }
     }
 }
@@ -173,6 +182,12 @@ pub struct Field {
     /// What it holds inside, when it is an object or a list of objects (found from the real value).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub of: Vec<Field>,
+    /// choice: the values it may be.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// May be left out: then it is null, never empty text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
 }
 
 /// One case of a `switch`: the steps run when its value equals the one switched on.
@@ -668,6 +683,23 @@ impl Check<'_> {
                 } else if names.len() != s.reply.len() {
                     self.bad
                         .push(format!("{at}: the reply fields must have different names"));
+                }
+                for f in s.reply.iter().filter(|f| f.kind == FieldKind::Choice) {
+                    let distinct: BTreeSet<String> = f
+                        .options
+                        .iter()
+                        .map(|o| o.trim().to_lowercase())
+                        .collect();
+                    if f.options.is_empty()
+                        || f.options.len() > MAX_OPTIONS
+                        || distinct.len() != f.options.len()
+                        || distinct.contains("")
+                    {
+                        self.bad.push(format!(
+                            "{at}: the field {} needs 1 to {MAX_OPTIONS} different options",
+                            f.name
+                        ));
+                    }
                 }
             }
             DECIDE => {
@@ -1327,6 +1359,22 @@ mod tests {
 
     fn problems(v: Value) -> String {
         validate(&def(v)).unwrap_err().join("\n")
+    }
+
+    #[test]
+    fn a_choice_field_needs_distinct_options() {
+        let with = |options: Value| {
+            serde_json::from_value::<Definition>(json!({"steps": [
+                {"id": "g", "kind": "generate", "instruction": "x",
+                 "reply": [{"name": "p", "kind": "choice", "options": options}]}
+            ]}))
+            .unwrap()
+        };
+        assert!(validate(&with(json!(["a", "b"]))).is_ok());
+        for bad in [json!([]), json!(["a", " A"]), json!(["a", ""])] {
+            let why = validate(&with(bad.clone())).unwrap_err().join(" ");
+            assert!(why.contains("different options"), "{bad}: {why}");
+        }
     }
 
     #[test]

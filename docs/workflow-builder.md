@@ -702,3 +702,200 @@ time; a pin kept across sessions would be one more thing that can be stale. And 
 drafting (G6.2): plan mode in chat already plans the work, and `/save-workflow` turns what ran into
 a workflow.
 
+
+## Started by a message (ADR-13)
+
+A workflow can start when a channel (Telegram, Slack, WhatsApp) hears a message. This was left
+out by ADR-9; it is taken from openbot (`/home/djan/Projects/openbot`, `workflow-triggers.ts`,
+`*-matching.ts`), where chat-app events are the main way workflows start. The engine stays blind to
+triggers (ADR-9 holds): the trigger only decides *whether* a published copy runs and *with what*.
+
+### What the trigger is
+
+A third variant of `Trigger`, beside `Manual` and `Schedule`:
+
+```json
+"trigger": {"message": {
+  "channel": "telegram",
+  "agent": "<agent id>",
+  "from": "paired",
+  "heard": "to_bot",
+  "chats": [],
+  "when": "message.text.starts_with(\"invoice\")",
+  "reply": true,
+  "inputs": {}
+}}
+```
+
+- **channel**: `telegram`, `slack` or `whatsapp`. One trigger listens on one channel; a workflow
+  that should hear two is two workflows, or one called by two (`flow`).
+- **agent**: who it runs as, picked from the workflow's agents when the trigger is made (same rule
+  as a schedule's agent, ADR-12). Publishing refuses an agent that is no longer on the list.
+- **from**: `trusted` (the owner), `paired` (default) or `anyone`. `anyone` shows a warning in the
+  form: strangers can then start it.
+- **heard**: `to_bot` (default): messages to the bot, the ones a paired person's chat gets. `all`
+  adds what the log keeps without being written to (`Heard::Overheard`: groups, Slack channels,
+  the linked WhatsApp number's other chats). Commands and button presses never start a run.
+- **chats**: chat ids or titles from the log (the same names `read_messages` gives). Empty: any.
+- **when**: an optional Rhai condition over `message` (below), checked with the expression engine
+  before anything starts. False, or an error, starts nothing (the error is logged once per
+  publish, not per message).
+- **reply**: for `to_bot` only. On: the run's result goes back to the chat as a reply quoting the
+  message (the channel-reply-quote path), and a failed run says it failed. Off: nothing goes back
+  except what the steps send themselves.
+- **inputs**: fixed values for the workflow's own inputs, as a schedule has. Every input must bind
+  at publish (`bind_inputs`), so a required input with no default and no value here is refused.
+
+### What a run is given: `message`
+
+The run's scope gets one more reserved name, `message` (added to `RESERVED`, beside `inputs`),
+and scripts get it as a variable:
+
+| field | |
+|---|---|
+| `text` | the words (a voice note's transcript, as the chat gets it) |
+| `file` | the name of a file or picture sent with it, or empty |
+| `channel` | `telegram`, `slack`, `whatsapp` |
+| `chat`, `chat_name` | where it was: the id a reply or `send_message` uses, and its title |
+| `sender`, `sender_name` | who sent it |
+| `paired`, `trusted` | whether the sender is paired, and the owner |
+| `id`, `at` | the message's own id and when it was sent (seconds) |
+
+A manual or test run has no `message` unless the editor's test bar gives one (a text box and a
+sender picker; the rest filled from the channel's last log row). A step that reads `message` in a
+workflow without a message trigger is a check problem.
+
+### Taint
+
+`message` is outside text unless `trusted` is true: the engine marks it tainted as it marks a
+tool's web read (ADR-4). So a step that sends, writes or runs a command after reading a stranger's
+words waits for the owner's go-ahead, on the approvals channel (`docs/channels.md`, Approvals),
+exactly as an agent turn would. This is the main safety line for `from: anyone`.
+
+### Matching and starting
+
+- **Where it hooks**: `App::log_heard` already sees every message the channel keeps
+  (`src/channels/log.rs`). After it logs, it calls `App::message_triggers(kind, &heard)`, which
+  checks an in-memory list of published message triggers. The list is rebuilt on load, publish and
+  unpublish; it holds no rows of its own, so there is **no migration**: the trigger lives in the
+  published definition like a schedule's does.
+- **Taken, not shared**: a `to_bot` message that starts a run is not also handed to the agent's
+  chat, so the person never gets two answers. The chat shows a muted line "Started workflow X".
+  Overheard messages are only logged anyway, so nothing changes for them.
+- **First match wins** when two triggers match the same message: the one published first. The
+  editor warns when a new trigger overlaps one already live on the same channel with no `chats`
+  and no `when`.
+- **Starting**: through `launch_flow` with `started_by: "telegram: Ann in Accounts"`, no chat, and
+  the same once-before-start approval check a scheduled fire does (`workflow_asks` +
+  `guard::unattended`). That check moves out of `fire_workflow` into one function both call. The
+  run is filed on the Runs page and the workflow's log.
+- **One at a time, with a short queue**: a workflow already running (`wf_jobs`) queues the message
+  (at most 10 per workflow, oldest dropped with a log line). When the run ends the next starts.
+- **Loops and floods**: what the app itself sends is never heard (bot messages on Telegram and
+  Slack; this device's sends on WhatsApp are left out already). On top of that, a trigger starts at
+  most 30 runs an hour; past that it pauses itself and a toast says so. Republishing clears it.
+
+### Publishing checks (added to ADR-9's)
+
+The channel is connected, the agent is on the workflow's list, the inputs bind, `when` compiles,
+and `chats` names chats the log knows (a warning, not a refusal: a chat may simply not have spoken
+in 30 days). Unpublishing, or the channel being disconnected, stops matching; disconnecting does not
+unpublish.
+
+### Not taken
+
+- Webhook triggers (openbot has them; our local hub could host one later, own ADR).
+- GitHub or other event triggers: no channel of ours hears them.
+- Edited and deleted messages, reactions: the adapters do not hand them over as `Heard`.
+- Starting from a command (`/run`): `/run` already starts a workflow by name from a chat.
+
+### Risks
+
+- **An older app reading a newer definition**: serde fails on the unknown variant. Before this ships,
+  `Saved` must read a trigger it does not know as `Manual` with the definition marked "made by a
+  newer Oido" and refused for publish. Small, and it is the first step of a format version.
+- **Stealing the chat**: a broad `to_bot` trigger with no `when` takes every message from the
+  agent's chat. The editor names this plainly under the trigger ("Every message to the bot on
+  Telegram from a paired person will run this instead of reaching the chat").
+- **`message` becomes reserved**: a saved workflow that binds a step as `message` stops
+  validating. M1 renames such a bind to `message_2` (and its references) when the store loads.
+
+## Typed answers from an agent (ADR-14)
+
+`generate` already asks for typed `reply` fields, checks the reply (`engine::read_reply`) and asks
+again up to `RETRIES` with what was wrong (`asked_again`). Openbot makes the same promise for its
+agent steps (a `workflow_answer` tool the agent calls until the answer fits). Ours has three gaps:
+
+1. **Ask an agent (`delegate`) answers in free text only.** Later steps cannot read `answer.total`.
+2. **No choice, no optional field.** A value that must be one of a few, or may be left out, is
+   written as text and checked by hand in a later `if`.
+3. **Scripts' `generate(#{..})` has no `reply`.** A script cannot get a checked object.
+
+### Field kinds
+
+`FieldKind` gains `Choice`, and `Field` gains two fields:
+
+```json
+{"name": "priority", "kind": "choice", "options": ["low", "normal", "urgent"]}
+{"name": "due", "kind": "text", "optional": true}
+```
+
+- `choice` takes one of `options` (1 to `MAX_OPTIONS`, distinct). Matching ignores case and
+  surrounding space; the value kept is the option as written. The prompt lists the options.
+- `optional`: a missing or `null` value is kept as `()` / `null`, never as `""`. Templates show it
+  as empty, and `if` can test it. A required field that is missing still fails the reply.
+- Numbers: `0x1A`, `NaN`, `inf` and `1e999` are refused (already so: Rust's float parse plus
+  `Number::from_f64`; now tested). A `list` given one string stays a list of one (unchanged).
+
+### Ask an agent with reply fields
+
+The `delegate` step takes `reply` as `generate` does (editor: the same Reply fields box, under the
+agent and task). With fields, and **Background off**:
+
+1. The task the agent gets ends with the REPLY FIELDS block and one line: "End your answer with
+   one JSON object holding these fields." The agent works as usual, with its own tools.
+2. Its final answer goes through `read_reply`. If it fits, that object is the step's result, and
+   the agent's whole answer is kept in the run log.
+3. If it does not fit, the agent is **not** run again (it may already have acted). Instead one
+   shaping call, like a `generate` with fields, with the agent's answer as DATA and the instruction
+   "Take these fields from the answer. Use null for an optional field the answer does not give."
+   It gets the usual `RETRIES`. Still no fit: the step fails and says which field and why.
+4. The shaping call uses the workflow agent's model and is counted in usage like any step.
+
+Background on with reply fields is a check problem ("a background agent's answer is never waited
+for"). The answer is outside text if the agent read any, which the delegated run already tracks.
+
+### Scripts
+
+`generate(#{instruction: "...", reply: #{score: "number", tags: "list",
+priority: ["low", "high"], due: "text?"}})` returns a checked map. A list value means a choice, and a
+trailing `?` means optional. The same map on `delegate(#{agent, task, reply})`. The script checker
+(`script_check.rs`) types the result as a closed map of those fields, so completion offers them.
+
+### Not taken
+
+- Openbot's answer tool for the agent to call until its answer fits. It needs a new tool in every
+  delegated agent's set and a step id threaded through the turn. Answer-then-shape gets the same
+  result without either, and never runs the agent twice.
+- Nested objects as a field kind (`of` already holds what was *found* for the editor; asking for
+  them is a later step if lists of text prove too thin).
+
+## Phases (ADR-13, ADR-14)
+
+| | What | Proof |
+|---|---|---|
+| T1 | `FieldKind::Choice`, `optional`, stricter numbers; editor Reply fields box gets both | `read_reply` unit tests; demo scene `workflow-reply-fields` |
+| T2 | `reply` on `delegate` (answer, then shape); check problem with Background | engine test with a faked agent answer that fits and one that needs shaping |
+| T3 | `reply` on script `generate`/`delegate`, checker types | `script_check` tests |
+| M1 | `Trigger::Message`, unknown-trigger fallback, `message` scope + taint, publishing checks, editor trigger form | definition and publish tests; scene `workflow-trigger-message` |
+| M2 | Matching in `log_heard`, taken-not-shared, launch with approval check, queue, rate cap, reply back | `channels` tests driving `Heard` through a fake channel |
+| M3 | Overlap warning, editor test bar with a sample message, live test on Telegram | live run on the real bot |
+
+**As built T1** (2026-12-11): `FieldKind::Choice` ("one of a list") with `Field.options`, and
+`Field.optional`, both skipped in JSON when unset so older definitions read the same. Validation:
+a choice needs 1 to 20 options, distinct ignoring case and space. In the editor each reply row has an
+**Optional** switch, and a choice row an "Options, apart by commas" box (`ReplyRow::of`/`field`,
+`Target::ReplyOptions`). The agent `script` tool's description names the new kinds. Scene
+`workflow-reply` shows all three.
+
+T-phases first: small, and M2's reply (`reply: true`) is better with a typed answer to send.

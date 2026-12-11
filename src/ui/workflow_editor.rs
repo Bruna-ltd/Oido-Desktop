@@ -1961,6 +1961,45 @@ fn reply_fields(at: &Loc, n: &Node, key: &str, s: &App, k: &Kit, layer: &mut Vec
                     ),
                 ),
         );
+        let (opts_at, flip_at) = (at.clone(), at.clone());
+        let label = "Optional";
+        out.push(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .children((row_.kind == FieldKind::Choice).then(|| {
+                    col().grow(1.0).child(field(
+                        "Options, apart by commas",
+                        &row_.options,
+                        &format!("wfe-reply-options-{key}-{i}"),
+                        "low, normal, urgent",
+                        1,
+                        None,
+                        k,
+                        move |s: &mut App| {
+                            s.editor_text(&Target::ReplyOptions(opts_at.clone(), i))
+                        },
+                    ))
+                }))
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .pt(if row_.kind == FieldKind::Choice { 18.0 } else { 0.0 })
+                        .child(
+                            Switch::new(row_.optional)
+                                .label(label)
+                                .hide_label()
+                                .on_toggle(move |s: &mut App| {
+                                    s.editor_toggle_reply_optional(&flip_at, i)
+                                })
+                                .build(k)
+                                .key(format!("wfe-reply-optional-{key}-{i}")),
+                        )
+                        .child(text(label).font(k.ty.small).color(c.text_muted)),
+                ),
+        );
     }
     let add_at = at.clone();
     out.push(

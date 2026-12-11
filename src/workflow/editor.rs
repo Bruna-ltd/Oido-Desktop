@@ -477,10 +477,46 @@ impl Param {
 }
 
 /// One field of the reply an AI step is asked for, as the editor holds it.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct ReplyRow {
     pub name: TextEdit,
     pub kind: FieldKind,
+    /// A choice's options, written apart by commas.
+    pub options: TextEdit,
+    pub optional: bool,
+}
+
+impl ReplyRow {
+    pub fn of(f: &Field) -> ReplyRow {
+        ReplyRow {
+            name: TextEdit::new(f.name.clone()),
+            kind: f.kind,
+            options: TextEdit::new(f.options.join(", ")),
+            optional: f.optional,
+        }
+    }
+
+    /// The field it is; options only for a choice.
+    pub fn field(&self) -> Field {
+        let options = if self.kind == FieldKind::Choice {
+            self.options
+                .text
+                .split(',')
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Field {
+            name: self.name.text.trim().to_owned(),
+            kind: self.kind,
+            options,
+            optional: self.optional,
+            ..Field::default()
+        }
+    }
 }
 
 /// One argument a tool takes, as a form shows it.
@@ -748,10 +784,7 @@ impl Node {
                 n.reply = s
                     .reply
                     .iter()
-                    .map(|f| ReplyRow {
-                        name: TextEdit::new(f.name.clone()),
-                        kind: f.kind,
-                    })
+                    .map(ReplyRow::of)
                     .collect();
             }
             DECIDE => {
@@ -908,15 +941,7 @@ impl Node {
             }
             GENERATE => {
                 s.instruction = get("instruction");
-                s.reply = self
-                    .reply
-                    .iter()
-                    .map(|r| Field {
-                        name: r.name.text.trim().to_owned(),
-                        kind: r.kind,
-                        of: Vec::new(),
-                    })
-                    .collect();
+                s.reply = self.reply.iter().map(ReplyRow::field).collect();
             }
             DECIDE => {
                 s.question = get("question");
@@ -1099,6 +1124,8 @@ pub enum Target {
     Param(Loc, String, ArgKind),
     /// The name of a field of an AI step's reply.
     Reply(Loc, usize),
+    /// The options of a choice field of an AI step's reply.
+    ReplyOptions(Loc, usize),
     /// A script workflow's code.
     Script,
 }
@@ -1750,6 +1777,10 @@ impl Editor {
                 .node_mut(at)
                 .and_then(|n| n.reply.get_mut(*i))
                 .map(|r| &mut r.name),
+            Target::ReplyOptions(at, i) => self
+                .node_mut(at)
+                .and_then(|n| n.reply.get_mut(*i))
+                .map(|r| &mut r.options),
             Target::Right(at) => self
                 .node_mut(at)
                 .and_then(|n| n.when.as_mut())
@@ -2294,7 +2325,7 @@ fn node_fields(node: &Node) -> Vec<Field> {
         let field = |name: &str, kind| Field {
             name: name.to_owned(),
             kind,
-            of: Vec::new(),
+            ..Field::default()
         };
         return vec![
             field("stdout", FieldKind::Text),
@@ -2306,11 +2337,7 @@ fn node_fields(node: &Node) -> Vec<Field> {
             .reply
             .iter()
             .filter(|r| !r.name.text.trim().is_empty())
-            .map(|r| Field {
-                name: r.name.text.trim().to_owned(),
-                kind: r.kind,
-                of: Vec::new(),
-            })
+            .map(ReplyRow::field)
             .collect();
     }
     node.found.clone()
@@ -3073,11 +3100,12 @@ mod tests {
         e.steps[0].reply = vec![ReplyRow {
             name: TextEdit::new("score"),
             kind: FieldKind::Number,
+            ..ReplyRow::default()
         }];
         e.steps[1].found = vec![Field {
             name: "stdout".into(),
             kind: FieldKind::Text,
-            of: Vec::new(),
+            ..Field::default()
         }];
         e.add(&vec![], GENERATE);
         let here = at(&[], 2);
@@ -3148,10 +3176,12 @@ mod tests {
             ReplyRow {
                 name: TextEdit::new(" score "),
                 kind: FieldKind::Number,
+                ..ReplyRow::default()
             },
             ReplyRow {
                 name: TextEdit::new("tags"),
                 kind: FieldKind::List,
+                ..ReplyRow::default()
             },
         ];
         let step = e.steps[0].to_step("1", &mut Vec::new());

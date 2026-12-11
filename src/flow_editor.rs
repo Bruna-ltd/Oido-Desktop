@@ -1483,10 +1483,7 @@ impl App {
 
     pub fn editor_add_reply(&mut self, at: &Loc) {
         if let Some(n) = self.wf_editor.as_mut().and_then(|e| e.node_mut(at)) {
-            n.reply.push(crate::workflow::editor::ReplyRow {
-                name: rune::TextEdit::new(""),
-                kind: crate::workflow::definition::FieldKind::default(),
-            });
+            n.reply.push(crate::workflow::editor::ReplyRow::default());
         }
         self.autosave();
     }
@@ -1499,6 +1496,18 @@ impl App {
                 n.reply.remove(i);
             }
             ed.check();
+        }
+        self.autosave();
+    }
+
+    pub fn editor_toggle_reply_optional(&mut self, at: &Loc, i: usize) {
+        if let Some(row) = self
+            .wf_editor
+            .as_mut()
+            .and_then(|e| e.node_mut(at))
+            .and_then(|n| n.reply.get_mut(i))
+        {
+            row.optional = !row.optional;
         }
         self.autosave();
     }

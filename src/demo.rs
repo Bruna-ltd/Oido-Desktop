@@ -1700,12 +1700,18 @@ pub static SCENES: &[Scene] = &[
         };
         s.editor_add_reply(&at);
         s.editor_add_reply(&at);
+        s.editor_add_reply(&at);
         if let Some(n) = s.wf_editor.as_mut().and_then(|e| e.node_mut(&at)) {
             n.reply[0].name = TextEdit::new("score");
             n.reply[0].kind = crate::workflow::definition::FieldKind::Number;
-            n.reply[1].name = TextEdit::new("reason");
+            n.reply[1].name = TextEdit::new("priority");
+            n.reply[1].kind = crate::workflow::definition::FieldKind::Choice;
+            n.reply[1].options = TextEdit::new("low, normal, urgent");
+            n.reply[2].name = TextEdit::new("reason");
+            n.reply[2].optional = true;
         }
         s.select_step(Some(at));
+        s.wf_graph.open = true;
     }),
     ("workflow-trigger", |s| {
         graph_scene(s);
