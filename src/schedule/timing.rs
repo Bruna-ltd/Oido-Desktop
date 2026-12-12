@@ -11,6 +11,16 @@ use serde::{Deserialize, Serialize};
 /// The shortest gap between two fires of an "every" schedule, in seconds.
 pub const MIN_EVERY_SECS: i64 = 60;
 
+/// Above this many fires a day, a calendar shows a schedule as one bar rather than each fire.
+pub const DENSE_PER_DAY: usize = 24;
+
+/// A schedule's fires in a range: each time, or too many to draw one by one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Occurrences {
+    Times(Vec<i64>),
+    Dense,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Stored", into = "Stored")]
 pub enum Timing {
@@ -107,6 +117,24 @@ impl Timing {
                     .map(|d| d.timestamp())
             }
         }
+    }
+
+    /// The fires in `[from, to)`, for a calendar. More than [`DENSE_PER_DAY`] a day on average
+    /// over the range gives [`Occurrences::Dense`] instead of the times, so a busy schedule costs
+    /// at most that many searches a day.
+    pub fn between<Tz: TimeZone>(&self, from: i64, to: i64, tz: &Tz) -> Occurrences {
+        let days = ((to - from).max(1) + 86_399) / 86_400;
+        let cap = DENSE_PER_DAY * days as usize;
+        let mut times = Vec::new();
+        let mut t = from - 1;
+        while let Some(next) = self.next_after(t, tz).filter(|&n| n < to) {
+            if times.len() == cap {
+                return Occurrences::Dense;
+            }
+            times.push(next);
+            t = next;
+        }
+        Occurrences::Times(times)
     }
 
     /// The daily or weekly preset this is, if it is one.
@@ -304,6 +332,53 @@ mod tests {
             t.next_after(tue(9, 0) + 3 * 86_400 + 1, &Utc),
             Some(tue(9, 15) + 3 * 86_400)
         );
+    }
+
+    #[test]
+    fn between_lists_fires_in_range_and_gives_up_on_busy_ones() {
+        let day = 86_400;
+        // Once: in range or not; `to` is exclusive, `from` inclusive.
+        let once = Timing::Once(tue(9, 0));
+        assert_eq!(
+            once.between(tue(9, 0), tue(10, 0), &Utc),
+            Occurrences::Times(vec![tue(9, 0)])
+        );
+        assert_eq!(
+            once.between(tue(0, 0), tue(9, 0), &Utc),
+            Occurrences::Times(vec![])
+        );
+        // Hourly on a grid: 24 a day is still drawn; the range starts mid-grid.
+        let hourly = Timing::every(tue(0, 30), 3600).unwrap();
+        let Occurrences::Times(ts) = hourly.between(tue(0, 0), tue(0, 0) + day, &Utc) else {
+            panic!("hourly is not dense");
+        };
+        assert_eq!((ts.len(), ts[0], ts[23]), (24, tue(0, 30), tue(23, 30)));
+        // Every 30 minutes is 48 a day: dense.
+        let half = Timing::every(tue(0, 0), 1800).unwrap();
+        assert_eq!(
+            half.between(tue(0, 0), tue(0, 0) + 7 * day, &Utc),
+            Occurrences::Dense
+        );
+        // Weekdays at 09:00 in a week from Monday 9 Nov: five, in a UTC+2 zone at 07:00 UTC.
+        let plus2 = FixedOffset::east_opt(2 * 3600).unwrap();
+        let mon = tue(0, 0) - day;
+        let Occurrences::Times(ts) =
+            Timing::cron("0 9 * * 1-5")
+                .unwrap()
+                .between(mon, mon + 7 * day, &plus2)
+        else {
+            panic!("weekdays is not dense");
+        };
+        assert_eq!(
+            ts,
+            (0..5).map(|d| mon + d * day + 7 * 3600).collect::<Vec<_>>()
+        );
+        // Twelve in one hour but only twelve a day: drawn.
+        let burst = Timing::cron("*/5 9 * * *").unwrap();
+        assert!(matches!(
+            burst.between(tue(0, 0), tue(0, 0) + day, &Utc),
+            Occurrences::Times(ts) if ts.len() == 12
+        ));
     }
 
     #[test]
