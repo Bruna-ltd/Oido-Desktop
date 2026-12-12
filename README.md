@@ -81,6 +81,7 @@ the user cannot write to (a package manager's) reports why it cannot.
 | Channels | a Telegram bot's token and a Slack app's tokens sealed like provider keys; the people paired with it and the chat each carries on with each agent. See `docs/channels.md` |
 | Guardrails | which packs are on, how long a go-ahead waits, blocked words and channel limits (Guardrails screen, settings); whether an agent's folder (agent form) and a paired person (Channels) count as yours, and an agent's channel topics (agent form). A tool call a rule refused or held keeps its trip in the chat, and a result that is outside text says so. Secrets are hidden from models and kept as they are in chats. See `docs/guardrails.md` |
 | Workflows | saved in the database with the agent that learned them (deleted with it); drafts wait in their chat; runs are kept 30 days |
+| Schedules | saved in the database with their agent (and workflow); the newest 20 fires each are kept, older ones go at startup with their chats unless you wrote in them. Shown on the Schedules screen as a week or month calendar. See `docs/scheduler.md` |
 | Model lists | fetched from each provider when it is connected, saved in the database, refreshed when stale |
 
 A provider is connected only after its key has listed models: a key that cannot is not saved. If the
@@ -113,6 +114,9 @@ ChatGPT's Codex backend, which OpenAI does not document, so it may change withou
   `src/tools.rs`: the tools every agent is given (`ask_user_question`, `shell`, `read_file`, `write_file`, `edit_file`, `teach_workflow`, `run_workflow`).
   `src/workflow/`: workflows (definition and checks, references and expressions, the engine, the editor's state, learning one from a chat);
   `src/flows.rs`: teaching, saving and running them in the app; `src/flow_editor.rs`: what the editor's buttons do. Steps can branch (`if`, `switch`) and repeat (`for_each`, `while`), and values are worked out with Rhai expressions: see `docs/workflow-builder.md`.
+  `src/schedule/`: schedules, their timing (once, every N, cron) and the `schedule` tool's arguments;
+  `src/schedules/`: firing them while the app is open, the form, and the calendar (`calendar.rs`:
+  which days it shows and what falls on them). See `docs/scheduler.md`.
   `src/mcp/`: MCP servers, any number of them. `client.rs` speaks JSON-RPC to a remote server (HTTP) or a local
   program (a child process, kept running between calls); `oauth.rs` signs in through the browser (discovery,
   registration, PKCE, a loopback callback, renewal); `flow.rs` is the form, the background work and the call;

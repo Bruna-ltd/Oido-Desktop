@@ -135,19 +135,14 @@ impl Store {
     /// A schedule's newest fires, newest first.
     pub fn list_fires(&self, schedule_id: &str, limit: usize) -> Result<Vec<Fire>> {
         let mut stmt = self.conn.prepare_cached(self.sql("ListFires")?)?;
-        let rows = stmt.query_map((schedule_id, limit as i64), |r| {
-            Ok(Fire {
-                id: r.get(0)?,
-                schedule_id: r.get(1)?,
-                due_at: r.get(2)?,
-                started_at: r.get(3)?,
-                finished_at: r.get(4)?,
-                status: FireStatus::parse(&r.get::<_, String>(5)?),
-                note: r.get(6)?,
-                session_id: r.get(7)?,
-                workflow_run_id: r.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map((schedule_id, limit as i64), fire_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every schedule's fires that started in `[from, to)`, oldest first.
+    pub fn fires_between(&self, from: i64, to: i64) -> Result<Vec<Fire>> {
+        let mut stmt = self.conn.prepare_cached(self.sql("FiresBetween")?)?;
+        let rows = stmt.query_map((from, to), fire_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -218,6 +213,21 @@ impl Store {
             .execute([call_id])?;
         Ok(())
     }
+}
+
+/// A fire from the columns `ListFires` and `FiresBetween` select, in their order.
+fn fire_row(r: &rusqlite::Row) -> rusqlite::Result<Fire> {
+    Ok(Fire {
+        id: r.get(0)?,
+        schedule_id: r.get(1)?,
+        due_at: r.get(2)?,
+        started_at: r.get(3)?,
+        finished_at: r.get(4)?,
+        status: FireStatus::parse(&r.get::<_, String>(5)?),
+        note: r.get(6)?,
+        session_id: r.get(7)?,
+        workflow_run_id: r.get(8)?,
+    })
 }
 
 #[cfg(test)]
@@ -372,6 +382,30 @@ mod tests {
         db.finish_fire(&first).unwrap();
         assert_eq!(db.list_fires(&s.id, 10).unwrap(), vec![second, first]);
         assert_eq!(db.list_fires(&s.id, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fires_between_spans_every_schedule_by_when_they_started() {
+        let (db, _) = store();
+        let (p, w) = (prompt_schedule(), workflow_schedule());
+        db.put_schedule(&p).unwrap();
+        db.put_schedule(&w).unwrap();
+        // Due long ago, caught up at 50: it sits where it ran.
+        let mut caught_up = fire(&p.id, "f1", None);
+        caught_up.started_at = 50;
+        let mut other = fire(&w.id, "f2", None);
+        other.started_at = 40;
+        let mut later = fire(&p.id, "f3", None);
+        later.started_at = 60;
+        for f in [&caught_up, &other, &later] {
+            db.insert_fire(f).unwrap();
+        }
+        assert_eq!(
+            db.fires_between(40, 60).unwrap(),
+            vec![other, caught_up],
+            "from is in, to is out, oldest first"
+        );
+        assert!(db.fires_between(0, 40).unwrap().is_empty());
     }
 
     #[test]

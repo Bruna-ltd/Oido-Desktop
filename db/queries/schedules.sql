@@ -31,6 +31,11 @@ WHERE id = ?1;
 SELECT id, schedule_id, due_at, started_at, finished_at, status, note, session_id, workflow_run_id
 FROM schedule_fires WHERE schedule_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT ?2;
 
+-- Every schedule's fires that started in [?1, ?2), for the calendar. Oldest first.
+-- name: FiresBetween :many
+SELECT id, schedule_id, due_at, started_at, finished_at, status, note, session_id, workflow_run_id
+FROM schedule_fires WHERE started_at >= ?1 AND started_at < ?2 ORDER BY started_at, rowid;
+
 -- A schedule's fires past its newest ?2, for retention. Newest first.
 -- name: OldFires :many
 SELECT id, session_id FROM schedule_fires WHERE schedule_id = ?1

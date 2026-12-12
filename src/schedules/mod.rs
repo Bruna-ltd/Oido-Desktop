@@ -24,6 +24,7 @@ use crate::schedule::tool::{self, Call, Fields};
 use crate::schedule::{Fire, FireStatus, Proposal, Schedule, Target};
 use crate::workflow::RunStatus;
 
+pub mod calendar;
 pub mod form;
 
 use form::{Form, Source};
@@ -41,6 +42,12 @@ pub struct Page {
     pub notice: Option<String>,
     /// Why approving a draft in a chat did not go through, by the draft's tool call.
     pub card_notice: Option<(String, String)>,
+    /// The calendar's view, and the day it is on (`None`: today).
+    pub view: calendar::View,
+    pub anchor: Option<chrono::NaiveDate>,
+    /// Counts changes to fires, so the calendar knows to read them again.
+    pub fires_gen: u64,
+    pub cal: std::cell::RefCell<Option<calendar::Cal>>,
 }
 
 impl Page {
@@ -113,7 +120,7 @@ impl App {
                 if let Some(sid) = chat.filter(|sid| !self.wrote_in(sid)) {
                     self.drop_chat(&sid);
                 }
-                self.save("the fire", |db| db.delete_fire(&fire));
+                self.save_fire(|db| db.delete_fire(&fire));
             }
         }
     }
@@ -215,7 +222,7 @@ impl App {
             session_id: None,
             workflow_run_id: None,
         };
-        self.save("the fire", |db| db.insert_fire(&fire));
+        self.save_fire(|db| db.insert_fire(&fire));
     }
 
     /// Opens the fire's chat with the agent and starts what the schedule does in it.
@@ -242,7 +249,7 @@ impl App {
             session_id: Some(sid.clone()),
             workflow_run_id: None,
         };
-        self.save("the fire", |db| db.insert_fire(&fire));
+        self.save_fire(|db| db.insert_fire(&fire));
         self.firing.insert(s.id.clone(), fire);
         match &s.target {
             Target::Prompt(text) => self.fire_prompt(s, &sid, text),
@@ -429,7 +436,7 @@ impl App {
         fire.note = note.to_owned();
         fire.finished_at = Some(now());
         fire.workflow_run_id = run;
-        self.save("the fire", |db| db.finish_fire(&fire));
+        self.save_fire(|db| db.finish_fire(&fire));
         let name = self
             .schedules
             .iter()
@@ -733,19 +740,32 @@ impl App {
         self.save("the schedule draft", |db| db.delete_proposal(call_id));
     }
 
+    /// Saves a change to fires, and tells the calendar.
+    fn save_fire(&mut self, f: impl FnOnce(&crate::store::Store) -> crate::store::Result<()>) {
+        self.schedule_page.fires_gen += 1;
+        self.save("the fire", f);
+    }
+
     // ---- the Schedules page
 
-    /// The page opens on the schedule it was on, or the first.
+    /// The page opens on the schedule it was on, if it is still there.
     pub(crate) fn open_schedules(&mut self) {
         let keep = self
             .schedule_page
             .open
             .clone()
             .filter(|id| self.schedules.iter().any(|s| &s.id == id));
-        match keep.or_else(|| self.schedules.first().map(|s| s.id.clone())) {
+        match keep {
             Some(id) if self.schedule_page.form.is_none() => self.select_schedule(&id),
-            _ => {}
+            Some(_) => {}
+            None => self.schedule_page.open = None,
         }
+    }
+
+    /// Closes the open schedule's panel, giving the calendar its width back.
+    pub fn close_schedule(&mut self) {
+        self.schedule_page.open = None;
+        self.schedule_page.confirm = false;
     }
 
     pub fn select_schedule(&mut self, id: &str) {

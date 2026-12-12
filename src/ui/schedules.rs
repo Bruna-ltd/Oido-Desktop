@@ -2,11 +2,11 @@
 //! its fires went, and the form that makes or changes one (or an agent's draft, which saving
 //! approves).
 
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, Select, SelectAppearance,
-    glyphs,
+    Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit,
+    SegmentedControl, Select, SelectAppearance, glyphs,
 };
 
 use super::icons;
@@ -14,23 +14,37 @@ use super::icons;
 use crate::app::{App, now};
 use crate::schedule::timing::Days;
 use crate::schedule::{Fire, FireStatus, Schedule, Target};
+use crate::schedules::calendar::{Cal, Item, View, day_start};
 use crate::schedules::form::{Form, Kind, Source, TimingForm, When};
 
 pub fn screen(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let page = &s.schedule_page;
-    if s.schedules.is_empty() && page.form.is_none() {
+    if let Some(f) = &page.form {
+        return row()
+            .key("schedules")
+            .w_full()
+            .h_full()
+            .child(form(s, f, k, layer));
+    }
+    if s.schedules.is_empty() {
         return empty(k);
     }
-    let right = match &page.form {
-        Some(f) => form(s, f, k, layer),
-        None => detail(s, k),
+    let cal = s.calendar();
+    let grid = match cal.view {
+        View::Week => week(s, &cal, k),
+        View::Month => month(s, &cal, k),
     };
-    row()
+    let mut body = row().w_full().grow(1.0).min_h(0.0).child(grid);
+    if page.open.is_some() {
+        body = body.child(panel(s, k));
+    }
+    col()
         .key("schedules")
         .w_full()
         .h_full()
-        .child(list(s, k))
-        .child(right)
+        .child(toolbar(s, &cal, k))
+        .children((!cal.idle.is_empty()).then(|| strip(s, &cal, k)))
+        .child(body)
 }
 
 fn new_button(k: &Kit) -> El {
@@ -70,38 +84,6 @@ fn empty(k: &Kit) -> El {
         )
         .child(el().h(4.0))
         .child(new_button(k))
-}
-
-fn list(s: &App, k: &Kit) -> El {
-    let n = s.schedules.len();
-    col()
-        .key("schedule-list")
-        .w(320.0)
-        .h_full()
-        .min_h(0.0)
-        .padding(12.0)
-        .gap(4.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .px(4.0)
-                .pb(8.0)
-                .child(
-                    text(match n {
-                        1 => "1 schedule".to_owned(),
-                        n => format!("{n} schedules"),
-                    })
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
-                )
-                .child(el().grow(1.0))
-                .child(new_button(k)),
-        )
-        .children(s.schedules.iter().map(|x| item(s, x, k)))
 }
 
 /// A prompt longer than this many characters or lines is cut short until asked for.
@@ -150,58 +132,476 @@ fn state(x: &Schedule, k: &Kit) -> (&'static str, String, Color) {
     }
 }
 
-fn item(s: &App, x: &Schedule, k: &Kit) -> El {
-    let c = &k.c;
-    let page = &s.schedule_page;
-    let selected = page.form.is_none() && page.open.as_deref() == Some(x.id.as_str());
-    let agent = s
-        .roster
-        .agent_ref(&x.agent_id)
-        .map_or("", |a| a.name.as_str());
-    let (word, next, ink) = state(x, k);
-    let id = x.id.clone();
-    let e = col()
-        .key(format!("schedule-{}", x.id))
+// ---- the calendar
+
+/// The width of the week grid's hour labels.
+const GUTTER: f32 = 52.0;
+/// Chips a cell shows before it says how many more there are.
+const CHIPS: usize = 3;
+
+fn local(t: i64) -> Option<chrono::DateTime<Local>> {
+    Local.timestamp_opt(t, 0).earliest()
+}
+
+fn days_of(cal: &Cal) -> Vec<NaiveDate> {
+    cal.first.iter_days().take(cal.days as usize).collect()
+}
+
+fn today() -> NaiveDate {
+    local(now()).map_or_else(NaiveDate::default, |d| d.date_naive())
+}
+
+/// "7 – 13 Dec 2026", "30 Nov – 6 Dec 2026", "December 2026".
+fn range_words(cal: &Cal) -> String {
+    match cal.view {
+        View::Month => cal.anchor.format("%B %Y").to_string(),
+        View::Week => {
+            let last = cal.first.iter_days().nth(6).unwrap_or(cal.first);
+            let start = if last.month() == cal.first.month() {
+                cal.first.format("%-d")
+            } else if last.year() == cal.first.year() {
+                cal.first.format("%-d %b")
+            } else {
+                cal.first.format("%-d %b %Y")
+            };
+            format!("{start} – {}", last.format("%-d %b %Y"))
+        }
+    }
+}
+
+fn toolbar(s: &App, cal: &Cal, k: &Kit) -> El {
+    let views = ["Week", "Month"];
+    let picked = match s.schedule_page.view {
+        View::Week => 0,
+        View::Month => 1,
+    };
+    row()
+        .key("schedule-toolbar")
         .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(3.0)
-        .radius(k.radius.md)
-        .fill(if selected {
-            c.layer_02
+        .gap(8.0)
+        .px(20.0)
+        .py(12.0)
+        .center_y()
+        .child(
+            small_button("Today", ButtonVariant::Outline)
+                .on_press(|s: &mut App| s.cal_today())
+                .build(k)
+                .key("schedule-today"),
+        )
+        .child(
+            IconButton::new(&icons::CHEVRON_LEFT)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Earlier")
+                .on_press(|s: &mut App| s.cal_step(false))
+                .build(k)
+                .key("schedule-back"),
+        )
+        .child(
+            IconButton::new(&icons::CHEVRON_RIGHT)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Later")
+                .on_press(|s: &mut App| s.cal_step(true))
+                .build(k)
+                .key("schedule-on"),
+        )
+        .child(
+            text(range_words(cal))
+                .font(crate::theme::ty::heading(k))
+                .color(k.c.text_base)
+                .pl(4.0),
+        )
+        .child(el().grow(1.0))
+        .child(
+            SegmentedControl::new(&views, Some(picked))
+                .label("View")
+                .fit()
+                .on_pick(|s: &mut App, i: usize, _| {
+                    s.set_cal_view(if i == 0 { View::Week } else { View::Month });
+                })
+                .build(k)
+                .key("schedule-view"),
+        )
+        .child(new_button(k))
+}
+
+/// Schedules with no time to come, which the calendar cannot place.
+fn strip(s: &App, cal: &Cal, k: &Kit) -> El {
+    let chips = cal.idle.iter().filter_map(|id| {
+        let x = s.schedules.iter().find(|x| &x.id == id)?;
+        let (word, _, ink) = state(x, k);
+        let id = id.clone();
+        let e = row()
+            .key(format!("schedule-idle-{}", x.id))
+            .gap(6.0)
+            .px(8.0)
+            .py(3.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .border(1.0, k.c.border_muted)
+            .on_press(move |s: &mut App| s.select_schedule(&id))
+            .child(dot(ink).label(word))
+            .child(
+                text(format!("{} · {}", x.name, word.to_lowercase()))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        Some(k.interactive(e))
+    });
+    row()
+        .key("schedule-strip")
+        .w_full()
+        .gap(6.0)
+        .px(20.0)
+        .pb(10.0)
+        .center_y()
+        .wrap()
+        .child(
+            text("Not running")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .pr(4.0),
+        )
+        .children(chips)
+}
+
+/// The schedule's agent's colour.
+fn ink(s: &App, schedule_id: &str, k: &Kit) -> Color {
+    s.schedules
+        .iter()
+        .find(|x| x.id == schedule_id)
+        .and_then(|x| s.roster.agent_ref(&x.agent_id))
+        .map_or(k.c.text_faint, |a| crate::theme::avatar_color(a.hue()))
+}
+
+/// One fire or time to come: the agent's colour, the time and the name (name first where the row
+/// already says the hour). A past one shows how it
+/// went and opens its chat; a time to come opens its schedule.
+fn chip(s: &App, item: &Item, name_first: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let name = s
+        .schedules
+        .iter()
+        .find(|x| x.id == item.schedule_id)
+        .map_or("", |x| x.name.as_str());
+    let clock = local(item.at).map_or_else(String::new, |d| d.format("%H:%M").to_string());
+    let (mark, word) = match item.fire.as_ref().map(|f| f.status) {
+        None => (ink(s, &item.schedule_id, k), "Planned"),
+        Some(FireStatus::Succeeded) => (c.success.icon, "Succeeded"),
+        Some(FireStatus::Failed) => (c.danger.icon, "Failed"),
+        Some(FireStatus::Skipped) => (c.text_faint, "Skipped"),
+        Some(FireStatus::Running) => (c.info.icon, "Running"),
+    };
+    let chat = item.fire.as_ref().and_then(|f| f.session_id.clone());
+    let id = item.schedule_id.clone();
+    let e = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .px(5.0)
+        .py(2.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(if item.fire.is_some() {
+            c.layer_01
         } else {
-            Color::TRANSPARENT
+            ink(s, &item.schedule_id, k).alpha(0.16)
         })
-        .on_press(move |s: &mut App| s.select_schedule(&id))
+        .on_press(move |s: &mut App| match &chat {
+            Some(sid) => s.open_chat(sid),
+            None => s.select_schedule(&id),
+        })
+        .child(dot(mark).label(word))
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(dot(ink).label(word))
-                .child(
-                    text(x.name.clone())
-                        .font(k.ty.ui_medium)
-                        .color(c.text_base)
-                        .truncate(),
-                ),
-        )
-        .child(
-            text(format!("{agent} · {}", x.timing.describe(&Local)))
-                .font(k.ty.small)
-                .color(c.text_muted)
-                .truncate()
-                .pl(16.0),
-        )
-        .child(
-            text(next)
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .truncate()
-                .pl(16.0),
+            text(if name_first {
+                format!("{name} {clock}")
+            } else {
+                format!("{clock} {name}")
+            })
+            .font(k.ty.small)
+            .color(if item.fire.is_some() {
+                c.text_muted
+            } else {
+                c.text_base
+            })
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
         );
     k.interactive(e)
 }
+
+/// A busy schedule on one day: one bar, its timing in words.
+fn dense_chip(s: &App, id: &str, k: &Kit) -> El {
+    let Some(x) = s.schedules.iter().find(|x| x.id == id) else {
+        return el();
+    };
+    let owned = id.to_owned();
+    let e = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .px(5.0)
+        .py(2.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(ink(s, id, k).alpha(0.16))
+        .on_press(move |s: &mut App| s.select_schedule(&owned))
+        .child(dot(ink(s, id, k)))
+        .child(
+            text(format!("{} · {}", x.name, x.timing.describe(&Local)))
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    k.interactive(e)
+}
+
+/// Up to [`CHIPS`] chips; with more, one fewer and how many are left.
+fn chips(s: &App, items: &[&Item], name_first: bool, k: &Kit) -> Vec<El> {
+    let shown = if items.len() > CHIPS {
+        CHIPS - 1
+    } else {
+        items.len()
+    };
+    let mut out: Vec<El> = items[..shown]
+        .iter()
+        .map(|i| chip(s, i, name_first, k))
+        .collect();
+    if items.len() > shown {
+        out.push(
+            text(format!("+{} more", items.len() - shown))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .px(5.0),
+        );
+    }
+    out
+}
+
+/// Fires and times to come by day of the calendar, then by hour.
+fn by_day_hour(cal: &Cal) -> Vec<[Vec<&Item>; 24]> {
+    let mut out: Vec<[Vec<&Item>; 24]> = (0..cal.days).map(|_| Default::default()).collect();
+    for i in &cal.items {
+        let Some(at) = local(i.at) else { continue };
+        let day = (at.date_naive() - cal.first).num_days();
+        if let Some(slot) = usize::try_from(day).ok().and_then(|d| out.get_mut(d)) {
+            slot[at.hour() as usize].push(i);
+        }
+    }
+    out
+}
+
+fn line(k: &Kit) -> Color {
+    k.c.border_muted
+}
+
+/// A weekday heading: "Mon 7", today's picked out.
+fn day_head(day: NaiveDate, with_date: bool, k: &Kit) -> El {
+    let is_today = day == today();
+    let words = if with_date {
+        day.format("%a %-d").to_string()
+    } else {
+        day.format("%a").to_string()
+    };
+    text(words)
+        .font(if is_today {
+            k.ty.small_medium
+        } else {
+            k.ty.small
+        })
+        .color(if is_today {
+            k.c.text_base
+        } else {
+            k.c.text_muted
+        })
+        .grow(1.0)
+        .min_w(0.0)
+        .px(6.0)
+        .py(6.0)
+}
+
+fn week(s: &App, cal: &Cal, k: &Kit) -> El {
+    let days = days_of(cal);
+    let cells = by_day_hour(cal);
+    let now = now();
+    let head = row()
+        .w_full()
+        .border_sides([0.0, 0.0, 1.0, 0.0], line(k))
+        .child(el().w(GUTTER))
+        .children(days.iter().map(|d| day_head(*d, true, k)));
+    // Busy schedules: one bar a day, from today on.
+    let busy = (!cal.dense.is_empty()).then(|| {
+        row()
+            .w_full()
+            .border_sides([0.0, 0.0, 1.0, 0.0], line(k))
+            .child(
+                text("Often")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w(GUTTER)
+                    .px(6.0)
+                    .py(4.0),
+            )
+            .children(days.iter().map(|d| {
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(2.0)
+                    .gap(2.0)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], line(k))
+                    .children(
+                        (*d >= today())
+                            .then(|| cal.dense.iter().map(|id| dense_chip(s, id, k)))
+                            .into_iter()
+                            .flatten(),
+                    )
+            }))
+    });
+    let hours = (0..24u32).map(|h| {
+        row()
+            .w_full()
+            .min_h(30.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], line(k))
+            .child(
+                text(format!("{h:02}:00"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .w(GUTTER)
+                    .px(6.0)
+                    .py(4.0),
+            )
+            .children(days.iter().enumerate().map(|(d, day)| {
+                let start = day_start(*day, &Local) + i64::from(h) * 3600;
+                let cell = col()
+                    .key(format!("schedule-cell-{day}-{h}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .padding(2.0)
+                    .gap(2.0)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], line(k))
+                    .children(chips(s, &cells[d][h as usize], true, k));
+                // An hour still to come makes a schedule that fires then.
+                if start + 3600 > now {
+                    let at = start.max(now.div_euclid(60) * 60 + 60);
+                    k.interactive(cell.on_press(move |s: &mut App| s.new_schedule_at(at)))
+                } else {
+                    cell
+                }
+            }))
+    });
+    col()
+        .key("schedule-week")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .px(12.0)
+        .child(head)
+        .children(busy)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children(hours),
+        )
+}
+
+fn month(s: &App, cal: &Cal, k: &Kit) -> El {
+    let days = days_of(cal);
+    let cells = by_day_hour(cal);
+    let today = today();
+    let head = row()
+        .w_full()
+        .border_sides([0.0, 0.0, 1.0, 0.0], line(k))
+        .children(days.iter().take(7).map(|d| day_head(*d, false, k)));
+    let weeks = days.chunks(7).enumerate().map(|(w, week)| {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], line(k))
+            .children(week.iter().enumerate().map(|(i, day)| {
+                let d = w * 7 + i;
+                let mut items: Vec<&Item> = cells[d].iter().flatten().copied().collect();
+                items.sort_by_key(|i| i.at);
+                let mine = day.month() == cal.anchor.month();
+                let num = text(day.format("%-d").to_string())
+                    .font(if *day == today {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(match (*day == today, mine) {
+                        (true, _) => k.c.text_base,
+                        (false, true) => k.c.text_muted,
+                        (false, false) => k.c.text_faint,
+                    })
+                    .px(5.0);
+                let dense = (*day >= today)
+                    .then(|| cal.dense.iter().map(|id| dense_chip(s, id, k)))
+                    .into_iter()
+                    .flatten();
+                let open = *day;
+                let cell = col()
+                    .key(format!("schedule-day-{day}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .padding(3.0)
+                    .gap(2.0)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], line(k))
+                    .on_press(move |s: &mut App| s.open_cal_day(open))
+                    .child(num)
+                    .children(dense)
+                    .children(chips(s, &items, false, k));
+                k.interactive(cell)
+            }))
+    });
+    col()
+        .key("schedule-month")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pb(12.0)
+        .child(head)
+        .children(weeks)
+}
+
+/// The open schedule beside the calendar, with a way to close it.
+fn panel(s: &App, k: &Kit) -> El {
+    col()
+        .key("schedule-panel")
+        .w(PANEL_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .border_sides([0.0, 0.0, 0.0, 1.0], line(k))
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .pt(10.0)
+                .child(el().grow(1.0))
+                .child(
+                    IconButton::new(&glyphs::CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .label("Close")
+                        .on_press(|s: &mut App| s.close_schedule())
+                        .build(k)
+                        .key("schedule-close"),
+                ),
+        )
+        .child(detail(s, k))
+}
+
+/// How wide the open schedule's panel is.
+const PANEL_WIDTH: f32 = 400.0;
 
 /// What a schedule does, in words.
 pub fn target_words(s: &App, t: &Target) -> String {

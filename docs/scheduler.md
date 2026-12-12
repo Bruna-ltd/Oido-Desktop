@@ -56,11 +56,13 @@ Status: built. A workflow's schedule trigger also makes a schedule when it is pu
   apply at once.
 - An agent running in a fire may call it too; the draft waits in that fire's chat.
 
-**The Schedules screen** (new rail entry)
+**The Schedules screen** (rail entry)
 
-- List: name, agent, timing in words, next fire, last result.
-- Form: name, agent, prompt or workflow (and inputs), timing, on/off. Run now, delete.
-- History: the schedule's recent fires, each opening its chat.
+- Calendar: a week (hour rows) or a month, with past fires and times to come; paused and finished
+  schedules in a strip above it. See "Calendar view" below.
+- Panel: a picked schedule's facts, Run now, Pause/Resume, Edit, Delete, and its recent fires, each
+  opening its chat.
+- Form: name, agent, prompt or workflow (and inputs), timing, on/off. Takes the page.
 
 **Lifecycle**
 
@@ -200,7 +202,7 @@ the app working.
    `cargo run -- --snap out.png --scene schedules` (also `schedule-form`, `schedule-draft`). Done:
    `src/ui/schedules.rs`, the form's state and checks in `src/schedules/form.rs`.
 6. **Retention.** Launch tidy. Test: 25 fires leave 20, a chat you wrote in survives. Done.
-7. **README.** Add the scheduler to "Where things live" and "Layout".
+7. **README.** Add the scheduler to "Where things live" and "Layout". Done with the calendar.
 
 ## Risks
 
@@ -211,3 +213,125 @@ the app working.
 | Fires cost provider tokens without you watching. | Each fire is a normal run on the Runs screen with its tokens. |
 | Detecting the end of a prompt fire misses a path (a new tool kind that runs async). | One check at the end of `settle`, keyed on `busy_in`, which every async tool already feeds. Covered by the end-to-end tests. |
 | A long sleep or a clock jump makes many occurrences due at once. | Catch-up fires once and recomputes `next_at` from now. |
+
+## Calendar view
+
+Status: built (2026-12-12). Replaced the list on the Schedules screen with a calendar that shows
+when each schedule runs next and how its past runs went.
+
+### What it does
+
+- **Layout.** Toolbar on top: `‹ Today ›`, the range in words ("8 – 14 Dec 2026"), a Week | Month
+  switch, New schedule. The calendar fills the page. The existing detail opens as a 400 pt panel on
+  the right when a schedule is picked; closing it gives the calendar the width back. The form
+  (640 pt wide) takes the whole page while you make or change a schedule, as before.
+- **Week view** (default): 7 day columns × 24 hour rows. Each fire is a chip in its hour cell:
+  `name HH:MM` (name first, since the row gives the hour and columns are narrow), coloured by
+  agent. More than 3 chips in a cell show 2 and "+N more".
+- **Month view:** 6 × 7 day cells. Each day lists up to 3 chips (`HH:MM name`), then "+N more";
+  pressing a day opens it in week view.
+- **Dense schedules.** A schedule that fires more than 24 times a day on average over the range
+  (`Every` under 60 min, a busy cron) is not drawn per fire; its label is `Timing::describe`. It shows as one bar per day in an all-day row
+  above the hour grid (week) or as one chip "every 15 min" (month).
+- **Past and future.** Days before now show **fires** from `schedule_fires` (dot coloured by
+  status: succeeded, failed, skipped, running). Now onward shows **planned** times from the timing.
+  Today's heading is picked out; there is no current-time line (hour cells, ADR-8).
+- **Not on the calendar.** Paused and finished schedules have no planned times. They sit as chips
+  in a strip under the toolbar ("Paused: Morning digest · Finished: Launch reminder"); pressing one
+  opens it in the panel, where Resume already lives.
+- **Pressing.** A chip opens its schedule in the panel (existing `detail`). A past chip with a chat
+  opens that chat. An empty hour cell (week) or day (month, at 09:00) opens New schedule with
+  timing **Once** at that time.
+- Empty state (no schedules) stays as it is.
+
+**Not in this step:** drag to move a fire, a day view, per-agent filters, showing paused
+schedules' would-be times, a current-time line, scrolling the week to the working hours.
+
+### ADR-6: Calendar replaces the list; detail and form become a side panel
+
+**Context.** You asked for a calendar in place of the list. The detail, history and form already
+work and are tested (`schedules::form`).
+
+**Decision.** Keep `detail` and `form` unchanged. `detail` moves into a right panel that opens on
+selection; the form, too wide for a panel, still takes the page. The page no longer opens the
+first schedule by itself. The list goes; paused and finished schedules, which the calendar cannot place, get the
+strip.
+
+**Alternatives.** Keep the 320 pt list beside the calendar: nothing lost, but three columns leave
+the week grid about 60 pt a day at the default window width. A list/calendar toggle: two screens to
+keep in step for one job.
+
+**Consequences.** A schedule is found by when it runs, not by name. With many schedules the strip
+and calendar still show every one (active ones on the next fire within the range, others in the
+strip), but a schedule whose next fire is months away appears only in month view after paging.
+If that bites, add a search box that opens a schedule by name.
+
+### ADR-7: Expand occurrences in `Timing`, cache per range
+
+**Context.** The calendar needs every planned time in a range of up to 42 days, for every active
+schedule; drawing happens every frame.
+
+**Decision.** Add a pure `Timing::between(from, to, tz) -> Occurrences` in
+`schedule/timing.rs`: loops `next_after` over `[from, to)` and returns `Dense` past
+`DENSE_PER_DAY` (24) fires a day on average, so a busy schedule costs at most 24 searches a day of
+the range. The caller starts from `max(from, now)` so planned times never show in the past. `Page` keeps the result in
+`cal: RefCell<Option<Cal>>`; `App::calendar()` builds it again only when the view, the anchor
+day, the schedules (compared whole) or `fires_gen` differ from what it was built from. Every fire
+write goes through `save_fire`, which bumps `fires_gen`, so nothing else has to remember to clear
+the cache. Past fires come from one new query, `FiresBetween`
+(`started_at` in range, all schedules, oldest first), loaded with it. A fire sits where it ran,
+not where it was due: a catch-up fire due days ago shows at launch time.
+
+**Alternatives.** Compute in the draw function: simplest, but croner's search is per call and a
+month of a few dozen schedules is thousands of searches a frame. Store planned fires in the DB:
+needs refreshing on every edit and on DST change, for no gain.
+
+**Consequences.** One new function with tests (grid, cron weekdays, once in/out of range, dense
+cut-off, DST day), one query. Fires are kept 20 per schedule (ADR-5), so busy schedules show only
+their recent past; that is honest about what is kept.
+
+### ADR-8: Hour cells, not minute-positioned blocks
+
+**Context.** Fires have no duration (a run ends when it ends), and Rune lays out rows and columns;
+placing blocks at minute offsets needs absolute positioning.
+
+**Decision.** Week view is a grid of hour cells built from `row`/`col`; each fire is a chip in its
+cell showing its minute. Chips are fixed height; cells grow to fit up to 3 chips.
+
+**Alternatives.** Minute-accurate placement (Google Calendar style): reads time at a glance, but
+needs overlay positioning in Rune and gives nothing for zero-length events.
+
+**Consequences.** Two fires at 09:05 and 09:50 share a cell; the label carries the minute.
+Variable row heights mean the hour lines do not line up across days with heavy hours; acceptable,
+rows take the tallest cell in the row since each hour is one `row` across the 7 days.
+
+### Data and code
+
+| Where | What |
+| --- | --- |
+| `src/schedule/timing.rs` | `Timing::between`, `Occurrences { Times(Vec<i64>), Dense }`, `DENSE_PER_DAY`. Pure, tested. |
+| `db/queries/schedules.sql`, `src/store/schedules.rs` | `FiresBetween :many`. Covered by the prepare-every-statement test plus one round-trip. |
+| `src/schedules/calendar.rs` | `View { Week, Month }`, `Cal` (range, planned, past, dense), building it from `App`, range maths (week starts Monday, month grid of 6 weeks), prev/next/today, pressing an empty slot → `Form` with `Once`. Tested without UI. |
+| `src/schedules/mod.rs` | `Page` gains `view`, `anchor: Option<NaiveDate>` (`None`: today), `fires_gen`, `cal`; fire writes go through `save_fire`. |
+| `src/ui/schedules.rs` | `list`/`item` go; `toolbar`, `strip`, `week`, `month`, `chip`; `detail`/`form` wrapped in the panel. Agent colour: a fixed palette indexed by a hash of the agent id (theme tokens, both modes). |
+| `src/demo.rs` | Scenes `schedules` (week), `schedules-month`; existing `schedule-form`, `schedule-draft` keep working. |
+
+### Build order
+
+1. **Occurrences.** `Timing::between` + tests. Done.
+2. **Past fires.** `FiresBetween` query + test. Done.
+3. **Calendar state.** `schedules/calendar.rs`: range maths, `Cal` build, navigation, slot → form.
+   Done. Tests: Sat 12 Dec 2026 is in the week of Monday 7th; month grid of Dec 2026 starts Mon 30 Nov; a weekly
+   schedule appears once per week; an every-5-min schedule is dense; a paused one is in the strip.
+4. **UI.** Toolbar, strip, week, month, panel. Done. Check with
+   `OIDO_DB=:memory: cargo run -- --snap out.png --scene schedules` and `schedules-month`.
+5. **Docs.** Update "The Schedules screen" above and the README. Done.
+
+### Risks
+
+| Risk | Mitigation |
+| --- | --- |
+| Many schedules or a frequent cron makes the grid unreadable. | Dense collapse at > 24 a day; 3 chips per cell then "+N". |
+| Cron with odd fields (e.g. `*/7`) is slow to expand. | 24 searches a day of the range at most; cache per range, not per frame. |
+| DST days show 23 or 25 hours. | Grid is fixed 24 rows by local hour; a skipped hour is empty, a repeated hour holds both fires (croner fires it once anyway, ADR-2). |
+| Losing the list makes a far-off schedule hard to find. | Strip for paused/finished; search box later if needed (ADR-6). |

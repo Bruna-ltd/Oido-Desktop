@@ -292,6 +292,15 @@ fn demo_schedules(app: &mut App) {
                 t,
             )
         }),
+        Timing::every(now - 300, 15 * 60).and_then(|t| {
+            make(
+                "s4",
+                "scout",
+                "Build watch",
+                "Check CI and say if main is red.",
+                t,
+            )
+        }),
         Timing::cron("0 17 * * 5").and_then(|t| {
             make(
                 "s3",
@@ -333,6 +342,16 @@ fn demo_schedules(app: &mut App) {
             "The previous fire was still running.",
         ),
     ];
+    // The calendar reads fires from the database, which needs their schedules and agents.
+    for (i, a) in app.roster.list.iter().enumerate() {
+        app.save("the demo agent", |db| db.save_agent_tree(a, None, i));
+    }
+    for x in app.schedules.clone() {
+        app.save("the demo schedule", |db| db.put_schedule(&x));
+    }
+    for f in app.schedule_page.fires.clone() {
+        app.save("the demo fire", |db| db.insert_fire(&f));
+    }
 }
 
 /// Waits for every face a screen of the agent form can show, for a headless picture of it.
@@ -829,6 +848,13 @@ pub static SCENES: &[Scene] = &[
     ("schedules", |s| {
         load_samples(s);
         demo_schedules(s);
+        s.route = Route::Schedules;
+    }),
+    ("schedules-month", |s| {
+        load_samples(s);
+        demo_schedules(s);
+        s.schedule_page.open = None;
+        s.schedule_page.view = crate::schedules::calendar::View::Month;
         s.route = Route::Schedules;
     }),
     ("schedule-form", |s| {
