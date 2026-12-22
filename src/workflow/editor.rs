@@ -254,7 +254,7 @@ pub const MORE: &str = "More";
 
 /// The kinds of step a person can add, in the order the list shows them: what most workflows are
 /// made of first, then the rest.
-pub const KINDS: [Kind; 14] = [
+pub const KINDS: [Kind; 16] = [
     kind(
         TOOL,
         "Tool",
@@ -334,6 +334,18 @@ pub const KINDS: [Kind; 14] = [
         "Work something out and keep it under a name",
     ),
     kind(CODE, "Code", MORE, "A few lines of code"),
+    kind(
+        crate::workflow::clock::DATE,
+        "Get Date",
+        MORE,
+        "Today's date, weekday, day, month and year",
+    ),
+    kind(
+        crate::workflow::clock::TIME,
+        "Get Time",
+        MORE,
+        "The time now, in hours and minutes, with the time zone",
+    ),
 ];
 
 /// The kind of step an Add step list entry is.
@@ -677,6 +689,13 @@ impl Node {
                 ..Node::new(TOOL, id)
             };
         }
+        // Get Date and Get Time are tool steps whose tool is the clock.
+        if crate::workflow::clock::is(kind) {
+            return Node {
+                tool: kind.to_owned(),
+                ..Node::new(TOOL, id)
+            };
+        }
         let blocks = match kind {
             IF => vec![Block::new(Part::Then), Block::new(Part::Else)],
             SWITCH => vec![Block::new(Part::Case), Block::new(Part::Default)],
@@ -714,6 +733,8 @@ impl Node {
     pub fn label(&self) -> &'static str {
         let kind = if self.kind == TOOL && self.tool == crate::tools::DELEGATE {
             AGENT
+        } else if self.kind == TOOL && crate::workflow::clock::is(&self.tool) {
+            self.tool.as_str()
         } else {
             self.kind.as_str()
         };
@@ -3405,6 +3426,18 @@ mod tests {
         assert!(why.contains("trigger") && why.contains("minutes"), "{why}");
         e.trigger.set_kind(TriggerKind::Manual, 1_000);
         assert_eq!(e.definition().unwrap().trigger, Trigger::Manual);
+    }
+
+    #[test]
+    fn get_date_and_get_time_add_clock_tool_steps_shown_by_those_names() {
+        use crate::workflow::clock::{DATE, TIME};
+        for (kind, label) in [(DATE, "Get Date"), (TIME, "Get Time")] {
+            assert_eq!(kind_named(label), Some(kind));
+            let n = Node::new(kind, "c1".into());
+            assert_eq!((n.kind.as_str(), n.tool.as_str()), (TOOL, kind));
+            assert_eq!(n.label(), label);
+            assert!(crate::workflow::definition::is_step_tool(kind));
+        }
     }
 
     #[test]

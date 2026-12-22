@@ -14,6 +14,13 @@ FROM workflows ORDER BY name COLLATE NOCASE, rowid;
 -- name: SetPublished :exec
 UPDATE workflows SET published = ?2, published_at = ?3 WHERE id = ?1;
 
+-- The draft's pinned results (ADR-16); NULL when there are none.
+-- name: GetWorkflowPins :one
+SELECT pins FROM workflows WHERE id = ?1;
+
+-- name: SetWorkflowPins :exec
+UPDATE workflows SET pins = ?2 WHERE id = ?1;
+
 -- name: DeleteWorkflow :exec
 DELETE FROM workflows WHERE id = ?1;
 

@@ -154,7 +154,7 @@ const SCRIPT_RESULT: usize = 8_000;
 pub(crate) fn script_spec() -> crate::completion::ToolSpec {
     crate::completion::ToolSpec {
         name: crate::tools::SCRIPT.into(),
-        description: "Run steps on your own and get back only what the last one gives. Use it instead of calling tools one by one whenever you would fetch, read or list many things and then filter or judge them: what the steps read never enters your context. `steps` is a list of {\"id\", \"kind\", \"bind\"?, ...}. Kinds: `tool` {tool, args} calls a tool by name (shell, web_fetch, read_file, write_file, edit_file, delegate, an mcp__ tool, or while TypeSafe is connected typesafe_yes_no {content, question}, a quick yes/no with `yes_probability`); `code` {script} runs a Rhai script, its last value is the result; `generate` {instruction, reply?: [{name, kind: text|number|yes_no|list|choice, options? (for choice), optional?}]} asks the model one narrow thing; `decide` {question, options, input?}; `for_each` {over, as?, collect?, steps} (`collect` is an expression over the round's values for what each round gives instead of its last step's value); `parallel` {branches: [{name, steps}]}; `if` {cond, then, else}; `set` {values}; `try` {steps, retries?, catch?}. `bind` names a step's result (it is the step's `id` when you leave it out); later steps read it as {{name}} or {{name.field}} in text (`args` values such as \"id\": \"{{msg.id}}\", and `instruction`), and as plain `name` or `name.field` in Rhai fields (`over`, `cond`, `script`). Rhai is not JavaScript: declare with `let`, use `.len()` not `.length`, `.push(x)`, closures `|h| h.name == \"Subject\"` not `=>`, `if x != () {}` not `?.` or `||` defaults, and `for item in list { ... }`. In `for_each`, `item` is the current one. For a big list: `tool` to fetch, `code` to drop what plainly does not matter, `for_each` with a yes_no `generate` for what needs judgment, `code` to collect. End with a `code` step that returns a short result: the last step's value is all you get, cut at 8,000 characters. It cannot ask the person; a step a rule questions waits for them as usual. Instead of `steps` you may send `code`: the same work as one Rhai script, where tools are functions taking a map (`let found = mcp::gmail::search(#{ query: \"is:unread\" });`, `shell(#{ command: \"ls\" })`), `generate(\"instruction\", data)` (or `generate(\"instruction\", data, #{ score: \"number\", level: [\"low\", \"high\"], why: \"text?\" })` for a checked map of fields; `delegate(#{ agent, task, reply: #{..} })` the same) and `decide(\"question\", [\"a\", \"b\"], input)` reach the model, `tool(\"exact_name\", #{..})` a tool whose name has a dash, and the last value is the result. It cannot use `ask`. It saves nothing: for a script the person can run again, use make_script.".into(),
+        description: "Run steps on your own and get back only what the last one gives. Use it instead of calling tools one by one whenever you would fetch, read or list many things and then filter or judge them: what the steps read never enters your context. `steps` is a list of {\"id\", \"kind\", \"bind\"?, ...}. Kinds: `tool` {tool, args} calls a tool by name (shell, web_fetch, read_file, write_file, edit_file, get_date, get_time, delegate, an mcp__ tool, or while TypeSafe is connected typesafe_yes_no {content, question}, a quick yes/no with `yes_probability`); `code` {script} runs a Rhai script, its last value is the result; `generate` {instruction, reply?: [{name, kind: text|number|yes_no|list|choice, options? (for choice), optional?}]} asks the model one narrow thing; `decide` {question, options, input?}; `for_each` {over, as?, collect?, steps} (`collect` is an expression over the round's values for what each round gives instead of its last step's value); `parallel` {branches: [{name, steps}]}; `if` {cond, then, else}; `set` {values}; `try` {steps, retries?, catch?}. `bind` names a step's result (it is the step's `id` when you leave it out); later steps read it as {{name}} or {{name.field}} in text (`args` values such as \"id\": \"{{msg.id}}\", and `instruction`), and as plain `name` or `name.field` in Rhai fields (`over`, `cond`, `script`). Rhai is not JavaScript: declare with `let`, use `.len()` not `.length`, `.push(x)`, closures `|h| h.name == \"Subject\"` not `=>`, `if x != () {}` not `?.` or `||` defaults, and `for item in list { ... }`. In `for_each`, `item` is the current one. For a big list: `tool` to fetch, `code` to drop what plainly does not matter, `for_each` with a yes_no `generate` for what needs judgment, `code` to collect. End with a `code` step that returns a short result: the last step's value is all you get, cut at 8,000 characters. It cannot ask the person; a step a rule questions waits for them as usual. Instead of `steps` you may send `code`: the same work as one Rhai script, where tools are functions taking a map (`let found = mcp::gmail::search(#{ query: \"is:unread\" });`, `shell(#{ command: \"ls\" })`), `generate(\"instruction\", data)` (or `generate(\"instruction\", data, #{ score: \"number\", level: [\"low\", \"high\"], why: \"text?\" })` for a checked map of fields; `delegate(#{ agent, task, reply: #{..} })` the same) and `decide(\"question\", [\"a\", \"b\"], input)` reach the model, `tool(\"exact_name\", #{..})` a tool whose name has a dash, and the last value is the result. It cannot use `ask`. It saves nothing: for a script the person can run again, use make_script.".into(),
         schema: json!({
             "type": "object",
             "properties": {
@@ -440,8 +440,14 @@ pub(crate) enum Go {
     /// Fresh, started by a message, which it reads as `message`.
     Started(Value, engine::Started),
     Resume(Snapshot, Decision),
-    /// Up to and including top-level step `last`, taking the first steps from their memos.
-    Through(Value, Option<engine::Started>, usize, Vec<engine::Memo>),
+    /// The editor's test run: the whole workflow, or up to and including top-level step `last`
+    /// taking the first steps from their memos, with the draft's pins. Only the editor makes one.
+    Test {
+        inputs: Value,
+        started: Option<engine::Started>,
+        through: Option<(usize, Vec<engine::Memo>)>,
+        pins: engine::Pins,
+    },
 }
 
 fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Option<&Watch>) -> Ran {
@@ -628,6 +634,12 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
                     ..ToolOutcome::default()
                 };
             }
+            if crate::workflow::clock::is(name) {
+                return ToolOutcome {
+                    value: crate::workflow::clock::run(name),
+                    ..ToolOutcome::default()
+                };
+            }
             if name == crate::tools::SHELL {
                 let Some(spec) = command::parse(&args.to_string()) else {
                     return ToolOutcome {
@@ -737,9 +749,21 @@ fn work(def: &Definition, go: Go, p: &Prep, stop: &Arc<AtomicBool>, watch: Optio
         Go::Fresh(inputs) => engine::execute(def, &inputs, &env),
         Go::Started(inputs, m) => engine::execute_with(def, &inputs, Some(&m), &env),
         Go::Resume(snapshot, decision) => engine::resume(def, snapshot, decision, &env),
-        Go::Through(inputs, m, last, done) => {
-            engine::execute_through(def, &inputs, m.as_ref(), last, &done, &env)
-        }
+        Go::Test {
+            inputs,
+            started,
+            through,
+            pins,
+        } => engine::execute_test(
+            def,
+            &inputs,
+            started.as_ref(),
+            through
+                .as_ref()
+                .map(|(last, done)| (*last, done.as_slice())),
+            pins,
+            &env,
+        ),
     };
     if let Some(browser) = &p.browser {
         browser.forget(&tabs);

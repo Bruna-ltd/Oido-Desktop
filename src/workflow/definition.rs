@@ -31,12 +31,14 @@ const KINDS: [&str; 13] = [
 ];
 
 /// The tools a workflow step may call. A flow runs on its own, so it cannot stop to ask you.
-pub const STEP_TOOLS: [&str; 5] = [
+pub const STEP_TOOLS: [&str; 7] = [
     crate::tools::SHELL,
     crate::web::NAME,
     crate::files::READ,
     crate::files::WRITE,
     crate::files::EDIT,
+    super::clock::DATE,
+    super::clock::TIME,
 ];
 
 /// Whether a tool step may call `name`: one of [`STEP_TOOLS`], a team member through `delegate`,

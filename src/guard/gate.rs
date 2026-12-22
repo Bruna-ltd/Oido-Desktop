@@ -579,6 +579,59 @@ mod tests {
     }
 
     #[test]
+    fn an_agents_workflow_change_waits_for_you_then_is_saved_and_live() {
+        use crate::workflow::definition::Definition;
+        let dir = folder();
+        let db = TempDb::new();
+        let new_def = json!({"steps": [{"id": "only", "kind": "code", "script": "\"calendar only\""}]});
+        let (mut app, seen) = app_with_server(
+            &db,
+            vec![
+                (
+                    200,
+                    EVENTS,
+                    calling(
+                        crate::workflow_tool::NAME,
+                        json!({"action": "update", "name": "Daily Planner", "definition": new_def}),
+                    ),
+                ),
+                (200, EVENTS, text_stream("Changed.")),
+            ],
+        );
+        let w = crate::workflow::Saved {
+            id: "wf1".into(),
+            name: "daily planner".into(),
+            goal: String::new(),
+            definition: serde_json::from_value(
+                json!({"steps": [{"id": "all", "kind": "code", "script": "\"all\""}]}),
+            )
+            .unwrap(),
+            created_at: 0,
+            published: None,
+        };
+        app.store.as_ref().unwrap().insert_workflow(&w).unwrap();
+        app.workflows.push(w);
+        let agent = app.roster.current().unwrap().id.clone();
+        app.list_workflow(&agent, "wf1", true);
+
+        let sid = send(&mut app, &dir, "shell", "only calendar notifications");
+        let _ = seen.recv().unwrap();
+        let call = last_call(&app);
+        let trip = call.trip.unwrap();
+        assert_eq!(trip.state, TripState::Asking);
+        assert!(trip.why.contains("change the workflow “Daily Planner”"), "{}", trip.why);
+        assert!(app.workflows[0].published.is_none(), "nothing changes before the go-ahead");
+
+        app.decide_trip(&sid, "g1", true);
+        let want: Definition = serde_json::from_value(new_def).unwrap();
+        let saved = &app.store.as_ref().unwrap().list_workflows().unwrap()[0];
+        assert_eq!(saved.definition, want);
+        assert_eq!(saved.live(), Some(&want), "live at once");
+        assert!(last_call(&app).output.unwrap().contains("It is live"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_refused_note_is_not_kept() {
         let dir = folder();
         let db = TempDb::new();

@@ -243,9 +243,15 @@ fn item(s: &App, ed: &Editor, i: usize, line: &StepLog, st: Status, picked: bool
                 .grow(1.0),
         )
         .child(note)
+        .children(
+            line.pinned
+                .then(|| icon(&super::icons::PIN, 12.0).color(c.bg_accent)),
+        )
         .child(
             text(if line.running {
                 "…".to_owned()
+            } else if line.pinned {
+                "pinned".to_owned()
             } else {
                 took(line.ms)
             })
@@ -271,6 +277,7 @@ fn detail(ed: &Editor, line: &StepLog, st: Status, k: &Kit) -> El {
         Status::Failed => format!("Failed after {}", took(line.ms)),
         Status::Running => "Still running".to_owned(),
         Status::Waiting => "Waiting here".to_owned(),
+        Status::Done if line.pinned => "Pinned: not run, its pinned result taken".to_owned(),
         Status::Done => format!("Done in {}", took(line.ms)),
     }];
     if let Some(n) = line.round_note() {
@@ -325,22 +332,9 @@ fn detail(ed: &Editor, line: &StepLog, st: Status, k: &Kit) -> El {
         }
         (None, true) => {}
         (None, false) => {
-            let (cut, more) = crate::runs::clip(&line.output, OUTPUT_MAX);
             out = out
                 .child(text("Output").font(k.ty.small).color(c.text_muted))
-                .child(
-                    text(if line.output.is_empty() {
-                        "Nothing came back.".to_owned()
-                    } else if more {
-                        format!("{cut}…")
-                    } else {
-                        cut
-                    })
-                    .font(k.ty.mono)
-                    .color(c.text_base)
-                    .wrap()
-                    .selectable(true),
-                );
+                .child(super::step_output::view(&line.output, OUTPUT_MAX, k));
         }
     }
     out

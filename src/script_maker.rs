@@ -762,6 +762,7 @@ mod probe {
                     path: String::new(),
                     rounds: Vec::new(),
                     running: false,
+                    pinned: false,
                 })
                 .collect(),
             ..crate::workflow::script::empty()

@@ -165,6 +165,20 @@ pub fn builtin_result(tool: &str) -> Option<Ty> {
             true,
         ));
     }
+    let clock = match tool {
+        super::clock::DATE => Some(&super::clock::DATE_FIELDS[..]),
+        super::clock::TIME => Some(&super::clock::TIME_FIELDS[..]),
+        _ => None,
+    };
+    if let Some(fields) = clock {
+        return Some(Ty::Obj(
+            fields
+                .iter()
+                .map(|(k, num)| ((*k).to_owned(), if *num { Ty::Int } else { Ty::Str }))
+                .collect(),
+            true,
+        ));
+    }
     [
         web::NAME,
         files::READ,

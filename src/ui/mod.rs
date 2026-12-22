@@ -29,6 +29,7 @@ mod runs;
 pub(crate) mod schedules;
 mod settings;
 mod sidebar;
+mod step_output;
 pub mod text_menu;
 mod toasts;
 pub(crate) mod usage;

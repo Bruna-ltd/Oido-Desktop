@@ -74,6 +74,7 @@ mod vault;
 mod web;
 mod window;
 mod workflow;
+mod workflow_tool;
 
 use app::App;
 use rune::{AppSpec, Chrome, KeyEvent, Tx};

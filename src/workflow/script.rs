@@ -586,6 +586,7 @@ impl Dispatch<'_, '_> {
                 path: String::new(),
                 rounds: Vec::new(),
                 running: false,
+                pinned: false,
             });
             self.tell();
             self.pause = Some((prompt, until, req.line));
@@ -631,6 +632,7 @@ impl Dispatch<'_, '_> {
             path: String::new(),
             rounds: Vec::new(),
             running: true,
+            pinned: false,
         });
         self.tell();
         let began = Instant::now();
@@ -845,6 +847,7 @@ pub(crate) fn empty() -> Outcome {
         usage: Usage::default(),
         snapshot: None,
         memos: Vec::new(),
+        values: Default::default(),
         outside: None,
         shapes: Default::default(),
     }

@@ -1578,6 +1578,7 @@ pub static SCENES: &[Scene] = &[
             path: String::new(),
             rounds: Vec::new(),
             running: false,
+            pinned: false,
         };
         s.wf_runs = vec![
             RunRecord {
@@ -1735,6 +1736,7 @@ pub static SCENES: &[Scene] = &[
             path: path.into(),
             rounds: Vec::new(),
             running: false,
+            pinned: false,
         };
         let mut second = line(
             "pdf",
@@ -1761,7 +1763,7 @@ pub static SCENES: &[Scene] = &[
                     "Run ls <folder>",
                     "0",
                     120,
-                    "a.txt\nreport.pdf\n",
+                    r#"{"exit_code":0,"stdout":"a.txt\nreport.pdf\n"}"#,
                     None,
                 ),
                 line(
@@ -1787,6 +1789,7 @@ pub static SCENES: &[Scene] = &[
             usage: Usage::default(),
             snapshot: None,
             memos: Vec::new(),
+            values: Default::default(),
             outside: None,
             shapes: Default::default(),
         });
@@ -1920,6 +1923,7 @@ pub static SCENES: &[Scene] = &[
             path: path.into(),
             rounds: rounds.to_vec(),
             running: false,
+            pinned: false,
         };
         let steps = vec![
             line("0", "ls", "a.pdf\nb.png\nc.txt", None, &[]),
@@ -1965,6 +1969,7 @@ pub static SCENES: &[Scene] = &[
             usage: Usage::default(),
             snapshot: None,
             memos: Vec::new(),
+            values: Default::default(),
             outside: None,
             shapes: Default::default(),
         });
@@ -2024,6 +2029,7 @@ pub static SCENES: &[Scene] = &[
             usage: Usage::default(),
             snapshot: None,
             memos: Vec::new(),
+            values: Default::default(),
             outside: None,
             shapes: Default::default(),
         });
@@ -2514,6 +2520,7 @@ fn nested_workflow(s: &mut App) {
                 path: "1".into(),
                 rounds: vec![],
                 running: false,
+                pinned: false,
             },
             StepLog {
                 id: "kind".into(),
@@ -2525,6 +2532,7 @@ fn nested_workflow(s: &mut App) {
                 path: "1.body.0".into(),
                 rounds: vec![1],
                 running: false,
+                pinned: false,
             },
             StepLog {
                 id: "pdf".into(),
@@ -2536,6 +2544,7 @@ fn nested_workflow(s: &mut App) {
                 path: "1.body.0.case0.0".into(),
                 rounds: vec![1],
                 running: false,
+                pinned: false,
             },
         ],
         input_tokens: 0,

@@ -40,6 +40,7 @@ pub fn view(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
     let look = |item: &Item| Look {
         run: runs.get(&item.loc).copied(),
         problem: problems.get(&item.id).map(String::as_str),
+        pinned: s.wf_test.pins.contains_key(&item.id),
     };
     // The step being carried is dimmed where it was.
     let carried = g.drag.as_ref().filter(|d| d.moving).map(|d| d.from.clone());
@@ -187,6 +188,16 @@ fn execute(s: &App, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .gap(12.0)
         .child(button.build(k))
+        .children((!s.wf_test.pins.is_empty() && !running).then(|| {
+            Button::new(format!("Unpin {}", s.wf_test.pins.len()))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Large)
+                .icon(&super::icons::PIN)
+                .help("Unpin all. Test runs use pinned results instead of running their steps; the published workflow runs every step live.")
+                .build(k)
+                .key("wfe-unpin-all")
+                .on_press(|s: &mut App| s.unpin_all())
+        }))
         .children(super::workflow_editor::runner_pick(s, ed, k, layer))
 }
 
@@ -484,9 +495,19 @@ fn loc_key(at: &Loc) -> String {
 struct Look<'a> {
     run: Option<&'a NodeRun>,
     problem: Option<&'a str>,
+    /// Test runs take its pinned result (ADR-16).
+    pinned: bool,
 }
 
 impl Look<'_> {
+    fn pin_mark(&self, k: &Kit) -> Option<El> {
+        self.pinned.then(|| {
+            icon(&super::icons::PIN, 14.0)
+                .color(k.c.bg_accent)
+                .help("Pinned: test runs use its result instead of running it")
+        })
+    }
+
     fn state(&self) -> Option<State> {
         self.run.map(|r| r.state)
     }
@@ -572,6 +593,8 @@ pub(super) fn picture(kind: &str) -> &'static Icon {
         FLOW => &super::icons::WORKFLOWS,
         SET => &icons::NODE_SET,
         CODE => &icons::NODE_CODE,
+        crate::workflow::clock::DATE => &icons::NODE_DATE,
+        crate::workflow::clock::TIME => &icons::NODE_SCHEDULE,
         _ => &icons::NODE_TOOL,
     }
 }
@@ -611,9 +634,16 @@ fn step(item: &Item, selected: bool, faded: bool, look: &Look, k: &Kit) -> El {
     let logo = (item.kind == crate::workflow::definition::TOOL)
         .then(|| super::logo::of_tool(&item.tool, 44.0, k))
         .flatten();
-    e = e.child(logo.unwrap_or_else(|| icon(picture(&item.kind), 40.0).color(c.text_base)));
+    let kind = match crate::workflow::clock::is(&item.tool) {
+        true => &item.tool,
+        false => &item.kind,
+    };
+    e = e.child(logo.unwrap_or_else(|| icon(picture(kind), 40.0).color(c.text_base)));
     if let Some(mark) = look.mark(k) {
         e = e.child(mark.pin(None, None, Some(8.0), Some(6.0)));
+    }
+    if let Some(pin) = look.pin_mark(k) {
+        e = e.child(pin.pin(Some(6.0), Some(6.0), None, None));
     }
     k.interactive(e)
 }
@@ -683,6 +713,9 @@ fn frame(item: &Item, selected: bool, faded: bool, look: &Look, k: &Kit) -> El {
                 .truncate(),
         )
         .child(el().grow(1.0));
+    if let Some(pin) = look.pin_mark(k) {
+        bar = bar.child(pin);
+    }
     if let Some(mark) = look.mark(k) {
         bar = bar.child(mark);
     }

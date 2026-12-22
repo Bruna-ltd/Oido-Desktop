@@ -116,7 +116,26 @@ pub struct StepLog {
     /// The step has begun and not ended. Only a run as it goes has it; a saved run never does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub running: bool,
+    /// The step was not run: a test run took its pinned result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
+
+/// A step's result kept on the draft for test runs to use instead of running the step (ADR-16).
+/// Never part of the definition, and only [`execute_test`] reads it: a published run cannot.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Pin {
+    pub value: Value,
+    /// Why the value is outside text, if it was when pinned, so the guard still treats it so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<String>,
+    /// The step as it was when pinned, to tell when it has changed since.
+    pub step: Step,
+    pub pinned_at: i64,
+}
+
+/// Pins by step id.
+pub type Pins = BTreeMap<String, Pin>;
 
 impl StepLog {
     /// How many containers the step is inside, for indenting the log.
@@ -172,6 +191,8 @@ pub struct Memo {
     pub bound: Option<(String, Value)>,
     /// Every name holding outside text, and why, as of just after the step.
     pub tainted: Vec<(String, String)>,
+    /// The full values of it and the steps inside it, as [`Outcome::values`] keeps them.
+    pub values: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -188,6 +209,9 @@ pub struct Outcome {
     pub memos: Vec<Memo>,
     /// Why what the run made holds outside text, if it does: for a workflow run inside another.
     pub outside: Option<&'static str>,
+    /// A test run's full value of each step that ran outside a loop, by id: what pinning keeps,
+    /// as the log's lines are cut short. Empty for any other run.
+    pub values: BTreeMap<String, Value>,
     /// What each tool gave back in a script run, as types, so the script editor learns them.
     pub shapes: BTreeMap<String, super::script_check::Ty>,
 }
@@ -514,6 +538,10 @@ struct Run<'a, 'e> {
     group: Option<Arc<AtomicBool>>,
     /// Run only as far as this top-level step, taking the first steps from their memos.
     through: Option<Through>,
+    /// Results to take instead of running their steps: a test run's only.
+    pins: Arc<Pins>,
+    /// Keep each step's full value in the outcome: a test run's only.
+    keep: bool,
 }
 
 /// Whether a loop says what each round gives.
@@ -539,6 +567,8 @@ impl<'a, 'e> Run<'a, 'e> {
         branch.steered = self.steered;
         branch.flows = self.flows.clone();
         branch.group = Some(Arc::clone(group));
+        branch.pins = Arc::clone(&self.pins);
+        branch.keep = self.keep;
         branch
     }
 }
@@ -652,8 +682,12 @@ impl Run<'_, '_> {
             if self.stopped() {
                 return Err(Halt::Stopped);
             }
-            if let Some(memo) = through.done.get(i).filter(|_| i < through.last) {
+            let pinned = self.pins.contains_key(&step.id);
+            if let Some(memo) = through.done.get(i).filter(|_| i < through.last && !pinned) {
                 self.out.steps.extend(memo.logs.iter().cloned());
+                self.out
+                    .values
+                    .extend(memo.values.iter().map(|(k, v)| (k.clone(), v.clone())));
                 if let Some((name, value)) = &memo.bound {
                     scope.insert(name.clone(), Arc::new(value.clone()));
                 }
@@ -675,7 +709,18 @@ impl Run<'_, '_> {
             self.taken += 1;
             let from = self.out.steps.len();
             last = self.step(step, &child("", i), scope, false)?;
+            let mut ids = std::collections::BTreeSet::new();
+            super::definition::each_step(std::slice::from_ref(step), &mut |s| {
+                ids.insert(s.id.as_str());
+            });
             self.out.memos.push(Memo {
+                values: self
+                    .out
+                    .values
+                    .iter()
+                    .filter(|(k, _)| ids.contains(k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
                 logs: self.out.steps[from..].to_vec(),
                 bound: step
                     .bind
@@ -722,6 +767,7 @@ impl Run<'_, '_> {
                 path: at.to_owned(),
                 rounds: self.rounds.clone(),
                 running: true,
+                pinned: false,
             });
             self.report();
             self.out.steps.len() - 1
@@ -735,7 +781,15 @@ impl Run<'_, '_> {
         if matches!(step.kind.as_str(), IF | SWITCH) {
             self.steered = self.steered.or(from_input);
         }
-        let result = if step.kind == WAIT {
+        // A pin stands for the step, never inside a loop: one value cannot be every round's.
+        let pin = (self.rounds.is_empty() && step.kind != WAIT)
+            .then(|| self.pins.get(&step.id).cloned())
+            .flatten();
+        let result = if let Some(pin) = &pin {
+            self.touched = pin.outside.as_deref().map(intern);
+            self.out.steps[slot].pinned = true;
+            Ok(pin.value.clone())
+        } else if step.kind == WAIT {
             self.wait(step, scope, again)
         } else if container || step.kind == SET {
             self.container(step, at, scope, slot)
@@ -764,15 +818,19 @@ impl Run<'_, '_> {
         let log = &mut self.out.steps[slot];
         log.ms = began.elapsed().as_millis() as u64;
         log.running = false;
+        let went_on = carried_on.is_some();
         let result = match result {
             Ok(value) => {
                 if let Some(error) = carried_on {
                     log.output = "failed, and the run went on without its result".to_owned();
                     log.error = Some(error);
-                } else if !container {
+                } else if !container || pin.is_some() {
                     let text = template::as_text(&value);
                     log.output = clip(&text, keep).0;
                     self.out.output = text;
+                }
+                if self.keep && self.rounds.is_empty() && !went_on {
+                    self.out.values.insert(step.id.clone(), value.clone());
                 }
                 if let Some(bind) = step.bind.as_deref().filter(|b| !b.is_empty()) {
                     let shared = Arc::new(value.clone());
@@ -1369,6 +1427,7 @@ impl Run<'_, '_> {
                     };
                     // What it did joins this run, in the order the branches are written.
                     self.out.steps.extend(run.out.steps);
+                    self.out.values.extend(run.out.values);
                     self.out.usage.add(run.out.usage);
                     if !run.out.output.is_empty() {
                         self.out.output = run.out.output;
@@ -1574,6 +1633,7 @@ fn start<'a, 'e>(env: &'a Env<'e>) -> Run<'a, 'e> {
             usage: Usage::default(),
             snapshot: None,
             memos: Vec::new(),
+            values: Default::default(),
             outside: None,
             shapes: Default::default(),
         },
@@ -1589,6 +1649,8 @@ fn start<'a, 'e>(env: &'a Env<'e>) -> Run<'a, 'e> {
         decision: None,
         group: None,
         through: None,
+        pins: Arc::default(),
+        keep: false,
     }
 }
 
@@ -1644,6 +1706,7 @@ fn walk_value(mut run: Run, def: &Definition, mut scope: Scope) -> (Outcome, Val
 /// them from `done` instead of running them: their lines go in the log and the values they bound
 /// are in scope, as if they had just run. For trying one step with the real output of the ones
 /// before it. The outcome's `memos` are what to give next time.
+#[cfg(test)]
 pub fn execute_through(
     def: &Definition,
     inputs: &Value,
@@ -1652,8 +1715,27 @@ pub fn execute_through(
     done: &[Memo],
     env: &Env,
 ) -> Outcome {
+    execute_test(def, inputs, started, Some((last, done)), Pins::new(), env)
+}
+
+/// A test run from the editor: the whole workflow, or with `through` only as far as a top-level
+/// step taking the first ones from memos ([`execute_through`]), and with `pins` standing for the
+/// steps they are pinned to. The only way in for pins: what runs published never passes them.
+pub fn execute_test(
+    def: &Definition,
+    inputs: &Value,
+    started: Option<&Started>,
+    through: Option<(usize, &[Memo])>,
+    pins: Pins,
+    env: &Env,
+) -> Outcome {
+    if def.is_script() && through.is_none() {
+        return execute_with(def, inputs, started, env);
+    }
     let (mut run, scope) = begin(inputs, started, env);
-    run.through = Some(Through {
+    run.pins = Arc::new(pins);
+    run.keep = true;
+    run.through = through.map(|(last, done)| Through {
         last,
         done: done.to_vec(),
     });
@@ -2577,6 +2659,7 @@ mod tests {
             path: path.into(),
             rounds,
             running: false,
+            pinned: false,
         };
         assert_eq!(at("", vec![]).depth(), 0);
         assert_eq!(at("3", vec![]).depth(), 0);
@@ -3656,5 +3739,115 @@ mod tests {
         assert_eq!(step, "ok");
         assert!(error.contains("whole workflow"), "{error}");
         assert_eq!(wait.memos.len(), 3, "the steps before it are kept");
+    }
+
+    #[test]
+    fn a_pinned_step_is_not_run_its_value_and_taint_go_on_and_only_a_test_run_reads_pins() {
+        let d = def(json!({
+            "steps": [
+                {"id": "search", "kind": "tool", "tool": "shell", "args": {"command": "search"}, "bind": "found"},
+                {"id": "both", "kind": "parallel", "branches": [
+                    {"name": "one", "steps": [
+                        {"id": "mail", "kind": "tool", "tool": "shell", "args": {"command": "mail"}}
+                    ]}
+                ]},
+                {"id": "each", "kind": "for_each", "over": "[1, 2]", "as": "n", "steps": [
+                    {"id": "inner", "kind": "tool", "tool": "shell", "args": {"command": "inner"}}
+                ]},
+                {"id": "say", "kind": "tool", "tool": "shell",
+                 "args": {"command": "say {{found.stdout}}"}}
+            ]
+        }));
+        let calls = RefCell::new(Vec::<String>::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tool = |_: &str, a: &Value, _: Option<&str>| {
+            let command = a["command"].as_str().unwrap().to_owned();
+            calls.borrow_mut().push(command.clone());
+            ok(json!({ "stdout": command }))
+        };
+        let model = |_: &str, _: &str| Ok((String::new(), Usage::default()));
+        let env = Env {
+            tool: &tool,
+            model: &model,
+            cancel: &cancel,
+            flow: &|_: &str| None,
+            progress: None,
+        };
+        let pin = |id: &str, value: Value, outside: Option<&str>| {
+            let step = d
+                .steps
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .unwrap_or_default();
+            (
+                id.to_owned(),
+                Pin {
+                    value,
+                    outside: outside.map(Into::into),
+                    step,
+                    pinned_at: 0,
+                },
+            )
+        };
+        let pins: Pins = [
+            pin("search", json!({"stdout": "kept"}), Some("a web page")),
+            pin("mail", json!("sent before"), None),
+            // Inside a loop: one value cannot stand for every round, so it is not used.
+            pin("inner", json!("never"), None),
+        ]
+        .into_iter()
+        .collect();
+
+        let out = execute_test(&d, &json!({}), None, None, pins.clone(), &env);
+        assert_eq!(out.ending, Ending::Succeeded, "{:?}", out.ending);
+        assert_eq!(*calls.borrow(), ["inner", "inner", "say kept"]);
+        let line = |id: &str| out.steps.iter().find(|l| l.id == id).unwrap();
+        assert!(line("search").pinned && line("mail").pinned);
+        assert!(!line("inner").pinned && !line("say").pinned);
+        assert_eq!(line("mail").output, "sent before");
+        assert_eq!(
+            out.outside,
+            Some("a web page"),
+            "a pinned outside value stays outside"
+        );
+        // A test run keeps each whole value outside loops, for pinning; not a round's.
+        assert_eq!(out.values["say"], json!({"stdout": "say kept"}));
+        assert!(!out.values.contains_key("inner"));
+
+        // A pinned container stands for all it holds.
+        calls.borrow_mut().clear();
+        let pins: Pins = [pin("each", json!(["a", "b"]), None)].into_iter().collect();
+        execute_test(&d, &json!({}), None, None, pins, &env);
+        assert_eq!(*calls.borrow(), ["search", "mail", "say search"]);
+
+        // Trying one step at a time uses pins before memos.
+        calls.borrow_mut().clear();
+        let first = execute_through(&d, &json!({}), None, 0, &[], &env);
+        let pins: Pins = [pin("search", json!({"stdout": "kept"}), None)]
+            .into_iter()
+            .collect();
+        let second = execute_test(
+            &d,
+            &json!({}),
+            None,
+            Some((3, &first.memos)),
+            pins.clone(),
+            &env,
+        );
+        assert!(second.steps.iter().any(|l| l.id == "search" && l.pinned));
+        assert!(
+            first.memos[0].values.contains_key("search"),
+            "a memo keeps its whole value"
+        );
+        assert_eq!(calls.borrow().last().unwrap(), "say kept");
+
+        // What runs published has no way to be given pins: every step runs.
+        calls.borrow_mut().clear();
+        execute(&d, &json!({}), &env);
+        assert_eq!(
+            *calls.borrow(),
+            ["search", "mail", "inner", "inner", "say search"]
+        );
     }
 }

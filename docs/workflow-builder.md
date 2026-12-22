@@ -1004,3 +1004,112 @@ script's journal still matches a `generate` without fields.
 - Still to do: a live test on the real Telegram bot.
 
 T-phases first: small, and M2's reply (`reply: true`) is better with a typed answer to send.
+
+## Pinned results for development (ADR-16)
+
+Supersedes the "Not taken: pinning" note under N3. Memos already skip unchanged steps while
+trying steps one at a time, but they live only in memory, die with any edit to the step or the
+inputs, and a full **Execute workflow** never uses them. Building a workflow against a slow or
+costly tool (ClickUp search, Gmail, an agent) still means calling it again and again.
+
+### Requirements
+
+- Pin a step's result from a test run; later test runs use it instead of running the step.
+- Unpin one, or all.
+- Pins are for development only: **a published run never reads a pin**, from any starter (Run
+  button, `run_workflow`, schedule, message trigger, a `flow` step calling it).
+- Pins outlive closing the editor and restarting the app.
+- A pinned step makes no call: no tool, no model, no approval, no side effect (a pinned "send
+  email" sends nothing).
+- Guardrails still hold: a pinned value that came from outside stays outside text.
+
+### Decision
+
+**Pins sit beside the draft, never inside the definition.**
+
+- Stored in a new column `workflows.pins` (JSON, migration 039): step id → `{ value, tainted,
+  step, pinned_at }`, where `step` is the step as it was when pinned and `tainted` is its
+  taint names and reasons, as a memo keeps them. Step ids are unique (`validate`), so the id is
+  the key.
+- Publish copies `definition` to `published` and never reads `pins`. Export/Copy, Paste, the
+  "not published yet" diff (`workflow::changes`) and Revert never touch them.
+- The engine takes pins only through the test-run entry (`execute_through` and the editor's full
+  test run gain a `pins: &Pins` argument). `execute`, `execute_with` and `resume`, which every
+  published starter goes through, have no such argument, so a published run cannot pin even by
+  mistake. A test that runs a published workflow with pins saved checks this.
+- **Where a pin may sit:** any step not inside a `for_each` or `while` (those run once per
+  round, so one value would lie). A step inside `parallel`, `if`, `switch` or `try` runs at most
+  once, so it may be pinned. Pinning a container (a whole loop, a branch block) skips everything
+  in it and binds what it gave.
+- **A pinned step when reached:** binds its value, restores its taint, writes a log line marked
+  `pinned` with the value as output and 0 ms, and goes on. A `wait` step cannot be pinned.
+- **Precedence:** pin, then memo, then run.
+- **Staleness:** a pin is kept and used even when the step or the inputs changed since; the
+  editor marks it "step changed since pinned" when the step differs from the one stored.
+  Inputs are not checked: pinning exists so the upstream data stays fixed.
+- **Clean-up:** saving the draft drops pins whose step id is gone. Deleting the workflow drops
+  the row. Renaming a step's id loses its pin.
+- **Size:** a value over 256 KB of JSON is refused, with the reason.
+- **Secrets:** pinned values go through the same redaction as run records before they are
+  stored, so a secret is kept as its placeholder (N1). Known ceiling: a step downstream then
+  sees the placeholder, not the secret.
+- Script workflows: not in scope; their dry run already answers a call with a chosen result.
+
+### UI
+
+- Step window, Output pane: **Pin** when there is a result to keep; once pinned, the pane reads
+  "Pinned · <time>" with **Unpin**, and an amber note if the step changed since.
+- Graph: a pin mark on the node's square. Logs: a pin icon on the row and "pinned" instead of a
+  time.
+- Beside **Execute workflow**: **Unpin N** (unpins all), shown while any pin exists; its help says
+  pins stay on the draft and the published workflow runs every step live. (Not in the top bar:
+  it is full, and pins matter to the test run.)
+
+### Alternatives considered
+
+- **Persist memos instead.** They drop on any edit and are top-level only; making them sticky is
+  pinning under another name, with worse rules.
+- **Pins inside the definition (n8n's `pinData`).** One blob to save, but then publish, export
+  and the diff each have to strip them, and one missed path ships dev data live.
+- **A separate `workflow_pins` table.** Row-level updates, but one more table and join for a map
+  that is always read and written whole with the draft.
+
+### Trade-offs
+
+Stale data is possible by design; the marks and the header count are the defence, and published
+runs are unaffected whatever is pinned.
+
+### Risks
+
+- Forgetting a pin and trusting a test run: header count, node marks, "pinned" in the log.
+- A pinned value shaped unlike what the tool now returns: the changed-since mark covers config
+  changes, not upstream API changes. Unpin and run to refresh.
+- Pinned outside text: taint is stored with it, so the guard still asks downstream.
+
+### Phases
+
+- **P1:** migration, `Pins` type and store, engine skip with taint, test entry points, Pin/Unpin
+  in the Output pane, graph and log marks, header count with Unpin all, publish note. Tests:
+  pinned step not called; taint kept; pin inside a loop refused; published run ignores pins;
+  clean-up on save.
+- **P2:** edit a pinned value as JSON (checked before saving); pin from a Logs row; pin a step's
+  result from a saved run record.
+
+### As built in P1
+
+- `engine::Pin` / `Pins`; `engine::execute_test` is the only entry that takes pins, reached only
+  by `Go::Test`, which only the editor builds. `execute_through` is now a test helper over it.
+- A pinned step's log line has `pinned: true`; it is skipped before `wait`/container/attempts,
+  binds its value, and its `outside` reason becomes the step's taint.
+- What gets pinned is the whole value: a test run keeps `Outcome::values` (each step outside a
+  loop, by id; memos carry theirs on), because the log's lines are cut at 4000 bytes. A step
+  with no value from the last test run cannot be pinned: "Execute this step first".
+- Taint of a new pin is the whole test run's `outside` (conservative; a pin made with no test
+  result shown is marked outside). Per-step taint would need it on the log line.
+- `workflows.pins` (migration 039), `Store::workflow_pins` / `set_workflow_pins`; each string in
+  a value goes through `guard::secrets::redact` on the way in. Saving the draft drops pins of
+  steps that are gone (`App::tidy_pins`).
+- Tests: `a_pinned_step_is_not_run_its_value_and_taint_go_on_and_only_a_test_run_reads_pins`
+  (engine), `pins_round_trip_beside_the_draft_with_secrets_hidden_and_never_in_the_live_copy`
+  (store), `a_pinned_result_stands_for_its_step_in_test_runs_is_kept_and_goes_with_the_step`
+  (app).

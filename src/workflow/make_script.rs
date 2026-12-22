@@ -523,6 +523,7 @@ mod tests {
             path: String::new(),
             rounds: Vec::new(),
             running: false,
+            pinned: false,
         };
         let o = Outcome {
             output: "3 stories".into(),

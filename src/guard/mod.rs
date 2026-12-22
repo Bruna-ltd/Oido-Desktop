@@ -262,6 +262,7 @@ pub fn title(rule: &str) -> &'static str {
         "taint.outside" => "Acts after reading outside text",
         "hook" => "A hook you set",
         "agent.ask" => "Needs your approval",
+        crate::workflow_tool::RULE => "Changes a workflow",
         other => crate::connector::approvals::title(other).unwrap_or_else(|| actions::title(other)),
     }
 }
@@ -599,6 +600,7 @@ impl Guard {
         found.extend(blocked::check(name, &revealed, at, &self.blocked()));
         found.extend(approvals::check(name, &at.ask));
         found.extend(crate::notes::check(name, &revealed));
+        found.extend(crate::workflow_tool::check(name, &revealed));
         if self.on(Pack::Secrets) || !hidden.is_empty() {
             if let Some(unknown) = secrets::first_placeholder(&revealed) {
                 found.push(actions::Finding {

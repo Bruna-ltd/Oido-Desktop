@@ -200,7 +200,13 @@ impl App {
         });
         let kept = self.result_of(at);
         if line.is_none() && kept.is_none() {
-            return None;
+            // Not run since, but pinned: what test runs will take for it.
+            return self.pin_of(at).map(|p| Made {
+                value: Some(p.value.clone()),
+                error: None,
+                running: false,
+                note: "pinned".to_owned(),
+            });
         }
         let value = kept.or_else(|| {
             let l = line.as_ref().filter(|l| l.error.is_none() && !l.running)?;

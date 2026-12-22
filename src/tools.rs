@@ -49,6 +49,7 @@ pub fn registered() -> Vec<ToolSpec> {
         crate::recall::spec(),
         crate::notes::spec(),
         crate::schedule::tool::spec(),
+        crate::workflow_tool::spec(),
         crate::mcp::tool::spec(),
         crate::agent_tool::spec(),
         crate::toast_tool::spec(),
@@ -294,6 +295,7 @@ pub fn summary(name: &str, args: &str) -> String {
         TEACH => "Save this as a workflow".to_owned(),
         crate::notes::REMEMBER => crate::notes::summary(args),
         crate::schedule::tool::NAME => crate::schedule::tool::summary(args),
+        crate::workflow_tool::NAME => crate::workflow_tool::summary(args),
         crate::mcp::tool::NAME => crate::mcp::tool::summary(args),
         crate::agent_tool::NAME => crate::agent_tool::summary(args),
         crate::toast_tool::NAME => crate::toast_tool::summary(args),
@@ -414,6 +416,10 @@ fn own(name: &str) -> Option<(&'static str, &'static str)> {
         crate::script_maker::NAME => (
             "Make a script to rerun",
             "Writes a script workflow for a task, tests it with writes faked, and saves it when it works.",
+        ),
+        crate::workflow_tool::NAME => (
+            "Manage workflows",
+            "Lists and reads its saved workflows, and makes, changes or deletes them with your approval.",
         ),
         crate::schedule::tool::NAME => (
             "Schedule itself",

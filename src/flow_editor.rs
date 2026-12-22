@@ -60,7 +60,10 @@ pub struct DryAsk {
 // annotations are kept.
 pub fn reads_only(tool: &str) -> bool {
     const READS: [&str; 7] = ["get", "list", "search", "read", "fetch", "find", "query"];
-    if [crate::files::READ, crate::web::NAME].contains(&tool) || crate::typesafe::is_tool(tool) {
+    if [crate::files::READ, crate::web::NAME].contains(&tool)
+        || crate::typesafe::is_tool(tool)
+        || crate::workflow::clock::is(tool)
+    {
         return true;
     }
     tool.strip_prefix(crate::mcp::PREFIX)
@@ -96,6 +99,8 @@ pub struct TestRun {
     pub live: Vec<StepLog>,
     /// What the steps tried one at a time made, for the next one to start from.
     pub memos: Option<StepMemos>,
+    /// The draft's pinned results (ADR-16), as kept in the database.
+    pub pins: crate::workflow::engine::Pins,
 }
 
 /// The model that finds the fields of a step's result, and how the last try went.
@@ -402,6 +407,7 @@ impl App {
         self.wf_menu = None;
         self.reset_test();
         self.wf_editor = Some(ed);
+        self.load_pins();
         self.refresh_script_tools();
         self.check_script();
     }
@@ -576,20 +582,19 @@ impl App {
             }
             _ => None,
         };
-        let go = match through.as_ref() {
-            Some(at) => {
+        let go = Go::Test {
+            inputs: inputs.clone(),
+            started,
+            through: through.as_ref().map(|at| {
                 let last = at.place.first().map_or(at.index, |(step, _)| *step);
                 let done = self
                     .wf_test
                     .memos
                     .as_ref()
                     .map_or_else(Vec::new, |m| m.before(&def, &inputs, last));
-                Go::Through(inputs.clone(), started, last, done)
-            }
-            None => match started {
-                Some(m) => Go::Started(inputs.clone(), m),
-                None => Go::Fresh(inputs.clone()),
-            },
+                (last, done)
+            }),
+            pins: self.wf_test.pins.clone(),
         };
         let tried = (through.is_some()).then(|| (def.steps.clone(), inputs));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -717,6 +722,7 @@ impl App {
                 }
             });
             self.load_workflows();
+            self.tidy_pins(&id, &draft.definition);
         }
         if is_new {
             for a in &agents {
@@ -859,6 +865,175 @@ impl App {
         }
     }
 
+    // ---- pins (ADR-16): results kept on the draft for test runs, never for published ones
+
+    /// Why the step at `at` cannot be pinned, if it cannot: one inside a loop runs once a round,
+    /// and a wait has nothing to pin.
+    pub fn unpinnable(&self, at: &Loc) -> Option<&'static str> {
+        use crate::workflow::definition::{FOR_EACH, WAIT, WHILE};
+        let ed = self.wf_editor.as_ref()?;
+        let mut list = &ed.steps;
+        for &(step, block) in &at.place {
+            let node = list.get(step)?;
+            if node.kind == FOR_EACH || node.kind == WHILE {
+                return Some(
+                    "A step inside a loop runs once a round, so it cannot be pinned. Pin the loop.",
+                );
+            }
+            list = &node.blocks.get(block)?.steps;
+        }
+        (list.get(at.index)?.kind == WAIT).then_some("A wait has no result to pin.")
+    }
+
+    /// The pin on the step at `at`, if it has one.
+    pub fn pin_of(&self, at: &Loc) -> Option<&engine::Pin> {
+        let id = self.wf_editor.as_ref()?.node(at)?.id.text.trim().to_owned();
+        self.wf_test.pins.get(&id)
+    }
+
+    /// Whether the step at `at` is no longer the one that was pinned.
+    pub fn pin_changed(&self, at: &Loc) -> bool {
+        let (Some(pin), Some(node)) = (
+            self.pin_of(at),
+            self.wf_editor.as_ref().and_then(|ed| ed.node(at)),
+        ) else {
+            return false;
+        };
+        node.to_step("", &mut Vec::new()) != pin.step
+    }
+
+    /// Keeps what the step at `at` last made as its pin, so test runs take it instead of running
+    /// the step. The draft is saved first: a pin belongs to a kept workflow.
+    pub fn pin_step(&mut self, at: &Loc) {
+        /// The most a pin may hold, as JSON.
+        const PIN_MAX: usize = 256 * 1024;
+        if let Some(why) = self.unpinnable(at) {
+            self.wf_notice = Some(why.to_owned());
+            return;
+        }
+        let id = self
+            .wf_editor
+            .as_ref()
+            .and_then(|ed| ed.node(at))
+            .map(|n| n.id.text.trim().to_owned())
+            .unwrap_or_default();
+        // The whole value from the last test run: the log's lines are cut short.
+        let Some(value) = self
+            .wf_test
+            .result
+            .as_ref()
+            .and_then(|r| r.values.get(&id))
+            .cloned()
+        else {
+            self.wf_notice = Some(
+                "Execute this step first: a test run's result is what gets pinned.".to_owned(),
+            );
+            return;
+        };
+        if value.to_string().len() > PIN_MAX {
+            self.wf_notice = Some("This result is over 256 KB, too big to pin.".to_owned());
+            return;
+        }
+        let Some(step) = self
+            .wf_editor
+            .as_ref()
+            .and_then(|ed| ed.node(at))
+            .map(|n| n.to_step("", &mut Vec::new()))
+        else {
+            return;
+        };
+        // ponytail: taint is the whole test run's, not this step's own; per-step taint on the
+        // log line if that over-asks.
+        let outside = match &self.wf_test.result {
+            Some(r) => r.outside.map(str::to_owned),
+            None => Some("a result pinned from an earlier run".to_owned()),
+        };
+        let Some(workflow) = self.persist_draft() else {
+            self.wf_notice =
+                Some("Save the workflow first: it needs a name no other has.".to_owned());
+            return;
+        };
+        self.wf_test.pins.insert(
+            step.id.clone(),
+            engine::Pin {
+                value,
+                outside,
+                step,
+                pinned_at: now(),
+            },
+        );
+        self.store_pins(&workflow);
+    }
+
+    /// Whether the step at `at` has a test result that could be pinned.
+    pub fn can_pin(&self, at: &Loc) -> bool {
+        let id = self
+            .wf_editor
+            .as_ref()
+            .and_then(|ed| ed.node(at))
+            .map(|n| n.id.text.trim().to_owned());
+        id.is_some_and(|id| {
+            self.wf_test.running.is_none()
+                && self
+                    .wf_test
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| r.values.contains_key(&id))
+        })
+    }
+
+    pub fn unpin_step(&mut self, at: &Loc) {
+        let Some(node_id) = self
+            .wf_editor
+            .as_ref()
+            .and_then(|ed| ed.node(at))
+            .map(|n| n.id.text.trim().to_owned())
+        else {
+            return;
+        };
+        if self.wf_test.pins.remove(&node_id).is_some() {
+            self.store_current_pins();
+        }
+    }
+
+    pub fn unpin_all(&mut self) {
+        self.wf_test.pins.clear();
+        self.store_current_pins();
+    }
+
+    /// Reads the pins of the workflow the editor opened.
+    fn load_pins(&mut self) {
+        let id = self.wf_editor.as_ref().and_then(|ed| ed.workflow.clone());
+        self.wf_test.pins = match (id, &self.store) {
+            (Some(id), Some(db)) => db.workflow_pins(&id).unwrap_or_default(),
+            _ => engine::Pins::new(),
+        };
+    }
+
+    fn store_current_pins(&mut self) {
+        if let Some(id) = self.wf_editor.as_ref().and_then(|ed| ed.workflow.clone()) {
+            self.store_pins(&id);
+        }
+    }
+
+    fn store_pins(&mut self, id: &str) {
+        let pins = self.wf_test.pins.clone();
+        self.save("the pinned results", |db| db.set_workflow_pins(id, &pins));
+    }
+
+    /// Drops pins whose step is gone from `def`.
+    fn tidy_pins(&mut self, id: &str, def: &Definition) {
+        let mut ids = std::collections::HashSet::new();
+        crate::workflow::definition::each_step(&def.steps, &mut |s| {
+            ids.insert(s.id.as_str());
+        });
+        let before = self.wf_test.pins.len();
+        self.wf_test.pins.retain(|k, _| ids.contains(k.as_str()));
+        if self.wf_test.pins.len() != before {
+            self.store_pins(id);
+        }
+    }
+
     fn editor_says(&mut self, why: String) {
         if let Some(ed) = &mut self.wf_editor {
             ed.problems = vec![why];
@@ -890,6 +1065,7 @@ impl App {
             .all_tools()
             .into_iter()
             .chain(crate::typesafe::specs())
+            .chain(crate::workflow::clock::specs())
             .collect();
         let mut names = self.step_tools("");
         names.push(crate::tools::DELEGATE.to_owned());
@@ -1381,6 +1557,7 @@ impl App {
         }
         self.all_tools()
             .into_iter()
+            .chain(crate::workflow::clock::specs())
             .find(|t| t.name == tool)
             .map(|t| t.schema)
     }
@@ -2595,6 +2772,75 @@ mod tests {
         app.publish_editor();
         assert!(!app.wf_editor.as_ref().unwrap().problems.is_empty());
         assert!(app.workflows[0].live().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_result_stands_for_its_step_in_test_runs_is_kept_and_goes_with_the_step() {
+        let db = TempDb::new();
+        let mut app = on_the_page(&db);
+        app.new_workflow();
+        pick_me(&mut app);
+        set(&mut app, &Target::Name, "Pinned");
+        let command = |at: usize| Target::Param(top(at), "command".into(), ArgKind::Text);
+        for _ in 0..2 {
+            app.editor_add(&Vec::new(), "Tool");
+        }
+        set(&mut app, &command(0), "date +%s%N");
+        set(&mut app, &Target::Bind(top(0)), "stamp");
+        set(&mut app, &command(1), "echo got-{{stamp.stdout}}");
+        let out = |app: &App| app.wf_test.result.as_ref().unwrap().clone();
+
+        assert!(!app.can_pin(&top(0)), "nothing ran yet");
+        app.test_editor();
+        let first = app.wf_editor.as_ref().unwrap().steps[0].id.text.clone();
+        let stamp = out(&app).values[&first].clone();
+        assert!(app.can_pin(&top(0)));
+        app.pin_step(&top(0));
+        let id = app.wf_editor.as_ref().unwrap().workflow.clone().unwrap();
+        assert!(app.pin_of(&top(0)).is_some());
+
+        // Test runs take it, even once the step is changed (and say so).
+        set(&mut app, &command(0), "echo other");
+        assert!(app.pin_changed(&top(0)));
+        app.test_editor();
+        let again = out(&app);
+        assert!(again.steps[0].pinned);
+        assert_eq!(again.values[&first], stamp, "not run again");
+        assert!(
+            again.steps[1].output.contains("got-"),
+            "{}",
+            again.steps[1].output
+        );
+
+        // Kept with the draft, and read when the workflow is opened again.
+        app.cancel_editor();
+        assert!(app.wf_test.pins.is_empty());
+        app.open_in_builder(&id);
+        assert_eq!(app.wf_test.pins.len(), 1);
+
+        // Removing the step drops its pin, there and in the database.
+        app.editor_remove(&top(0));
+        app.autosave();
+        assert!(app.wf_test.pins.is_empty());
+        assert!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .workflow_pins(&id)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A step inside a loop cannot be pinned.
+        app.editor_add(&Vec::new(), "Loop Over Items");
+        let inside = Loc {
+            place: vec![(1, 0)],
+            index: 0,
+        };
+        app.editor_add(&inside.place, "Tool");
+        assert!(app.unpinnable(&inside).is_some());
+        assert!(app.unpinnable(&top(1)).is_none(), "the loop itself can be");
     }
 
     #[cfg(unix)]

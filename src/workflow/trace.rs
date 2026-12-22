@@ -211,6 +211,7 @@ mod tests {
             path: path.into(),
             rounds: Vec::new(),
             running: false,
+            pinned: false,
         }
     }
 

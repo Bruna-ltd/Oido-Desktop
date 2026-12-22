@@ -1249,6 +1249,7 @@ impl App {
         self.run_process_calls(sid);
         self.run_teach_calls(sid);
         self.run_schedule_calls(sid);
+        self.run_workflow_tool_calls(sid);
         self.run_mcp_server_calls(sid);
         self.run_agent_calls(sid);
         self.run_notify_calls(sid);

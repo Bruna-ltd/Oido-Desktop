@@ -789,6 +789,7 @@ mod tests {
             path: path.into(),
             rounds: Vec::new(),
             running: false,
+            pinned: false,
         }
     }
 
@@ -824,6 +825,7 @@ mod tests {
             usage: Default::default(),
             snapshot: None,
             memos: Vec::new(),
+            values: Default::default(),
             outside: None,
             shapes: Default::default(),
         });

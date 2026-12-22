@@ -5,6 +5,7 @@ use rusqlite::OptionalExtension;
 use super::{Result, Store};
 use crate::schedule::Schedule;
 use crate::workflow::definition::Definition;
+use crate::workflow::engine::Pins;
 use crate::workflow::pause::Snapshot;
 use crate::workflow::{Draft, Pause, Published, RunRecord, RunStatus, Saved};
 
@@ -101,6 +102,42 @@ impl Store {
             self.put_schedule(s)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// The pins on a workflow's draft: none for one that has none or is not kept.
+    pub fn workflow_pins(&self, id: &str) -> Result<Pins> {
+        let text: Option<Option<String>> = self
+            .conn
+            .prepare_cached(self.sql("GetWorkflowPins")?)?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(match text.flatten() {
+            Some(t) => serde_json::from_str(&t)?,
+            None => Pins::new(),
+        })
+    }
+
+    /// Keeps `pins` on the draft, secrets as placeholders like a run record keeps them.
+    pub fn set_workflow_pins(&self, id: &str, pins: &Pins) -> Result<()> {
+        fn redact(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::String(s) => *s = crate::guard::secrets::redact(s),
+                serde_json::Value::Array(items) => items.iter_mut().for_each(redact),
+                serde_json::Value::Object(m) => m.values_mut().for_each(redact),
+                _ => {}
+            }
+        }
+        let mut kept = pins.clone();
+        for pin in kept.values_mut() {
+            redact(&mut pin.value);
+        }
+        let text = (!kept.is_empty())
+            .then(|| serde_json::to_string(&kept))
+            .transpose()?;
+        self.conn
+            .prepare_cached(self.sql("SetWorkflowPins")?)?
+            .execute((id, text))?;
         Ok(())
     }
 
@@ -464,6 +501,7 @@ mod tests {
             path: "0.then.1".into(),
             rounds: vec![2],
             running: false,
+            pinned: false,
         }];
         db.finish_workflow_run(&done).unwrap();
         assert_eq!(db.list_workflow_runs("w1", 10).unwrap(), vec![done]);
@@ -477,6 +515,39 @@ mod tests {
         let runs = db.list_workflow_runs("w1", 10).unwrap();
         assert_eq!(runs.len(), 1, "its runs stay");
         assert_eq!(runs[0].agent_id, None, "without the agent that is gone");
+    }
+
+    #[test]
+    fn pins_round_trip_beside_the_draft_with_secrets_hidden_and_never_in_the_live_copy() {
+        use crate::workflow::engine::{Pin, Pins};
+        let (db, _, _) = store_with_agent();
+        db.insert_workflow(&saved()).unwrap();
+        assert!(db.workflow_pins("w1").unwrap().is_empty());
+        assert!(db.workflow_pins("nope").unwrap().is_empty());
+        let key = "sk-abcdefghijklmnopqrstuvwxyz012345";
+        let pins: Pins = [(
+            "s".to_owned(),
+            Pin {
+                value: serde_json::json!({"rows": [1, 2], "token": key}),
+                outside: Some("a web page".into()),
+                step: def().steps[0].clone(),
+                pinned_at: 5,
+            },
+        )]
+        .into_iter()
+        .collect();
+        db.set_workflow_pins("w1", &pins).unwrap();
+        let back = db.workflow_pins("w1").unwrap();
+        assert_eq!(back["s"].value["rows"], serde_json::json!([1, 2]));
+        assert!(back["s"].value["token"].as_str().unwrap().starts_with("<<"));
+        assert_eq!(back["s"].outside.as_deref(), Some("a web page"));
+        let listed = db.list_workflows().unwrap();
+        assert!(
+            !format!("{listed:?}").contains("rows"),
+            "pins stay out of the workflow"
+        );
+        db.set_workflow_pins("w1", &Pins::new()).unwrap();
+        assert!(db.workflow_pins("w1").unwrap().is_empty());
     }
 
     #[test]
@@ -501,6 +572,7 @@ mod tests {
             path: "0".into(),
             rounds: Vec::new(),
             running: false,
+            pinned: false,
         }];
         db.finish_workflow_run(&r).unwrap();
         let kept = &db.list_workflow_runs("w1", 10).unwrap()[0];

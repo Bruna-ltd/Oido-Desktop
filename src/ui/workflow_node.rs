@@ -249,6 +249,74 @@ fn settings_pane(
     )
 }
 
+/// Pin or unpin what the step made (ADR-16): a pinned step is not run again by test runs, and
+/// never matters to a published one.
+fn pin_bar(s: &App, at: &Loc, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let small = |label: &'static str| {
+        Button::new(label)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .icon(&super::icons::PIN)
+    };
+    if let Some(pin) = s.pin_of(at) {
+        let go = at.clone();
+        let mut out = col()
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .radius(k.radius.sm)
+            .fill(c.layer_02)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(rune::icon(&super::icons::PIN, 14.0).color(c.bg_accent))
+                    .child(
+                        text(format!(
+                            "Pinned {}",
+                            super::workflows::ago(crate::app::now() - pin.pinned_at)
+                        ))
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .grow(1.0),
+                    )
+                    .child(
+                        small("Unpin")
+                            .on_press(move |s: &mut App| s.unpin_step(&go))
+                            .build(k)
+                            .key("wfn-unpin"),
+                    ),
+            );
+        out = out.child(faint(
+            "Test runs use this instead of running the step. Published runs run it live.",
+            k,
+        ));
+        if s.pin_changed(at) {
+            out = out.child(
+                text("The step changed since it was pinned.")
+                    .font(k.ty.caption())
+                    .color(c.warning.icon)
+                    .wrap(),
+            );
+        }
+        return Some(out);
+    }
+    if s.unpinnable(at).is_some() || !s.can_pin(at) {
+        return None;
+    }
+    let go = at.clone();
+    Some(
+        row().child(
+            small("Pin result")
+                .on_press(move |s: &mut App| s.pin_step(&go))
+                .build(k)
+                .key("wfn-pin"),
+        ),
+    )
+}
+
 fn output_pane(s: &App, at: &Loc, k: &Kit) -> El {
     let c = &k.c;
     let made = s.made_by(at);
@@ -256,7 +324,7 @@ fn output_pane(s: &App, at: &Loc, k: &Kit) -> El {
         .as_ref()
         .map(|m| m.note.clone())
         .filter(|n| !n.is_empty());
-    let mut body = col().padding(10.0).gap(8.0);
+    let mut body = col().padding(10.0).gap(8.0).children(pin_bar(s, at, k));
     match made {
         None => {
             let go = at.clone();
@@ -289,7 +357,14 @@ fn output_pane(s: &App, at: &Loc, k: &Kit) -> El {
                         .selectable(true),
                 );
             }
-            match &m.value {
+            // A tool that answers in text often sends JSON: show it as the fields it holds.
+            let parsed = match &m.value {
+                Some(Value::String(t)) => serde_json::from_str::<Value>(t)
+                    .ok()
+                    .filter(|v| v.is_object() || v.is_array()),
+                _ => None,
+            };
+            match parsed.as_ref().or(m.value.as_ref()) {
                 Some(v @ (Value::Object(_) | Value::Array(_))) => {
                     let rows = flow_node::rows("out", Some(v), &[], &s.wf_graph.flipped);
                     if rows.is_empty() {

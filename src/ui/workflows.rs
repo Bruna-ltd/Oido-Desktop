@@ -1,8 +1,10 @@
 //! The Workflows page: what has been saved, what a workflow does, and a way to run it and see how
 //! the runs went. A workflow is made in a chat (`/save-workflow`) and shown there as a draft first.
 
-use rune::{El, ScrollSpec, col, el, row, text, text_input};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
+use rune::{El, ScrollSpec, col, el, icon, row, text, text_input};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, SegmentedControl, glyphs,
+};
 
 use crate::workflow::Sort;
 
@@ -362,7 +364,7 @@ fn actions(s: &App, w: &Saved, k: &Kit) -> El {
     }
 }
 
-fn ago(secs: i64) -> String {
+pub(super) fn ago(secs: i64) -> String {
     match secs {
         ..60 => "just now".to_owned(),
         60..3600 => format!("{} min ago", secs / 60),
@@ -397,33 +399,77 @@ pub(super) fn step_log(
         );
     }
     for (i, st) in steps.iter().enumerate() {
-        let note = st
-            .round_note()
-            .map_or(String::new(), |n| format!("  ({n})"));
-        let indent = st.depth() as f32 * 16.0;
-        out = out.child(
-            text(format!("{}. {}{note}", i + 1, st.what))
-                .font(k.ty.caption())
-                .color(c.text_base)
-                .wrap()
-                .pl(indent),
-        );
-        let shown = st.error.clone().unwrap_or_else(|| st.output.clone());
-        if !shown.is_empty() {
-            let (cut, more) = crate::runs::clip(&shown, 800);
-            out = out.child(
-                text(if more { format!("{cut}…") } else { cut })
-                    .font(k.ty.mono)
-                    .color(if st.error.is_some() {
-                        k.c.warning.icon
+        let failed = st.error.is_some();
+        let mut head = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                icon(
+                    if failed {
+                        &glyphs::CIRCLE_X
                     } else {
-                        c.text_faint
-                    })
-                    .wrap()
-                    .pl(indent)
-                    .selectable(true),
+                        &glyphs::CHECK_SMALL
+                    },
+                    14.0,
+                )
+                .color(if failed { c.warning.icon } else { c.text_muted }),
+            )
+            .child(icon(super::workflow_graph::picture(&st.kind), 14.0).color(c.text_muted))
+            .child(
+                text(format!("{}. {}", i + 1, st.what))
+                    .font(k.ty.small)
+                    .color(if failed { c.warning.icon } else { c.text_base })
+                    .truncate()
+                    .grow(1.0),
             );
+        if let Some(n) = st.round_note() {
+            head = head.child(text(n).font(k.ty.caption()).color(c.text_faint));
         }
+        if st.pinned {
+            head = head.child(icon(&super::icons::PIN, 12.0).color(c.bg_accent));
+        }
+        head = head.child(
+            text(if st.pinned {
+                "pinned".to_owned()
+            } else {
+                super::workflow_logs::took(st.ms)
+            })
+            .font(k.ty.caption())
+            .color(c.text_muted),
+        );
+        let mut card = col()
+            .w_full()
+            .gap(6.0)
+            .padding(8.0)
+            .ml(st.depth() as f32 * 16.0)
+            .radius(k.radius.sm)
+            .border(
+                1.0,
+                if failed {
+                    c.warning.icon
+                } else {
+                    c.border_muted
+                },
+            )
+            .child(head);
+        match &st.error {
+            Some(why) => {
+                card = card.child(
+                    text(crate::runs::clip(why, 800).0)
+                        .font(k.ty.mono)
+                        .color(c.warning.icon)
+                        .wrap()
+                        .selectable(true),
+                )
+            }
+            // Containers (loops, branches) carry no output of their own: their steps do.
+            None if !st.output.trim().is_empty() => {
+                card = card.child(super::step_output::view(&st.output, 800, k))
+            }
+            None => {}
+        }
+        out = out.child(card);
     }
     out
 }
