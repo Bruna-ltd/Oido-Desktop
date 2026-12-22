@@ -182,7 +182,7 @@ fn unavailable(e: keyring_core::Error) -> Error {
 }
 
 /// Registers the Secret Service as the keyring, once per process.
-fn ensure_keyring() -> Result<()> {
+pub fn ensure_keyring() -> Result<()> {
     static READY: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     READY
         .get_or_init(|| {

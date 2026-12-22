@@ -100,14 +100,18 @@ pub const TYPESAFE: &str = "typesafe";
 /// [`crate::chatgpt`]).
 pub const CODEX: &str = "codex";
 
+/// GitHub Copilot: asked with the local `copilot` CLI's sign-in (see [`crate::copilot`]).
+pub const COPILOT: &str = "copilot";
+
 /// Whether a provider's models can run an agent's chat, and so are listed, refreshed and picked.
 pub fn serves_chat(id: &str) -> bool {
     id != TYPESAFE && !is_system_one(id)
 }
 
-const BUILT_IN: [(&str, &str, &str); 11] = [
+const BUILT_IN: [(&str, &str, &str); 12] = [
     ("openai", "OpenAI", "#10A37F"),
     (CODEX, "OpenAI Codex", "#7C6CF6"),
+    (COPILOT, "GitHub Copilot", "#6E40C9"),
     ("anthropic", "Anthropic", "#CC785C"),
     ("gemini", "Gemini", "#4285F4"),
     ("openrouter", "OpenRouter", "#6566F1"),
@@ -125,6 +129,7 @@ pub fn sign_up_url(id: &str) -> Option<&'static str> {
     Some(match id {
         "openai" => "https://platform.openai.com/api-keys",
         CODEX => "https://chatgpt.com/pricing",
+        COPILOT => "https://github.com/features/copilot/plans",
         "anthropic" => "https://console.anthropic.com/settings/keys",
         "gemini" => "https://aistudio.google.com/apikey",
         "openrouter" => "https://openrouter.ai/keys",
@@ -415,8 +420,9 @@ impl Providers {
         }
     }
 
-    pub fn can_connect(&self) -> bool {
-        !self.key.text.trim().is_empty()
+    /// Copilot needs no typed key: it takes the `copilot` CLI's sign-in.
+    pub fn can_connect(&self, id: &str) -> bool {
+        id == COPILOT || !self.key.text.trim().is_empty()
     }
 
     pub fn can_save(&self, id: &str) -> bool {

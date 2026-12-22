@@ -96,6 +96,7 @@ pub fn endpoint(id: &str, custom: bool, base_url: Option<&str>) -> Option<Endpoi
             Thinking::Budget,
         ),
         "codex" => make(Api::Codex, chatgpt::BASE, Thinking::Responses),
+        "copilot" => make(Api::OpenAi, crate::copilot::BASE, Thinking::None),
         _ => None,
     }
 }
@@ -325,8 +326,6 @@ pub fn run(
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
-    let oauth = credential.is_some_and(Credential::is_subscription);
-    let (url, headers, body) = prepare(ep, credential, req.request());
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(FIRST_BYTE))
@@ -334,6 +333,19 @@ pub fn run(
         .http_status_as_error(false)
         .build()
         .into();
+    let oauth = credential.is_some_and(Credential::is_subscription);
+    // Copilot picks its wire, host and headers per call; everyone else is a fixed endpoint.
+    let routed;
+    let (ep, (url, headers, body), tools) = if ep.base == crate::copilot::BASE {
+        let token = credential.map_or("", Credential::token);
+        let (ep2, extra, sent) = crate::copilot::route(&agent, token, req.request())?;
+        let (url, mut headers, body) = prepare(&ep2, None, &sent);
+        headers.extend(extra);
+        routed = (ep2, sent.tools);
+        (&routed.0, (url, headers, body), &routed.1)
+    } else {
+        (ep, prepare(ep, credential, req.request()), &req.request().tools)
+    };
     let mut call = agent.post(&url).header("Content-Type", "application/json");
     for (name, value) in &headers {
         call = call.header(*name, value.as_str());
@@ -347,7 +359,7 @@ pub fn run(
     read_stream(
         ep.api,
         oauth,
-        &req.request().tools,
+        tools,
         BufReader::new(resp.into_body().into_reader()),
         cancel,
         emit,
@@ -748,7 +760,7 @@ fn anthropic_body(req: &Request, oauth: bool) -> Value {
 }
 
 /// What a non-2xx answer means, using the provider's own words where it gave them.
-fn refusal(status: u16, body: &str) -> Error {
+pub(crate) fn refusal(status: u16, body: &str) -> Error {
     let message = error_message(body);
     let lower = message.to_lowercase();
     const TOO_LONG: [&str; 8] = [

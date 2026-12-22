@@ -15,6 +15,7 @@ mod composer;
 mod connect;
 mod connector;
 mod context;
+mod copilot;
 mod credentials;
 mod delegate;
 #[cfg(any(test, debug_assertions))]

@@ -15,7 +15,7 @@ use crate::chatgpt;
 use crate::credentials::{self, Credential, Tokens};
 use crate::listing::{self, Error as ListError};
 use crate::models::{ModelInfo, ModelRef};
-use crate::providers::{CODEX, ProviderAuth, SigningIn, is_new_server, server_url};
+use crate::providers::{CODEX, COPILOT, ProviderAuth, SigningIn, is_new_server, server_url};
 use crate::store::Verified;
 
 type Listed = Result<Vec<ModelInfo>, ListError>;
@@ -24,8 +24,17 @@ impl App {
     /// Connects a built-in provider with the key in the form. If the key cannot be sealed, or the
     /// provider does not accept it, nothing is saved and the form says why.
     pub fn connect_provider(&mut self, id: &str) {
-        let key = Zeroizing::new(self.providers.key.text.trim().to_owned());
-        if key.is_empty() || self.providers.busy.contains(id) {
+        let mut key = Zeroizing::new(self.providers.key.text.trim().to_owned());
+        if self.providers.busy.contains(id) {
+            return;
+        }
+        if key.is_empty() && id == COPILOT {
+            match crate::copilot::cli_token() {
+                Ok(token) => key = Zeroizing::new(token),
+                Err(why) => return self.providers.fail(id, why),
+            }
+        }
+        if key.is_empty() {
             return;
         }
         let Some(p) = self.providers.get(id) else {

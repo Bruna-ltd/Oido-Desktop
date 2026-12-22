@@ -68,6 +68,7 @@ pub fn endpoint(id: &str, custom: bool, base_url: Option<&str>) -> Option<Endpoi
         "anthropic" => (Wire::Anthropic, "https://api.anthropic.com/v1"),
         "typesafe" => (Wire::TypeSafe, "https://api.typesafe.ai/v1"),
         "codex" => (Wire::Codex, chatgpt::BASE),
+        "copilot" => (Wire::OpenAi, crate::copilot::BASE),
         "gemini" => (
             Wire::Gemini,
             "https://generativelanguage.googleapis.com/v1beta",
@@ -139,6 +140,24 @@ pub fn fetch(ep: &Endpoint, credential: Option<&Credential>) -> Result<Vec<Model
             }
         }
     }
+    if ep.base == crate::copilot::BASE {
+        // Not in the API's list: the way to the models the plan only reaches through Auto. Its
+        // context is the least of what Auto may pick.
+        raws.insert(
+            0,
+            RawModel {
+                id: crate::copilot::AUTO.to_owned(),
+                name: Some("Copilot Fusion (Auto)".to_owned()),
+                caps: Caps {
+                    vision: Some(true),
+                    reasoning: Some(true),
+                    tools: Some(true),
+                },
+                context: Some(200_000),
+                ..RawModel::default()
+            },
+        );
+    }
     Ok(finish_all(raws))
 }
 
@@ -203,6 +222,10 @@ fn page_request(ep: &Endpoint, credential: Option<&Credential>, cursor: Option<&
         Wire::OpenAi | Wire::Server | Wire::TypeSafe | Wire::SystemOne => {
             if let Some(c) = credential.filter(|c| !c.token().is_empty()) {
                 headers.push(("Authorization", format!("Bearer {}", c.token())));
+            }
+            if ep.base == crate::copilot::BASE {
+                // The list it gives depends on who asks, so ask as the CLI does.
+                headers.extend(crate::copilot::CLIENT.iter().map(|&(k, v)| (k, v.to_owned())));
             }
             format!("{}/models", ep.base)
         }
@@ -469,6 +492,17 @@ fn parse_page(wire: Wire, body: &str) -> Result<(Vec<RawModel>, Option<String>),
 /// OpenAI's entry is just an id. OpenRouter's adds a name, its context and what each model takes
 /// in and supports, which is declared, so it is believed. vLLM and Mistral name their context too.
 fn openai_model(m: &Value) -> Option<RawModel> {
+    // Copilot lists every model it knows: only those the plan enables, for chat, on the chat wire
+    // are offered. Other providers carry none of these fields.
+    let state = m.get("policy").and_then(|p| p.get("state")).and_then(Value::as_str);
+    let wires = m.get("supported_endpoints").and_then(Value::as_array);
+    let chat = m.pointer("/capabilities/type").and_then(Value::as_str);
+    if state.is_some_and(|s| s != "enabled")
+        || wires.is_some_and(|w| !w.iter().any(|x| x.as_str() == Some("/chat/completions")))
+        || chat.is_some_and(|t| t != "chat")
+    {
+        return None;
+    }
     let strings = |v: Option<&Value>| -> Option<Vec<String>> {
         v.and_then(Value::as_array).map(|a| {
             a.iter()
@@ -497,7 +531,14 @@ fn openai_model(m: &Value) -> Option<RawModel> {
         context: count_of(
             m,
             &["context_length", "max_model_len", "max_context_length"],
-        ),
+        )
+        // Copilot declares what a prompt may hold, which is less than its window.
+        .or_else(|| {
+            m.pointer("/capabilities/limits/max_prompt_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+        }),
     })
 }
 

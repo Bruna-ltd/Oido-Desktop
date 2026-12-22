@@ -9,7 +9,7 @@ use super::model_picker::ModelPicker;
 
 use crate::app::{App, now};
 use crate::providers::{
-    CODEX, NEW_SERVER, NEW_SYSTEM_ONE, Provider, Providers, is_new_server, is_system_one,
+    CODEX, COPILOT, NEW_SERVER, NEW_SYSTEM_ONE, Provider, Providers, is_new_server, is_system_one,
     serves_chat, sign_up_url,
 };
 
@@ -386,7 +386,7 @@ fn available_row(s: &App, p: &Provider, k: &Kit) -> El {
             let busy = s.providers.busy.contains(&id);
             Button::new(if busy { "Connecting…" } else { "Connect" })
                 .variant(ButtonVariant::Contrast)
-                .disabled(busy || !s.providers.can_connect())
+                .disabled(busy || !s.providers.can_connect(&id))
                 .on_press(move |s: &mut App| s.connect_provider(&id))
                 .build(k)
                 .key("connect")
@@ -394,7 +394,11 @@ fn available_row(s: &App, p: &Provider, k: &Kit) -> El {
         let field = {
             let id = id.clone();
             TextInput::new(&s.providers.key)
-                .placeholder("Paste the key from your account")
+                .placeholder(if p.id == COPILOT {
+                    "Leave empty to use the `copilot` CLI's sign-in"
+                } else {
+                    "Paste the key from your account"
+                })
                 .label("API key")
                 .secure()
                 .width(None)
